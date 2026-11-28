@@ -172,3 +172,13 @@ class StepUpState(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     last_counter: Mapped[int] = mapped_column(BigInt)
     used_at: Mapped[dt.datetime | None] = mapped_column(UTCDateTime, nullable=True)
+
+
+class PremarketCheck(Base):
+    """The newest pre-market check seen for a session, kept apart from the editions (production's premarket keep): a
+    later edition that lacks the check, or carries an older one, is served with this one put back."""
+
+    __tablename__ = "premarket_checks"
+    session: Mapped[str] = mapped_column(String(10), primary_key=True)
+    as_of: Mapped[dt.datetime] = mapped_column(UTCDateTime)
+    check: Mapped[dict[str, Any]] = mapped_column(JsonDoc)

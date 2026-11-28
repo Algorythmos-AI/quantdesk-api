@@ -26,7 +26,7 @@ from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from quantdesk_api import audit, control, health, ingest, leases, reads, sse
+from quantdesk_api import alerts_relay, audit, control, health, ingest, leases, reads, sse
 from quantdesk_api.config import ACCOUNT_REF_FIELD
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
@@ -145,6 +145,16 @@ def create_app(state: AppState) -> FastAPI:
             raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
         rec = await run_in_threadpool(act, key, req)
         return reply(200, rec)
+
+    @app.post("/internal/alerts")
+    async def internal_alerts(request: Request) -> JSONResponse:
+        body = await read_body(request, SMALL_BODY)
+        key = await run_in_threadpool(machine_auth, state, request, body)
+        if "alerts" not in key.scope.ingest:
+            log_event("alert", outcome="key-scope", key_id=key.key_id)
+            raise ApiError(403, "KEY_SCOPE")
+        req = parse(alerts_relay.AlertIn, body)
+        return reply(200, await run_in_threadpool(alerts_relay.relay, state, req, key.key_id))
 
     @app.post("/lease/acquire")
     async def lease_acquire(request: Request) -> JSONResponse:

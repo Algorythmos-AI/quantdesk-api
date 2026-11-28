@@ -276,6 +276,7 @@ DEFAULT_SCOPES: dict[str, Any] = {
             ]
         },
         "research": {"ingest": ["research"]},
+        "engine-alerts": {"ingest": ["alerts"]},
         "mdata": {"ingest": ["health"], "services": ["market-data"]},
     }
 }

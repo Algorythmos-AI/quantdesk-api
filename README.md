@@ -20,6 +20,7 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. |
 | `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. |
 | `GET /snapshot/{engine}`, `/orders`, `/positions`, `/audit`, `/audit/verify`, `/tca`, `/drift` | machine key (the same-named read) or owner | `/tca` and `/drift` serve stored research reports; the api computes nothing. |
+| `POST /internal/alerts` | machine key with the `alerts` ingest scope (the engines, on `qd-engines`) | Body `{key, priority, title, message, at}` (core's relay client). Title, message and key are sanitised again with core's scrubber, paged once per key per New York day, forwarded to ntfy, spooled when ntfy is down. Refused without the scope. Core's relay client does not sign requests yet: it must send the machine-key headers. |
 | `GET /livez` | anyone | The container health check; up or down and nothing else. |
 
 **Machine keys** send `x-qd-key-id`, `x-qd-timestamp`, `x-qd-signature` (core's `quantdesk_core.publish`): HMAC-SHA256 over
@@ -51,6 +52,12 @@ Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_CONTR
 | `qd_ingest_keys` | JSON `{"<key id>": "<secret>"}` for every machine key |
 | `qd_totp_secret` | the arming step-up secret, base32 |
 | `qd_ntfy_topic`, `qd_hc_ping_key` | pages and the dead-man pings for the two jobs |
+
+**Kill file:** the api writes core's `<control dir>/ROOT` (root) or `<control dir>/<engine>` as the contract's `kill` JSON record, never a touched `KILL`.
+
+**Access JWKS:** `access.jwks_url` (optional) is re-fetched through `HTTPS_PROXY` on a kid miss, when the file is older than `jwks_refresh_s`, and hourly by the `jwks-refresh` job; the last good file stays on any failure.
+
+**Focus freeze:** from 09:25 New York on a session, an options edition replaces that session's held edition only if nothing but run, time and pre-market check differ (409 `frozen` otherwise); the newest pre-market check is kept apart and put back on the served edition.
 
 `config/api.example.json` and `config/scopes.example.json` show the two policy files. `api.json` has no defaults for the arming
 ceilings and a missing or invalid one stops the api from starting.

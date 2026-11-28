@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit, contracts
+from quantdesk_api import audit, contracts, focus
 from quantdesk_api.db import lock
 from quantdesk_api.denylist import find_denied
 from quantdesk_api.errors import ApiError
@@ -33,6 +33,7 @@ from quantdesk_api.models import (
     AuditRow,
     HealthBeat,
     OrderEvent,
+    PremarketCheck,
     ResearchReport,
     RoutineDocument,
     Snapshot,
@@ -165,8 +166,16 @@ def _store_routine(
     ).scalar_one_or_none()
     stored = Stored(latest.run_id, latest.sha256, latest.as_of) if latest else None
     verdict = decide(Incoming(run_id, sha, as_of, order_instant(as_of)), stored, now, ROUTINE_AHEAD)
+    if doc == "options" and verdict not in (Verdict.AHEAD, Verdict.INVALID):
+        _keep_premarket(s, data)  # before the write and whatever its answer, as production does
+        s.commit()
     if (out := _verdict_outcome(verdict, run_id)) is not None:
         return out
+    if doc == "options" and focus.focus_frozen(day, now):
+        held = latest.body if latest is not None and latest.session == day else _held_for(s, day)
+        if held is not None and not focus.same_apart_from_premarket(held, data):
+            s.commit()  # the kept pre-market check stays
+            return Outcome(409, "frozen", {"status": "frozen", "run_id": run_id})
     row = RoutineDocument(
         doc=doc, run_id=run_id, as_of=order_instant(as_of), session=day, sha256=sha, received_at=now, key_id=key.key_id,
         body=data,
@@ -177,6 +186,28 @@ def _store_routine(
     return Outcome(
         200, verdict.value, {"status": "stored", "run_id": run_id, "superseded_ahead": verdict is Verdict.SUPERSEDE}
     )
+
+
+def _held_for(s: Session, day: str) -> dict[str, Any] | None:
+    row = s.execute(
+        select(RoutineDocument)
+        .where(RoutineDocument.doc == "options", RoutineDocument.session == day)
+        .order_by(RoutineDocument.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    return row.body if row else None
+
+
+def _keep_premarket(s: Session, data: dict[str, Any]) -> None:
+    check, session_day = focus.premarket_of(data), data.get("session")
+    instant = order_instant((check or {}).get("as_of"))
+    if check is None or instant is None or not isinstance(session_day, str):
+        return
+    cur = s.get(PremarketCheck, session_day)
+    if cur is None:
+        s.add(PremarketCheck(session=session_day, as_of=instant, check=check))
+    elif instant > cur.as_of:
+        cur.as_of, cur.check = instant, check
 
 
 # ---- snapshots ----------------------------------------------------------------------------------------------------

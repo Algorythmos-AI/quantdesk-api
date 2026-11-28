@@ -18,7 +18,7 @@ from quantdesk_api.db import make_engine, make_sessionmaker
 from quantdesk_api.state import AppState
 from quantdesk_api.timeutil import utcnow
 
-COMMANDS = ("serve", "migrate", "anchor", "digest")
+COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks")
 
 
 def build_state(environ: Mapping[str, str], runtime: Runtime) -> AppState:
@@ -65,6 +65,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             host = "0.0.0.0"  # noqa: S104 — the container's own network; the compose file publishes nothing
             uvicorn.run(create_app(state), host=host, port=8000, log_config=None, access_log=False, server_header=False)
             return 0
+        if cmd == "jwks":
+            return jobs.run_jwks(state)
         alerts, hc = _pagers(runtime)
         return jobs.run_anchor(state, alerts, hc) if cmd == "anchor" else jobs.run_digest(state, alerts, hc)
     except StartupError as e:

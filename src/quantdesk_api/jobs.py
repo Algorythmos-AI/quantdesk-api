@@ -22,6 +22,7 @@ from quantdesk_core.hc import HealthChecks
 from sqlalchemy import select
 
 from quantdesk_api import audit, health
+from quantdesk_api.cfaccess import refresh_jwks
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditAnchor, AuditRow
 from quantdesk_api.state import AppState
@@ -92,3 +93,10 @@ def main_error(code: str) -> int:
     log_event("job", outcome="failed", code=code)
     print(code, file=sys.stderr)
     return 1
+
+
+def run_jwks(state: AppState) -> int:
+    """Refresh the Access JWKS file now (the timer's job); the last good file stays when the fetch fails."""
+    ok = refresh_jwks(state, force=True)
+    log_event("jwks_job", outcome="refreshed" if ok else "kept")
+    return 0 if ok else 1

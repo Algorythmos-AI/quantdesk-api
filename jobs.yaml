@@ -18,3 +18,11 @@ jobs:
     timeout_s: 120
     memory_max: 256M
     description: "One page: overall health and the services that are stale or down"
+  - name: jwks-refresh
+    calendar: "*-*-* *:07"
+    project: api
+    service: job
+    args: ["jwks"]
+    timeout_s: 60
+    memory_max: 128M
+    description: "Re-fetch the Access JWKS (owner routes must survive a key rotation); the last good file stays"

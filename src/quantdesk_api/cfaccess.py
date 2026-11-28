@@ -14,10 +14,13 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import jwt
 
 from quantdesk_api.config import AccessConfig
 from quantdesk_api.errors import ApiError, unauthorized
+from quantdesk_api.logs import log_event
+from quantdesk_api.state import AppState
 
 HEADER = "cf-access-jwt-assertion"
 _MAX_TOKEN = 8192
@@ -75,3 +78,61 @@ def verify_owner(token: str | None, access: AccessConfig, now: dt.datetime, jwks
     if email.strip().lower() != access.owner_email.strip().lower():
         raise ApiError(403, "NOT_OWNER")
     return claims
+
+
+def fetch_jwks(url: str) -> bytes:
+    """The team's certs over https (httpx honours HTTPS_PROXY; redirects are refused)."""
+    r = httpx.get(url, timeout=5.0, follow_redirects=False)
+    r.raise_for_status()
+    return r.content
+
+
+def refresh_jwks(state: AppState, force: bool = False) -> bool:
+    """Re-fetch the JWKS and replace the file atomically; the last good file stays on any failure (bad status, not
+    JWKS, no RSA key). Attempts are spaced 30 s apart unless `force`. True when the file was replaced."""
+    access = state.config.access
+    if not access.jwks_url:
+        return False
+    now = state.now().timestamp()
+    if not force and now - state.memo.get("jwks_attempt", 0.0) < 30:
+        return False
+    state.memo["jwks_attempt"] = now
+    try:
+        raw = (state.jwks_fetch or fetch_jwks)(access.jwks_url)
+        data = json.loads(raw)
+        if not any(isinstance(k, dict) and k.get("kty") == "RSA" and "kid" in k for k in data["keys"]):
+            raise ValueError("no usable key")
+        tmp = access.jwks_path.with_name(f".{access.jwks_path.name}.tmp")
+        tmp.write_bytes(raw)
+        tmp.replace(access.jwks_path)
+    except Exception as e:  # noqa: BLE001 - keep the last good file whatever went wrong
+        log_event("jwks", outcome="refresh_failed", error=type(e).__name__)
+        return False
+    log_event("jwks", outcome="refreshed")
+    return True
+
+
+def current_jwks(state: AppState, token: str | None) -> dict[str, Any]:
+    """The JWKS to verify `token` with: refreshed first when the file is missing or older than `jwks_refresh_s`, and
+    again when the token's kid is not in it (an Access key rotation)."""
+    access = state.config.access
+    path = access.jwks_path
+    try:
+        age = state.now().timestamp() - path.stat().st_mtime
+    except OSError:
+        age = float("inf")
+    if age > access.jwks_refresh_s:
+        refresh_jwks(state)
+    try:
+        keys = load_jwks(path)
+    except ApiError:
+        if not refresh_jwks(state, force=True):
+            raise
+        keys = load_jwks(path)
+    try:
+        kid = jwt.get_unverified_header(token or "").get("kid")
+    except jwt.PyJWTError:
+        return keys
+    if kid not in keys and refresh_jwks(state):
+        keys = load_jwks(path)
+    return keys

@@ -150,9 +150,10 @@ def owner_auth(state: AppState, request: Request) -> Owner:
         log_event("auth", outcome="machine_key_on_owner_route", path=request.url.path)
         raise ApiError(403, "MACHINE_KEY_REFUSED")
     access = state.config.access
-    jwks = cfaccess.load_jwks(access.jwks_path)
+    token = request.headers.get(cfaccess.HEADER)
+    jwks = cfaccess.current_jwks(state, token)
     try:
-        cfaccess.verify_owner(request.headers.get(cfaccess.HEADER), access, state.now(), jwks)
+        cfaccess.verify_owner(token, access, state.now(), jwks)
     except ApiError as e:
         log_event("auth", outcome="owner_refused", code=e.code, path=request.url.path)
         raise

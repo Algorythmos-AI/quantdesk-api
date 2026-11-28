@@ -48,6 +48,8 @@ class AccessConfig(_Strict):
     owner_email: str = Field(pattern=r"^[^@\s]{1,64}@[^@\s]{3,190}$")
     owner_actor: str = Field(pattern=ACTOR_RE.pattern)  # the label the audit chain records instead of the email
     jwks_path: Path
+    jwks_url: str | None = Field(default=None, pattern=r"^https://[a-z0-9.-]+/[A-Za-z0-9/_.-]*$")
+    jwks_refresh_s: int = Field(default=3600, ge=60, le=86400)
     leeway_s: int = Field(default=30, ge=0, le=120)
 
     @property

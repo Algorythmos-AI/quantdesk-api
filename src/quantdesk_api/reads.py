@@ -10,8 +10,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit
+from quantdesk_api import focus as focus_rules
 from quantdesk_api.errors import ApiError
-from quantdesk_api.models import AuditRow, OrderEvent, ResearchReport, RoutineDocument, SnapshotEngine
+from quantdesk_api.models import AuditRow, OrderEvent, PremarketCheck, ResearchReport, RoutineDocument, SnapshotEngine
 from quantdesk_api.state import AppState
 from quantdesk_api.timeutil import iso_utc
 
@@ -53,7 +54,11 @@ def edition(s: Session, day: str, kind: str) -> dict[str, Any]:
     ).scalar_one_or_none()
     if row is None:
         raise ApiError(404, "NO_EDITION")
-    return {"kind": kind, "session": day, "edition": row.body}
+    body = row.body
+    if kind == "options":
+        kept = s.get(PremarketCheck, day)
+        body = focus_rules.with_premarket(body, kept.check if kept else None)
+    return {"kind": kind, "session": day, "edition": body}
 
 
 def snapshot_of(state: AppState, s: Session, engine: str) -> dict[str, Any]:

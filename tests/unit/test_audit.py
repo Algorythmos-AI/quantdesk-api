@@ -169,7 +169,7 @@ def test_anchor_job_pages_and_fails_loudly_on_a_break(world: World, tmp_path: Pa
     sent: list[str] = []
 
     class Spy(Alerts):
-        def notify(self, title: str, message: str, priority: int = 3) -> bool:
+        def notify(self, title: str, message: str, priority: int = 3, key: str = "page") -> bool:
             sent.append(f"{priority}:{message}")
             return True
 

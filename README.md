@@ -1,2 +1,83 @@
 # quantdesk-api
-QuantDesk: control plane — signed ingest, Postgres read models, SSE, owner controls with audit log, health (FastAPI)
+
+The control plane of QuantDesk, the owner's live-money trading platform on Alpaca. A FastAPI service on Postgres 16
+(SQLAlchemy 2, Alembic) that takes what the other services and the owner's cloud routines send, keeps it as read models,
+serves the console and the options clone, and holds the owner's controls (arm, disarm, kill) behind a hash-chained audit.
+It never trades and never talks to a broker: orders belong to quantdesk-execution.
+
+Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bundle, vendored unchanged with its lock.
+
+## Routes and who may call them
+
+| Route | Caller | Notes |
+|---|---|---|
+| `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
+| `POST /lease/acquire\|renew\|release`, `GET /lease/{account_ref}` | machine key with that `lease` scope | One row per `account_ref`, a fencing token that only goes up, compare-and-set transitions, server clock. |
+| `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
+| `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
+| `POST /control/disarm`, `/control/kill`, `/control/kill_clear` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. `kill_clear` needs a reason code. |
+| `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. |
+| `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. |
+| `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. |
+| `GET /snapshot/{engine}`, `/orders`, `/positions`, `/audit`, `/audit/verify`, `/tca`, `/drift` | machine key (the same-named read) or owner | `/tca` and `/drift` serve stored research reports; the api computes nothing. |
+| `GET /livez` | anyone | The container health check; up or down and nothing else. |
+
+**Machine keys** send `x-qd-key-id`, `x-qd-timestamp`, `x-qd-signature` (core's `quantdesk_core.publish`): HMAC-SHA256 over
+`<ts>.<body>`. A GET has no body and signs its request line instead, `GET /path?query`, so a signature is good for that one
+request. A POST signature is accepted once: a second identical request within the window is refused as a replay (a client
+that re-signs a retry at a later second is not affected). Every authentication failure is the same `401`. A key's scope comes
+from `scopes.json`; a key with no entry is refused, and an unreadable file refuses every machine call (`503`) while the owner
+routes keep working.
+
+**The owner** is a Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`, RS256, audience, issuer and expiry checked, `email` equal to
+the owner's address in `api.json`; a service token has no email and never passes) against a JWKS file the host keeps fresh. An
+owner-write route refuses any request that carries a machine-key header, before anything else. The audit records the label
+`owner_actor` from the policy file, never the address.
+
+**Arming** also needs `x-qd-step-up`: a 6-digit TOTP code from the secret `qd_totp_secret`, good once (and never an older
+step after a newer one), five failures in ten minutes lock it. The code and the arm record are written in one transaction, and
+arming is refused when the audit row cannot be written. `issued_at` and `actor` are set by the server. Kill and disarm are the
+emergency exits and need the Access identity only; a kill takes effect even if the audit chain is down (it is then spooled to
+`/data/control-fallback.jsonl` and logged).
+
+## Configuration
+
+Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
+`QD_DB_USER`); **secrets only from files in `/run/secrets/`**:
+
+| File | What |
+|---|---|
+| `qd_api_db_password` | the Postgres role's password (the api only ever builds a Postgres URL) |
+| `qd_ingest_keys` | JSON `{"<key id>": "<secret>"}` for every machine key |
+| `qd_totp_secret` | the arming step-up secret, base32 |
+| `qd_ntfy_topic`, `qd_hc_ping_key` | pages and the dead-man pings for the two jobs |
+
+`config/api.example.json` and `config/scopes.example.json` show the two policy files. `api.json` has no defaults for the arming
+ceilings and a missing or invalid one stops the api from starting.
+
+## Run
+
+```
+make bootstrap   # hash-locked dev set into ../.venv, then quantdesk-core from ../quantdesk-core (must be at CORE_SHA)
+make ci          # ruff, mypy --strict, pytest (SQLite layer, network blocked), contract lock, no test doubles
+make test-pg     # the same tests on Postgres 16 in a container (needs Docker; CI job test-postgres)
+make docker      # needs BuildKit and GH_TOKEN (read-only on quantdesk-core)
+python -m quantdesk_api [serve|migrate|anchor|digest]
+```
+
+## Deploy
+
+CI publishes `ghcr.io/algorythmos-ai/quantdesk-api` on `integration` and `main` (digest in the job summary); the host pulls it
+by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first. `jobs.yaml` holds the two scheduled
+jobs (compose service `job`): the audit anchor at 16:50 New York and the health digest at 07:00. The anchor verifies the whole
+chain, records its head, appends it to `/data/audit-anchors.jsonl` (a core hash-chained file the host's anchor job can carry
+off the host) and checks that the previous anchor still holds; a break pages at priority 5 and exits non-zero.
+
+## What it never does
+
+- It never places or cancels an order, holds a broker key, or arms trading by itself: only the owner, through Access and a TOTP code.
+- It never accepts an arm record, a kill or a clear from a machine key. A service may report a `disarm` (the safe direction).
+- It never reads a secret from the environment or a dotenv file, and never logs one: logs are JSON lines with a redaction rule and no request bodies.
+- It never contains a shadow mode, paper profile, simulator, dry-run flag or fixture switch. The SQLite engine of the unit layer exists only under `tests/`.
+- It never stores a headline, statement, setup name or review link (the denylist), and never puts a symbol, price or account number in a page.
+- It never falls back: no scope means no access, no JWKS means no owner, a missing policy file means no start, a stale source is `down`.

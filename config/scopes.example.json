@@ -1,0 +1,15 @@
+{
+  "keys": {
+    "gateway-1": {
+      "ingest": ["snapshot", "order_events", "health", "disarm"],
+      "read": ["control"],
+      "lease": ["live-main"],
+      "services": ["execution"]
+    },
+    "market-data": { "ingest": ["health"], "services": ["market-data"] },
+    "options-clone": { "read": ["focus", "edition", "control"], "lease": [], "ingest": ["health"], "services": ["options-clone"] },
+    "routine": { "ingest": ["radar", "options", "journal"] },
+    "research": { "ingest": ["research"], "read": ["audit"] },
+    "console": { "read": ["snapshot", "orders", "positions", "audit", "tca", "drift", "health", "sse", "control"] }
+  }
+}

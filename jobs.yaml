@@ -1,0 +1,20 @@
+# Scheduled work for the api (rendered into qd-api-<name>.timer/.service by quantdesk-infra's qd-render-units).
+# Calendars are read in America/New_York. Each job runs `docker compose -p qd-api run --rm job <args>` and exits
+# non-zero on failure, so OnFailure pages.
+jobs:
+  - name: audit-anchor
+    calendar: "Mon..Fri 16:50"
+    project: api
+    service: job
+    args: ["anchor"]
+    timeout_s: 300
+    memory_max: 256M
+    description: "Verify the control audit chain, record its head, check the last anchor still holds"
+  - name: health-digest
+    calendar: "Mon..Fri 07:00"
+    project: api
+    service: job
+    args: ["digest"]
+    timeout_s: 120
+    memory_max: 256M
+    description: "One page: overall health and the services that are stale or down"

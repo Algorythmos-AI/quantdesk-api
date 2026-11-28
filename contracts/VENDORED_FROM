@@ -1,0 +1,1 @@
+quantdesk-core@bee9247ec35bec6dbc9809bcd70e440ed2dfeb7d contracts/ (copied unchanged; `make contracts` checks it against contracts.lock.json, tests/unit/test_contracts_vendor.py against the installed core)

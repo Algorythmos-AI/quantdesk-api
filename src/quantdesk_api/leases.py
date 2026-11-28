@@ -1,4 +1,4 @@
-# Ported from trading-lab-research@96b66c09 src/wt/ops/lease.py (the idea: one writer per account, a holder and an expiry); changes: Postgres rows with a fencing token, compare-and-set updates, server clock only.
+# Ported from trading-lab-research@96b66c09 src/wt/ops/lease.py (idea only); changes: Postgres rows, fencing token, compare-and-set updates, per-account leases over an API.
 """Leases: one writer per broker account, with a fencing token (H2).
 
 One row per `account_ref`. The token only ever goes up: a takeover after an expiry is `token + 1`, and neither a

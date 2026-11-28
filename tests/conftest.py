@@ -52,22 +52,37 @@ def _blocked(*_a: Any, **_k: Any) -> Any:
     raise NetworkBlockedError("network access is blocked in tests")
 
 
+def _local(address: Any) -> bool:
+    """A loopback host, or a Unix socket path (the Docker client's way to the daemon)."""
+    if isinstance(address, str | bytes):
+        return True
+    return bool(address) and address[0] in LOOPBACK
+
+
 @pytest.fixture(autouse=True)
 def _no_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    allow_loopback = request.node.get_closest_marker("postgres") is not None
-    real_connect = socket.socket.connect
+    """Every other test: any connect or DNS lookup fails. A `postgres` test may reach this machine only."""
+    allow_local = request.node.get_closest_marker("postgres") is not None
+    real_connect, real_connect_ex, real_getaddrinfo = (
+        socket.socket.connect,
+        socket.socket.connect_ex,
+        socket.getaddrinfo,
+    )
 
-    def guarded(self: socket.socket, address: Any) -> Any:
-        host = address[0] if isinstance(address, tuple) else address
-        if allow_loopback and host in LOOPBACK:
-            return real_connect(self, address)
-        return _blocked()
+    def connect(self: socket.socket, address: Any) -> Any:
+        return real_connect(self, address) if allow_local and _local(address) else _blocked()
 
-    monkeypatch.setattr(socket.socket, "connect", guarded)
-    monkeypatch.setattr(socket.socket, "connect_ex", _blocked)
-    if not allow_loopback:
+    def connect_ex(self: socket.socket, address: Any) -> Any:
+        return real_connect_ex(self, address) if allow_local and _local(address) else _blocked()
+
+    def getaddrinfo(host: Any, *a: Any, **k: Any) -> Any:
+        return real_getaddrinfo(host, *a, **k) if allow_local and host in LOOPBACK else _blocked()
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+    if not allow_local:
         monkeypatch.setattr(socket, "create_connection", _blocked)
-        monkeypatch.setattr(socket, "getaddrinfo", _blocked)
     yield
 
 

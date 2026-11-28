@@ -8,6 +8,7 @@ import json
 from typing import Any
 
 from quantdesk_api import sse
+from quantdesk_api.timeutil import order_instant
 from tests.conftest import (
     NOW,
     World,
@@ -85,9 +86,8 @@ def test_snapshots_keep_the_latest_per_engine_and_a_history(world: World) -> Non
         world.post("/ingest/snapshot", snapshot(iso(world.clock.t), [gh2])).status_code == 200
     )  # options_clone not listed
     a = world.get("/snapshot/gap_hunter", "console").json()["snapshots"][0]
-    assert (a["state"]["used_usd"] == 30 and a["as_of"] == iso(world.clock.t).replace("Z", "+00:00")) or a["state"][
-        "used_usd"
-    ] == 30
+    assert a["state"]["used_usd"] == 30
+    assert order_instant(a["as_of"]) == world.clock.t  # the instant, whatever spelling the api uses
     b = world.get("/snapshot/options_clone", "console").json()["snapshots"][0]
     assert b["state"]["budget_usd"] == 70 and b["age_s"] == 10.0 and b["stale"] is False
     world.clock.advance(60)

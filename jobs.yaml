@@ -1,5 +1,5 @@
 # Scheduled work for the api (rendered into qd-api-<name>.timer/.service by quantdesk-infra's qd-render-units).
-# Calendars are read in America/New_York. Each job runs `docker compose -p qd-api run --rm job <args>` and exits
+# Calendars are read in America/New_York. Each job runs `docker compose -p qd-platform run --rm job <args>` (the api lives in the qd-platform compose project) and exits
 # non-zero on failure, so OnFailure pages.
 jobs:
   - name: audit-anchor

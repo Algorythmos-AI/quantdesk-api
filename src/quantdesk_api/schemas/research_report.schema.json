@@ -1,24 +1,68 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.algorythmos.com/quantdesk/research_report.schema.json",
-  "title": "Research report (api-local)",
-  "description": "Numbers and codes from quantdesk-research: TCA, drift, attribution, replays, gates. Closed object, no free text: every string has a pattern or an enum. Local to quantdesk-api until quantdesk-core adopts it as a contract (it is deliberately not in the vendored contracts/ bundle).",
+  "title": "Evidence gate report (api-local)",
+  "description": "Numbers and codes for an evidence gate from quantdesk-research (the other report kinds use research's own report.schema.json, vendored beside this file). Closed object, no free text. Local to quantdesk-api until quantdesk-core adopts it.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "kind", "run_id", "as_of", "session", "engine", "metrics", "rows"],
+  "required": [
+    "schema",
+    "kind",
+    "run_id",
+    "as_of",
+    "session",
+    "engine",
+    "metrics",
+    "rows"
+  ],
   "properties": {
-    "schema": { "const": "quantdesk/research_report@1" },
-    "kind": { "enum": ["tca", "drift", "attribution", "replay", "gate"] },
-    "run_id": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,120}$" },
-    "as_of": { "type": "string", "maxLength": 40, "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$" },
-    "session": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
-    "engine": { "oneOf": [{ "type": "string", "pattern": "^[a-z][a-z0-9_]{1,23}$" }, { "type": "null" }] },
+    "schema": {
+      "const": "quantdesk/research_report@1"
+    },
+    "kind": {
+      "const": "gate"
+    },
+    "run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,120}$"
+    },
+    "as_of": {
+      "type": "string",
+      "maxLength": 40,
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "session": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+    },
+    "engine": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{1,23}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "metrics": {
       "description": "Named figures for the report as a whole (slippage_bps, fill_rate, ...).",
       "type": "object",
       "maxProperties": 200,
-      "propertyNames": { "pattern": "^[a-z][a-z0-9_]{1,39}$" },
-      "additionalProperties": { "oneOf": [{ "type": "number" }, { "type": "null" }] }
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{1,39}$"
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
     },
     "rows": {
       "description": "Per-item figures (one row per day, decision or order), keyed by an id or a code.",
@@ -27,14 +71,35 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["key", "values"],
+        "required": [
+          "key",
+          "values"
+        ],
         "properties": {
-          "key": { "type": "string", "pattern": "^[A-Za-z0-9._:-]{1,80}$" },
+          "key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._:-]{1,80}$"
+          },
           "values": {
             "type": "object",
             "maxProperties": 50,
-            "propertyNames": { "pattern": "^[a-z][a-z0-9_]{1,39}$" },
-            "additionalProperties": { "oneOf": [{ "type": "number" }, { "type": "null" }, { "type": "string", "pattern": "^[a-z0-9_-]{1,32}$" }] }
+            "propertyNames": {
+              "pattern": "^[a-z][a-z0-9_]{1,39}$"
+            },
+            "additionalProperties": {
+              "oneOf": [
+                {
+                  "type": "number"
+                },
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "string",
+                  "pattern": "^[a-z0-9_-]{1,32}$"
+                }
+              ]
+            }
           }
         }
       }

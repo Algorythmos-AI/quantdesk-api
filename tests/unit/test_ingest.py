@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from pathlib import Path
 from typing import Any
 
 from quantdesk_core import publish
@@ -14,6 +15,7 @@ from quantdesk_api.models import OrderEvent, RoutineDocument
 from tests.conftest import (
     NOW,
     World,
+    gate_doc,
     iso,
     journal,
     options_edition,
@@ -306,20 +308,57 @@ def test_order_events_for_an_unknown_account_or_engine_are_refused(world: World)
 # ---- research reports and disarm ----------------------------------------------------------------------------------
 
 
-def test_research_reports_are_history_and_serve_tca(world: World) -> None:
-    assert world.post("/ingest/research", research_doc(), "research").status_code == 200
+def test_research_reports_are_history_and_served_by_kind(world: World) -> None:
+    for i, (kind, route) in enumerate(
+        (("tca", "/tca"), ("drift", "/drift"), ("attribution", "/attribution"), ("replay_parity", "/replay"))
+    ):
+        world.clock.advance(1)
+        assert world.post("/ingest/research", research_doc(kind), "research").status_code == 200, kind
+        world.clock.advance(1)
+        again = world.post("/ingest/research", research_doc(kind), "research")
+        assert again.json()["status"] == "duplicate", kind
+        older = research_doc(kind, as_of=iso(NOW - dt.timedelta(days=1)))
+        world.clock.advance(1)
+        assert world.post("/ingest/research", older, "research").status_code == 200  # history, not a replacement
+        got = world.get(route, "console").json()
+        assert got["reports"] and len(got["reports"]) == 2 and all(r["kind"] == kind for r in got["reports"]), i
     world.clock.advance(1)
-    assert world.post("/ingest/research", research_doc(), "research").json()["status"] == "duplicate"
-    # an earlier as_of is fine (history, not a replacement)
-    world.clock.advance(1)
+    assert world.post("/ingest/research", gate_doc(), "research").status_code == 200
+    gates = world.get("/gates?engine=gap_hunter", "console").json()
+    assert gates["kind"] == "gate" and len(gates["reports"]) == 1
+    assert world.get("/gates", "clone").status_code == 403  # read scopes apply to the new routes too
+
+
+def test_research_report_must_match_one_of_the_two_contracts(world: World) -> None:
+    bad = {**research_doc("tca"), "days": [{"note": "free text"}]}
+    assert world.post("/ingest/research", bad, "research").status_code == 422
+    assert world.post("/ingest/research", {**gate_doc(), "kind": "tca"}, "research").status_code == 422
     assert (
-        world.post(
-            "/ingest/research", research_doc(run_id="tca-0", as_of=iso(NOW - dt.timedelta(days=1))), "research"
-        ).status_code
+        world.post("/ingest/research", {**research_doc("tca"), "engine": "mystery_bot"}, "research").status_code == 422
+    )
+
+
+def test_research_schema_carries_the_new_fields() -> None:
+    from quantdesk_api import contracts
+
+    text = (Path(contracts.__file__).parent / "schemas" / "report.schema.json").read_text()
+    assert all(k in text for k in ("excused", "decision_change_counts", "registered_decision_changes"))
+
+
+def test_replay_guard_is_keyed_on_the_parsed_second(world: World) -> None:
+    body = json.dumps(options_edition()).encode()
+    headers = world.sign("routine", body)
+    assert world.client.post("/ingest/options", content=body, headers=headers).status_code == 200
+    # the same second with a leading zero is the same request, not a new one (core refuses it too once tightened)
+    padded = {**headers, "x-qd-timestamp": "0" + headers["x-qd-timestamp"]}
+    assert world.client.post("/ingest/options", content=body, headers=padded).status_code == 401
+
+
+def test_cancel_refused_events_are_accepted(world: World) -> None:
+    assert (
+        world.post("/ingest/order_events", order_event(1, event="cancel_refused", reason_code="TOO_LATE")).status_code
         == 200
     )
-    out = world.get("/tca", "console").json()
-    assert out["kind"] == "tca" and len(out["reports"]) == 2
 
 
 def test_arm_records_cannot_arrive_through_ingest_but_a_service_disarm_can(world: World) -> None:

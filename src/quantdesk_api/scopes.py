@@ -2,11 +2,11 @@
 """Per-key scopes: what each machine key may do, from a config file.
 
     {"keys": {"gateway-1": {"ingest": ["snapshot", "order_events", "health", "disarm"],
-                            "read": ["control"], "lease": ["live-main"], "services": ["execution"]}}}
+                            "read": ["control"], "services": ["execution"]}}}
 
 A key not listed has no scope and is refused. A file that is missing, not JSON, not exactly this shape, or that names a
 document, a read, a service or a key id it should not, is refused whole: no part of it is applied and every machine call
-answers 503 until it is fixed (owner routes do not depend on it). `lease` lists the account refs a key may lease;
+answers 503 until it is fixed (owner routes do not depend on it).
 `services` lists the service names a key may report health for.
 """
 
@@ -30,9 +30,13 @@ READS: Final = (
     "health",
     "sse",
     "control",
+    "attribution",
+    "replay",
+    "gates",
+    "trades",
 )
 KEY_ID_RE: Final = re.compile(r"[a-z][a-z0-9-]{1,39}")
-_FIELDS: Final = frozenset({"ingest", "read", "lease", "services"})
+_FIELDS: Final = frozenset({"ingest", "read", "services"})
 _LABEL: Final = re.compile(r"[a-z][a-z0-9-]{1,39}")
 
 
@@ -40,7 +44,6 @@ _LABEL: Final = re.compile(r"[a-z][a-z0-9-]{1,39}")
 class KeyScope:
     ingest: frozenset[str] = frozenset()
     read: frozenset[str] = frozenset()
-    lease: frozenset[str] = frozenset()
     services: frozenset[str] = frozenset()
 
 
@@ -86,15 +89,14 @@ def parse_scopes(raw: str | None) -> Scopes:
         parsed = {
             "ingest": _names(entry.get("ingest", []), DOCS, None),
             "read": _names(entry.get("read", []), READS, None),
-            "lease": _names(entry.get("lease", []), None, _LABEL),
             "services": _names(entry.get("services", []), None, _LABEL),
         }
         if any(v is None for v in parsed.values()):
             return _bad("SCOPES_BAD_ENTRY")
-        ingest, read, lease, services = (parsed[k] or frozenset() for k in ("ingest", "read", "lease", "services"))
+        ingest, read, services = (parsed[k] or frozenset() for k in ("ingest", "read", "services"))
         if "health" in ingest and not services:
             return _bad("SCOPES_HEALTH_NEEDS_SERVICES")
-        if not (ingest or read or lease):
+        if not (ingest or read):
             return _bad("SCOPES_EMPTY_ENTRY")
-        keys[key_id] = KeyScope(ingest, read, lease, services)
+        keys[key_id] = KeyScope(ingest, read, services)
     return Scopes(True, keys)

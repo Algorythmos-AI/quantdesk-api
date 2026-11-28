@@ -1,4 +1,4 @@
-"""The first schema: read models, the audit chain, leases, the replay guard and the step-up counter.
+"""The first schema: read models, the audit chain, the replay guard and the step-up counter.
 
 Revision ID: 0001
 Revises:
@@ -130,15 +130,6 @@ def upgrade() -> None:
         sa.Column("seq", sa.Integer(), nullable=False),
         sa.Column("hash", sa.String(64), nullable=False),
         sa.Column("chain_ok", sa.Boolean(), nullable=False),
-    )
-
-    op.create_table(
-        "leases",
-        sa.Column("account_ref", sa.String(32), primary_key=True),
-        sa.Column("holder", sa.String(64), nullable=False),
-        sa.Column("token", BIGINT, nullable=False),
-        sa.Column("expires_at", TS, nullable=False),
-        sa.Column("updated_at", TS, nullable=False),
     )
 
     op.create_table(

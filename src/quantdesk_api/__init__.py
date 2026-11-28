@@ -1,3 +1,3 @@
-"""quantdesk-api: the control plane of QuantDesk (signed ingest, read models, owner controls, leases, health)."""
+"""quantdesk-api: the control plane of QuantDesk (signed ingest, read models, owner controls, health)."""
 
 __version__ = "0.1.0"

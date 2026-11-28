@@ -74,11 +74,6 @@ class ServiceExpectation(_Strict):
     stale_after_s: int = Field(ge=5, le=3600)
 
 
-class LeaseConfig(_Strict):
-    min_ttl_s: int = Field(default=5, ge=1, le=60)
-    max_ttl_s: int = Field(default=120, ge=5, le=600)
-
-
 class ApiConfig(_Strict):
     access: AccessConfig
     ceilings: Ceilings
@@ -86,7 +81,6 @@ class ApiConfig(_Strict):
     engines: list[str] = Field(min_length=1, max_length=16)
     expected_services: dict[str, ServiceExpectation] = Field(min_length=1)
     snapshot_stale_s: int = Field(default=30, ge=5, le=3600)
-    lease: LeaseConfig = LeaseConfig()
 
     @field_validator("account_refs")
     @classmethod

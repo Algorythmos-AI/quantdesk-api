@@ -16,8 +16,10 @@ bootstrap: core
 	uv pip install --python $(PY) --require-hashes -r requirements-dev.txt
 
 core:
-	@if [ -d "$(CORE_SRC)/.git" ]; then test "$$(git -C $(CORE_SRC) rev-parse HEAD)" = "$(CORE_SHA)" || { echo "$(CORE_SRC) is not at $(CORE_SHA)" >&2; exit 1; }; fi
-	uv pip install --python $(PY) --no-deps "$(CORE_SRC)$(if $(findstring git+,$(CORE_SRC)),@$(CORE_SHA),)"
+	@if [ -d "$(CORE_SRC)/.git" ]; then \
+	  dir=$$(mktemp -d) && git -C $(CORE_SRC) archive $(CORE_SHA) | tar -x -C "$$dir" && \
+	  uv pip install --python $(PY) --no-deps "$$dir"; \
+	else uv pip install --python $(PY) --no-deps "$(CORE_SRC)@$(CORE_SHA)"; fi
 
 lint:
 	$(BIN)/ruff check src scripts tests

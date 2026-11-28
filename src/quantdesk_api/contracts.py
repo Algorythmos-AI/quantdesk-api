@@ -5,7 +5,8 @@ keep it honest: `make contracts` (files against `contracts.lock.json`), `assert_
 digest equals the installed core's, so core and this api never disagree about a document), and a unit test. Validation
 runs against these vendored files, so what is vendored is exactly what is enforced.
 
-The research report schema is api-local (`schemas/research_report.schema.json`) and is not part of the bundle.
+`schemas/report.schema.json` is quantdesk-research's report contract (tca, attribution, drift, replay_parity), copied unchanged;
+`schemas/research_report.schema.json` is the api-local gate report. Neither is part of the core bundle.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from typing import Any, Final
 from jsonschema import Draft202012Validator
 from quantdesk_core import contracts as core_contracts
 
-LOCAL_NAMES: Final = ("research_report",)
+LOCAL_NAMES: Final = ("research_report", "report")
 _LOCAL_DIR: Final = Path(__file__).resolve().parent / "schemas"
 
 

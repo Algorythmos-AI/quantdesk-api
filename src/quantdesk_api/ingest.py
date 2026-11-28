@@ -56,7 +56,7 @@ CONTRACT_OF: Final = {
     "order_events": "order_event",
     "health": "health",
     "disarm": "control",
-    "research": "research_report",
+    "research": "report",
 }
 SCHEMA_OF: Final = {
     "radar": "stocksdelta/radar",
@@ -66,8 +66,9 @@ SCHEMA_OF: Final = {
     "order_events": "quantdesk/order_event@1",
     "health": "quantdesk/health@1",
     "disarm": "quantdesk/control@1",
-    "research": "quantdesk/research_report@1",
+    "research": "quantdesk/research-report",  # or the api-local gate report, "quantdesk/research_report@1"
 }
+GATE_SCHEMA: Final = "quantdesk/research_report@1"
 AHEAD_ERROR: Final = "/as_of: is ahead of the server's clock"
 
 
@@ -100,10 +101,15 @@ def problems_for(doc: str, data: object) -> list[str]:
         items = [("", data)]
     for prefix, item in items:
         schema = item.get("schema") if isinstance(item, dict) else None
-        if schema != SCHEMA_OF[doc]:
+        contract = CONTRACT_OF[doc]
+        if doc == "research" and schema == GATE_SCHEMA:
+            contract = "research_report"
+        elif schema != SCHEMA_OF[doc]:
             out.append(f"{prefix}/schema: const")
             continue
-        out += [f"{prefix}{e}" for e in contracts.errors(CONTRACT_OF[doc], item)]
+        elif doc == "research":
+            contract = "report"
+        out += [f"{prefix}{e}" for e in contracts.errors(contract, item)]
     if doc == "disarm" and isinstance(data, dict) and data.get("type") != "disarm":
         out.append("/type: const")
     return out[:10]
@@ -379,9 +385,13 @@ def _store_disarm(state: AppState, s: Session, data: dict[str, Any], key: Machin
 
 
 def _store_research(state: AppState, s: Session, data: dict[str, Any], key: Machine, now: dt.datetime) -> Outcome:
-    run_id, as_of = data["run_id"], data["as_of"]
-    if data["engine"] is not None:
-        _need_engine(state, data["engine"])
+    if data["schema"] == GATE_SCHEMA:
+        run_id, as_of, session_day, engine = data["run_id"], data["as_of"], data["session"], data["engine"]
+    else:  # research's own report: one per kind, engine and generation time
+        as_of, engine = data["generated_at"], data["engine"]
+        run_id, session_day = f"{data['kind']}-{engine}-{as_of}", as_of[:10]
+    if engine is not None:
+        _need_engine(state, engine)
     sha = sha_of(data)
     lock(s, "ingest:research")
     cur = s.execute(
@@ -397,7 +407,7 @@ def _store_research(state: AppState, s: Session, data: dict[str, Any], key: Mach
     instant = order_instant(as_of)
     assert instant is not None
     row = ResearchReport(
-        kind=data["kind"], run_id=run_id, as_of=instant, engine=data["engine"], session=data["session"], sha256=sha,
+        kind=data["kind"], run_id=run_id, as_of=instant, engine=engine, session=session_day, sha256=sha,
         received_at=now, key_id=key.key_id, body=data,
     )  # fmt: skip
     if not _insert(s, row):

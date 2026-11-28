@@ -6,7 +6,7 @@ Two kinds of caller, never mixed:
   * a machine key: `x-qd-key-id`, `x-qd-timestamp` and `x-qd-signature` (core's `publish.verify`: HMAC-SHA256 over
     `<ts>.<body>`, ±300 s). A POST signs its body; a GET has no body and signs `GET <path>[?<query>]` instead, so the
     signature is good for that one request line. A POST signature is accepted once (the replay guard). The key's scope
-    (from the scopes file) says which documents it may send, which reads it may make and which leases it may take.
+    (from the scopes file) says which documents it may send, and which reads it may make.
   * the owner: a Cloudflare Access JWT whose `email` is the owner's. Owner-write routes refuse any request that carries
     any machine-key header, and that check is the first thing they do.
 
@@ -130,7 +130,8 @@ def machine_auth(state: AppState, request: Request, body: bytes) -> Machine:
 
 def _guard_replay(state: AppState, kid: str, headers: dict[str, str], now: dt.datetime) -> None:
     """A signature already accepted inside the window is refused with the uniform 401 (its reason is logged)."""
-    digest = hashlib.sha256(f"{kid}|{headers[publish.TS_HEADER]}|{headers[publish.SIG_HEADER]}".encode()).hexdigest()
+    ts = int(headers[publish.TS_HEADER])  # keyed on the parsed integer: no other spelling is a different request
+    digest = hashlib.sha256(f"{kid}|{ts}|{headers[publish.SIG_HEADER]}".encode()).hexdigest()
     with state.session_factory() as s:
         s.execute(delete(ReplaySeen).where(ReplaySeen.seen_at < now - dt.timedelta(seconds=2 * REPLAY_WINDOW_S)))
         try:

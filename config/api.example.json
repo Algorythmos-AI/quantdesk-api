@@ -23,6 +23,5 @@
     "execution": { "stale_after_s": 60 },
     "market-data": { "stale_after_s": 60 }
   },
-  "snapshot_stale_s": 30,
-  "lease": { "min_ttl_s": 5, "max_ttl_s": 120 }
+  "snapshot_stale_s": 30
 }

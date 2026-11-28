@@ -2,7 +2,7 @@
 
 Auth model, by route:
 
-  machine key (HMAC)   POST /ingest/{doc}, POST /lease/{acquire,renew,release}, GET /lease/{ref}; and, when the key's scope
+  machine key (HMAC)   POST /ingest/{doc}, POST /internal/alerts; and, when the key's scope
                        lists the read, every GET below
   owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear} (a machine key on these is refused); and every GET below
   nobody               GET /livez (the container health check; answers up or down and nothing else)
@@ -13,6 +13,7 @@ Auth model, by route:
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
@@ -21,16 +22,15 @@ from typing import Any
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from quantdesk_api import alerts_relay, audit, control, health, ingest, leases, reads, sse
-from quantdesk_api.config import ACCOUNT_REF_FIELD
+from quantdesk_api import alerts_relay, audit, control, health, ingest, reads, sse
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
-from quantdesk_api.security import Machine, Owner, machine_auth, owner_auth, read_auth, read_body
+from quantdesk_api.security import Owner, machine_auth, owner_auth, read_auth, read_body
 from quantdesk_api.state import AppState
 
 SMALL_BODY = 16_384
@@ -39,22 +39,6 @@ NO_STORE = {"cache-control": "no-store", "x-content-type-options": "nosniff"}
 
 class _Req(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
-
-
-class AcquireReq(_Req):
-    account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
-    holder: str = Field(pattern=leases.HOLDER_RE)
-    ttl_s: int = Field(ge=1, le=3600)
-
-
-class RenewReq(AcquireReq):
-    token: int = Field(ge=1)
-
-
-class ReleaseReq(_Req):
-    account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
-    holder: str = Field(pattern=leases.HOLDER_RE)
-    token: int = Field(ge=1)
 
 
 def parse[M: BaseModel](model: type[M], body: bytes) -> M:
@@ -131,21 +115,6 @@ def create_app(state: AppState) -> FastAPI:
         out = await run_in_threadpool(ingest.ingest, state, doc, body, key)
         return reply(out.http, out.body)
 
-    async def _leased[M: BaseModel](
-        request: Request, model: type[M], act: Callable[[Machine, M], dict[str, Any]]
-    ) -> JSONResponse:
-        body = await read_body(request, SMALL_BODY)
-        key = await run_in_threadpool(machine_auth, state, request, body)
-        req = parse(model, body)
-        ref = getattr(req, "account_ref")  # noqa: B009 — every lease request model has one
-        if ref not in key.scope.lease:
-            log_event("lease", outcome="key-scope", key_id=key.key_id)
-            raise ApiError(403, "KEY_SCOPE")
-        if ref not in state.config.account_refs:
-            raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
-        rec = await run_in_threadpool(act, key, req)
-        return reply(200, rec)
-
     @app.post("/internal/alerts")
     async def internal_alerts(request: Request) -> JSONResponse:
         body = await read_body(request, SMALL_BODY)
@@ -155,41 +124,6 @@ def create_app(state: AppState) -> FastAPI:
             raise ApiError(403, "KEY_SCOPE")
         req = parse(alerts_relay.AlertIn, body)
         return reply(200, await run_in_threadpool(alerts_relay.relay, state, req, key.key_id))
-
-    @app.post("/lease/acquire")
-    async def lease_acquire(request: Request) -> JSONResponse:
-        def act(_: Machine, r: AcquireReq) -> dict[str, Any]:
-            with state.session_factory() as s:
-                return leases.acquire(state, s, r.account_ref, r.holder, r.ttl_s)
-
-        return await _leased(request, AcquireReq, act)
-
-    @app.post("/lease/renew")
-    async def lease_renew(request: Request) -> JSONResponse:
-        def act(_: Machine, r: RenewReq) -> dict[str, Any]:
-            with state.session_factory() as s:
-                return leases.renew(state, s, r.account_ref, r.holder, r.token, r.ttl_s)
-
-        return await _leased(request, RenewReq, act)
-
-    @app.post("/lease/release")
-    async def lease_release(request: Request) -> JSONResponse:
-        def act(_: Machine, r: ReleaseReq) -> dict[str, Any]:
-            with state.session_factory() as s:
-                return leases.release(state, s, r.account_ref, r.holder, r.token)
-
-        return await _leased(request, ReleaseReq, act)
-
-    @app.get("/lease/{account_ref}")
-    def lease_get(account_ref: str, request: Request) -> JSONResponse:
-        key = machine_auth(state, request, b"")
-        if account_ref not in key.scope.lease:
-            raise ApiError(403, "KEY_SCOPE")
-        with state.session_factory() as s:
-            rec = leases.current(state, s, account_ref)
-        if rec is None:
-            raise ApiError(404, "NO_LEASE")
-        return reply(200, rec)
 
     # ---- owner writes ----------------------------------------------------------------------------------------------
 
@@ -294,21 +228,35 @@ def create_app(state: AppState) -> FastAPI:
 
         return _read(request, "audit", full)
 
-    @app.get("/tca")
-    def get_tca(
-        request: Request,
-        engine: str | None = Query(default=None, pattern=r"^[a-z][a-z0-9_]{1,23}$"),
-        limit: int = Query(default=30, ge=1, le=100),
-    ) -> JSONResponse:
-        return _read(request, "tca", lambda s: reads.reports(s, "tca", engine, limit))
+    def _report_route(path: str, name: str, kind: str) -> None:
+        def handler(
+            request: Request,
+            engine: str | None = Query(default=None, pattern=r"^[a-z][a-z0-9_]{1,23}$"),
+            limit: int = Query(default=30, ge=1, le=100),
+        ) -> JSONResponse:
+            return _read(request, name, lambda s: reads.reports(s, kind, engine, limit))
 
-    @app.get("/drift")
-    def get_drift(
+        app.get(path)(handler)
+
+    for _path, _name, _kind in (
+        ("/tca", "tca", "tca"),
+        ("/drift", "drift", "drift"),
+        ("/attribution", "attribution", "attribution"),
+        ("/replay", "replay", "replay_parity"),
+        ("/gates", "gates", "gate"),
+    ):
+        _report_route(_path, _name, _kind)
+
+    @app.get("/trades")
+    def get_trades(
         request: Request,
+        since: dt.datetime,
         engine: str | None = Query(default=None, pattern=r"^[a-z][a-z0-9_]{1,23}$"),
-        limit: int = Query(default=30, ge=1, le=100),
+        limit: int = Query(default=200, ge=1, le=500),
     ) -> JSONResponse:
-        return _read(request, "drift", lambda s: reads.reports(s, "drift", engine, limit))
+        if since.tzinfo is None:
+            raise ApiError(422, "INVALID", errors=["/since: needs a time zone"])
+        return _read(request, "trades", lambda s: reads.trades(s, engine, since, limit))
 
     @app.get("/health")
     def get_health(request: Request) -> JSONResponse:

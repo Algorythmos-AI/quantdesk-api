@@ -3,9 +3,12 @@ data; routes decide who may call. Stored documents were validated and denylisted
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 import re
 from typing import Any, Final
 
+from quantdesk_core.ids import CLIENT_ORDER_ID_RE
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -149,3 +152,103 @@ def reports(s: Session, kind: str, engine: str | None, limit: int) -> dict[str, 
     if engine:
         q = q.where(ResearchReport.engine == engine)
     return {"kind": kind, "reports": [r.body for r in s.execute(q).scalars()]}
+
+
+CLOSING_LEGS: Final = frozenset({"p", "x", "f"})  # protect, exit, flatten: the orders that close what an entry opened
+FILLS: Final = ("fill", "partial_fill")
+MAX_TRADES: Final = 500
+
+
+def _last_fill(events: list[OrderEvent]) -> tuple[float, float] | None:
+    """(qty, avg price) of one order from its newest fill event (a fill event carries the order's running quantity)."""
+    fills = [e for e in events if e.event in FILLS and e.qty_filled and e.avg_price]
+    if not fills:
+        return None
+    last = max(fills, key=lambda e: e.seq)
+    return float(last.qty_filled or 0), float(last.avg_price or 0)
+
+
+def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> dict[str, Any]:
+    """Booked trades derived from order events alone, newest close first.
+
+    An intent's orders share its id: the entry order's client id ends `-e<n>`, and what closes it (`-p` protective stop,
+    `-x` exit, `-f` flatten) carries the same intent id. A trade is booked when closing fills reach the entry's filled
+    quantity. Realised dollars = (closing value - entry value) for a buy, the reverse for a sell, times 100 for an
+    option; R = dollars / the intent's `risk.max_loss_usd`, read from the `intent_received` event, whose `raw` is the
+    intent as a JSON string. Without that intent, side and risk are unknown, so the trade is counted in `unpriced` and
+    not listed (never guessed).
+    """
+    q = select(OrderEvent.intent_id).where(OrderEvent.event.in_(FILLS), OrderEvent.ts >= since)
+    if engine:
+        q = q.where(OrderEvent.engine == engine)
+    ids = sorted(set(s.execute(q.distinct().limit(MAX_TRADES * 4)).scalars()))
+    out: list[dict[str, Any]] = []
+    unpriced = open_ = 0
+    for intent_id in ids:
+        evs = list(s.execute(select(OrderEvent).where(OrderEvent.intent_id == intent_id)).scalars())
+        legs: dict[str, list[OrderEvent]] = {}
+        for e in evs:
+            m = CLIENT_ORDER_ID_RE.fullmatch(e.client_order_id or "")
+            if m:
+                legs.setdefault(m.group(0), []).append(e)
+        entry = [
+            (_last_fill(v), v)
+            for k, v in legs.items()
+            if CLIENT_ORDER_ID_RE.fullmatch(k) and k.split("-")[-1][0] == "e"
+        ]
+        closing = [(_last_fill(v), v) for k, v in legs.items() if k.split("-")[-1][0] in CLOSING_LEGS]
+        entry_fills = [f for f, _ in entry if f]
+        close_fills = [f for f, _ in closing if f]
+        if not entry_fills:
+            continue
+        qty = sum(q_ for q_, _ in entry_fills)
+        closed_qty = sum(q_ for q_, _ in close_fills)
+        if closed_qty < qty:
+            open_ += 1
+            continue
+        intent = _intent_of(evs)
+        if intent is None:
+            unpriced += 1
+            continue
+        entry_val = sum(q_ * p for q_, p in entry_fills)
+        close_val = sum(q_ * p for q_, p in close_fills)
+        mult = 100.0 if intent.get("asset_class") == "option" else 1.0
+        usd = (close_val - entry_val if intent.get("side") == "buy" else entry_val - close_val) * mult
+        risk = float((intent.get("risk") or {}).get("max_loss_usd") or 0)
+        closed_at = max(e.ts for _, v in closing for e in v if e.event in FILLS)
+        first = evs[0]
+        out.append(
+            {
+                "intent_id": intent_id,
+                "engine": first.engine,
+                "asset_class": intent.get("asset_class"),
+                "symbol": intent.get("symbol"),
+                "side": intent.get("side"),
+                "qty": qty,
+                "entry_avg": round(entry_val / qty, 6),
+                "exit_avg": round(close_val / closed_qty, 6),
+                "realised_usd": round(usd, 2),
+                "max_loss_usd": risk or None,
+                "r": round(usd / risk, 4) if risk > 0 else None,
+                "closed_at": iso_utc(closed_at),
+            }
+        )
+    out.sort(key=lambda t: t["closed_at"], reverse=True)
+    return {
+        "since": iso_utc(since),
+        "trades": out[: min(max(limit, 1), MAX_TRADES)],
+        "open": open_,
+        "unpriced": unpriced,
+    }
+
+
+def _intent_of(evs: list[OrderEvent]) -> dict[str, Any] | None:
+    for e in sorted(evs, key=lambda e: e.seq):
+        if e.event == "intent_received" and e.doc.get("raw"):
+            try:
+                doc = json.loads(e.doc["raw"])
+            except ValueError:
+                return None
+            if isinstance(doc, dict) and doc.get("kind") == "entry" and isinstance(doc.get("risk"), dict):
+                return doc
+    return None

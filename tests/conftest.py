@@ -246,7 +246,6 @@ def api_config(jwks_path: Path) -> dict[str, Any]:
         "engines": ["gap_hunter", "options_clone"],
         "expected_services": {"execution": {"stale_after_s": 60}, "market-data": {"stale_after_s": 60}},
         "snapshot_stale_s": 30,
-        "lease": {"min_ttl_s": 5, "max_ttl_s": 120},
     }
 
 
@@ -255,11 +254,10 @@ DEFAULT_SCOPES: dict[str, Any] = {
         "gateway-1": {
             "ingest": ["snapshot", "order_events", "health", "disarm"],
             "read": ["control"],
-            "lease": ["live-main"],
             "services": ["execution"],
         },
         "routine": {"ingest": ["radar", "options", "journal"]},
-        "clone": {"read": ["focus", "edition"], "lease": ["live-main"]},
+        "clone": {"read": ["focus", "edition"]},
         "console": {
             "read": [
                 "snapshot",
@@ -268,6 +266,10 @@ DEFAULT_SCOPES: dict[str, Any] = {
                 "audit",
                 "tca",
                 "drift",
+                "attribution",
+                "replay",
+                "gates",
+                "trades",
                 "health",
                 "sse",
                 "control",
@@ -450,13 +452,34 @@ def health_doc(
 
 
 def research_doc(kind: str = "tca", run_id: str = "tca-1", as_of: str | None = None) -> dict[str, Any]:
+    """quantdesk-research's own report (tca, attribution, drift, replay_parity); `run_id` is unused (the api derives it)."""
+    extra: dict[str, Any] = {}
+    if kind == "replay_parity":
+        extra["replay"] = {
+            "verdict": "insufficient", "required_sessions": 5, "sessions_total": 0, "sessions_identical": 0,
+            "sessions_passed": 0, "registered_codes": [], "registered_decision_changes": [],
+        }  # fmt: skip
+    return {
+        **extra,
+        "schema": "quantdesk/research-report",
+        "schema_version": 1,
+        "kind": kind,
+        "engine": "gap_hunter",
+        "generated_at": (as_of or iso(NOW)).replace("+00:00", "Z"),
+        "producer": {"name": "quantdesk-research", "version": "0.1.0"},
+        "days": [],
+    }
+
+
+def gate_doc(run_id: str = "gate-1", as_of: str | None = None) -> dict[str, Any]:
+    """The api-local gate report."""
     return {
         "schema": "quantdesk/research_report@1",
-        "kind": kind,
+        "kind": "gate",
         "run_id": run_id,
         "as_of": as_of or iso(NOW),
         "session": "2026-12-01",
         "engine": "gap_hunter",
-        "metrics": {"slippage_bps": 1.5, "fill_rate": 0.9},
-        "rows": [{"key": "d-1", "values": {"slippage_bps": 2.0, "note": "ok"}}],
+        "metrics": {"sessions_passed": 4, "required_sessions": 5},
+        "rows": [{"key": "d-1", "values": {"passed": 1.0, "note": "ok"}}],
     }

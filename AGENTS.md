@@ -36,6 +36,6 @@ on a deployed api, creates a TOTP secret for a real deployment, or edits the own
 8. **Fail closed.** No scope, no JWKS, no policy file, a stale source, an unwritable audit row for an arming: refuse. Never add a
    fallback, a default ceiling or an "allow if unreadable".
 9. **Every known failure and rule gets a named test.** Authentication refusals are one answer; owner routes refuse machine keys
-   first; the audit chain verifies; a lease token never resets.
+   first; the audit chain verifies.
 10. **Pages and logs carry no symbol, price, account number or secret.** Logs are JSON lines, one event per line.
 11. **Time.** Storage and the audit in UTC with an offset (`UTCDateTime`, `iso_utc`); market logic in America/New_York; never a naive time.

@@ -247,3 +247,73 @@ def test_sse_cursor_parsing_is_strict() -> None:
 def test_sse_route_needs_auth(world: World) -> None:
     assert world.client.get("/sse").status_code == 401
     assert world.get("/sse", "clone").status_code == 403  # a key without the read
+
+
+# ---- trades, derived from order events ------------------------------------------------------------------------------
+
+
+def _trade_events(
+    world: World, n: int, side: str = "buy", entry: float = 10.0, exit_: float = 11.0, closing: str = "x"
+) -> str:
+    intent = f"qd-gap_hunter-20261201-{n:016x}"
+    raw = json.dumps(
+        {"kind": "entry", "side": side, "asset_class": "stock", "symbol": "AAA", "risk": {"max_loss_usd": 5.0}}
+    )
+    ev = [
+        order_event(1, intent, event="intent_received", raw=raw, client_order_id=None),
+        order_event(2, intent, event="fill", qty_filled=2, avg_price=entry, client_order_id=f"{intent}-e0"),
+        order_event(3, intent, event="fill", qty_filled=2, avg_price=exit_, client_order_id=f"{intent}-{closing}0"),
+    ]
+    for i, e in enumerate(ev):
+        e["seq"] = n * 10 + i
+    assert world.post("/ingest/order_events", ev).status_code == 200
+    world.clock.advance(1)
+    return intent
+
+
+def test_trades_are_booked_with_realised_dollars_and_r(world: World) -> None:
+    long = _trade_events(world, 1)
+    short = _trade_events(world, 2, side="sell", entry=10.0, exit_=9.5, closing="p")
+    got = world.get("/trades?since=2026-12-01T00:00:00Z", "console").json()
+    by = {t["intent_id"]: t for t in got["trades"]}
+    assert by[long]["realised_usd"] == 2.0 and by[long]["r"] == 0.4 and by[long]["qty"] == 2
+    assert by[short]["realised_usd"] == 1.0 and by[short]["side"] == "sell"
+    assert got["open"] == 0 and got["unpriced"] == 0
+    assert world.get("/trades?since=2026-12-01T00:00:00Z&engine=options_clone", "console").json()["trades"] == []
+    assert world.get("/trades?since=2027-01-01T00:00:00Z", "console").json()["trades"] == []
+
+
+def test_trades_options_use_the_contract_multiplier_and_open_or_unpriced_ones_are_counted_not_listed(
+    world: World,
+) -> None:
+    intent = "qd-gap_hunter-20261201-00000000000000aa"
+    raw = json.dumps({"kind": "entry", "side": "buy", "asset_class": "option", "risk": {"max_loss_usd": 50.0}})
+    ev = [order_event(1, intent, event="intent_received", raw=raw, client_order_id=None)]
+    ev += [order_event(2, intent, event="fill", qty_filled=1, avg_price=1.0, client_order_id=f"{intent}-e0")]
+    ev += [order_event(3, intent, event="fill", qty_filled=1, avg_price=1.5, client_order_id=f"{intent}-x0")]
+    assert world.post("/ingest/order_events", ev).status_code == 200
+    world.clock.advance(1)
+    _trade_events(world, 3)  # then one with no intent_received at all, and one still open
+    no_intent = "qd-gap_hunter-20261201-00000000000000bb"
+    world.post(
+        "/ingest/order_events",
+        [
+            order_event(1, no_intent, event="fill", qty_filled=1, avg_price=1, client_order_id=f"{no_intent}-e0"),
+            order_event(2, no_intent, event="fill", qty_filled=1, avg_price=2, client_order_id=f"{no_intent}-x0"),
+        ],
+    )
+    world.clock.advance(1)
+    still = "qd-gap_hunter-20261201-00000000000000cc"
+    world.post(
+        "/ingest/order_events",
+        order_event(1, still, event="fill", qty_filled=1, avg_price=1, client_order_id=f"{still}-e0"),
+    )
+    got = world.get("/trades?since=2026-12-01T00:00:00Z", "console").json()
+    opt = next(t for t in got["trades"] if t["intent_id"] == intent)
+    assert opt["realised_usd"] == 50.0 and opt["r"] == 1.0
+    assert got["unpriced"] == 1 and got["open"] == 1 and len(got["trades"]) == 2
+
+
+def test_trades_need_a_zone_and_the_read_scope(world: World) -> None:
+    assert world.get("/trades?since=2026-12-01T00:00:00", "console").status_code == 422
+    assert world.get("/trades?since=2026-12-01T00:00:00Z", "clone").status_code == 403

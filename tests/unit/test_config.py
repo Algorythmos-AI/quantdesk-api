@@ -48,7 +48,7 @@ def test_scopes_parse_strictly() -> None:
         None, "", "{", "[]", {}, {"keys": {}}, {"keys": {"Bad Key": {"read": ["focus"]}}}, {"keys": {"k1": {}}},
         {"keys": {"k1": {"ingest": ["nonsense"]}}}, {"keys": {"k1": {"read": ["nonsense"]}}},
         {"keys": {"k1": {"ingest": ["radar"], "extra": []}}}, {"keys": {"k1": {"ingest": ["health"]}}},
-        {"keys": {"k1": {"ingest": ["radar", "radar"]}}}, {"keys": {"k1": {"lease": ["Bad Ref"]}}},
+        {"keys": {"k1": {"ingest": ["radar", "radar"]}}},
         {"keys": {"k1": {"ingest": []}}}, {"extra": 1, "keys": {"k1": {"read": ["focus"]}}},
     ]  # fmt: skip
     for raw in bad:

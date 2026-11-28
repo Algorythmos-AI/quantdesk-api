@@ -146,17 +146,6 @@ class AuditAnchor(Base):
     chain_ok: Mapped[bool] = mapped_column()
 
 
-class Lease(Base):
-    """One lease per account_ref. The token only ever increases: it is never reset by a release or an expiry."""
-
-    __tablename__ = "leases"
-    account_ref: Mapped[str] = mapped_column(String(32), primary_key=True)
-    holder: Mapped[str] = mapped_column(String(64))
-    token: Mapped[int] = mapped_column(BigInt)
-    expires_at: Mapped[dt.datetime] = mapped_column(UTCDateTime)
-    updated_at: Mapped[dt.datetime] = mapped_column(UTCDateTime)
-
-
 class ReplaySeen(Base):
     """Signatures already accepted inside the replay window (a captured request cannot be sent twice)."""
 

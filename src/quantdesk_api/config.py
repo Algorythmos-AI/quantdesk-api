@@ -80,7 +80,7 @@ class ApiConfig(_Strict):
     account_refs: list[str] = Field(min_length=1, max_length=8)
     engines: list[str] = Field(min_length=1, max_length=16)
     expected_services: dict[str, ServiceExpectation] = Field(min_length=1)
-    snapshot_stale_s: int = Field(default=30, ge=5, le=3600)
+    snapshot_stale_s: int = Field(default=90, ge=5, le=3600)
 
     @field_validator("account_refs")
     @classmethod

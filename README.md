@@ -50,13 +50,15 @@ Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_CONTR
 | `qd_api_db_password` | the Postgres role's password (the api only ever builds a Postgres URL) |
 | `qd_ingest_keys` | JSON `{"<key id>": "<secret>"}` for every machine key |
 | `qd_totp_secret` | the arming step-up secret, base32 |
-| `qd_ntfy_topic`, `qd_hc_ping_key` | pages and the dead-man pings for the two jobs |
+| `qd_ntfy_topic`, `qd_hc_ping_key` | pages and the dead-man pings for the jobs |
 
 **Kill file:** the api writes core's `<control dir>/ROOT` (root) or `<control dir>/<engine>` as the contract's `kill` JSON record, never a touched `KILL`.
 
 **Access JWKS:** `access.jwks_url` (optional) is re-fetched through `HTTPS_PROXY` on a kid miss, when the file is older than `jwks_refresh_s`, and hourly by the `jwks-refresh` job; the last good file stays on any failure.
 
 **Focus freeze:** from 09:25 New York on a session, an options edition replaces that session's held edition only if nothing but run, time and pre-market check differ (409 `frozen` otherwise); the newest pre-market check is kept apart and put back on the served edition.
+
+**Staleness:** execution publishes a snapshot and a health beat every 60 s. `snapshot_stale_s` is 90 (one missed beat plus the HMAC window's slack is still current, two are stale) and each expected service's `stale_after_s` is 150 (two missed 60 s beats and a margin before it reads `down`); `market-data` is expected because it publishes every 60 s. Shorten them only with the publishers' cadence.
 
 `config/api.example.json` and `config/scopes.example.json` show the two policy files. `api.json` has no defaults for the arming
 ceilings and a missing or invalid one stops the api from starting.
@@ -68,14 +70,14 @@ make bootstrap   # hash-locked dev set into ../.venv, then quantdesk-core from .
 make ci          # ruff, mypy --strict, pytest (SQLite layer, network blocked), contract lock, no test doubles
 make test-pg     # the same tests on Postgres 16 in a container (needs Docker; CI job test-postgres)
 make docker      # needs BuildKit and GH_TOKEN (read-only on quantdesk-core)
-python -m quantdesk_api [serve|migrate|anchor|digest]
+python -m quantdesk_api [serve|migrate|anchor|digest|jwks]
 ```
 
 ## Deploy
 
 CI publishes `ghcr.io/algorythmos-ai/quantdesk-api` on `integration` and `main` (digest in the job summary); the host pulls it
-by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first. `jobs.yaml` holds the two scheduled
-jobs (compose service `job`): the audit anchor at 16:50 New York and the health digest at 07:00. The anchor verifies the whole
+by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first. `jobs.yaml` holds the three scheduled
+jobs (compose service `job`, project `qd-platform`): the audit anchor at 16:50 New York, the health digest at 07:00, and `jwks-refresh` (`python -m quantdesk_api jwks`, hourly at :07), which re-fetches the Access JWKS from `access.jwks_url` through `QD_PROXY_URL`, keeps the last good file on any failure and exits non-zero when it could not refresh. The anchor verifies the whole
 chain, records its head, appends it to `/data/audit-anchors.jsonl` (a core hash-chained file the host's anchor job can carry
 off the host) and checks that the previous anchor still holds; a break pages at priority 5 and exits non-zero.
 

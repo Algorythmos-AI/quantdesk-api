@@ -30,7 +30,7 @@ from quantdesk_core import publish
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
-from quantdesk_api import contracts, totp
+from quantdesk_api import audit, contracts, totp
 from quantdesk_api.app import create_app
 from quantdesk_api.config import Runtime, load_config
 from quantdesk_api.db import make_sessionmaker
@@ -304,6 +304,8 @@ def world(engine: Engine, tmp_path: Path) -> Iterator[World]:
     (cfg_dir / "api.json").write_text(json.dumps(api_config(jwks)))
     (cfg_dir / "scopes.json").write_text(json.dumps(DEFAULT_SCOPES))
     runtime = Runtime(cfg_dir / "api.json", cfg_dir / "scopes.json", control, data, secrets_dir)
+    for name in ("control-fallback.jsonl", "audit-anchors.jsonl"):  # what `serve --init` does on a new host
+        audit.init_journal(data / name, {"init": name})
     clock = Clock()
     state = AppState(
         runtime, load_config(runtime.config_path), make_sessionmaker(engine), clock, contracts.assert_bundle()

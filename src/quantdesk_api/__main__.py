@@ -11,10 +11,12 @@ from quantdesk_core.alerts import Alerts
 from quantdesk_core.config import ConfigError, read_secret
 from quantdesk_core.hc import HealthChecks
 
-from quantdesk_api import contracts, jobs, logs, migrate
+from quantdesk_api import audit, contracts, jobs, logs, migrate
 from quantdesk_api.app import create_app
 from quantdesk_api.config import SECRET_HC, SECRET_NTFY, Runtime, StartupError, database_url, load_config
+from quantdesk_api.control import FALLBACK_FILE
 from quantdesk_api.db import make_engine, make_sessionmaker
+from quantdesk_api.jobs import ANCHORS_FILE
 from quantdesk_api.state import AppState
 from quantdesk_api.timeutil import utcnow
 
@@ -50,7 +52,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     cmd = args[0] if args else "serve"
     logs.configure()
-    if cmd not in COMMANDS or len(args) > 1:
+    init = args == ["serve", "--init"]
+    if cmd not in COMMANDS or (len(args) > 1 and not init):
         print(f"usage: python -m quantdesk_api [{'|'.join(COMMANDS)}]", file=sys.stderr)
         return 2
     runtime = Runtime.from_environ(os.environ)
@@ -63,6 +66,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise StartupError("DB_NOT_AT_HEAD")
         if cmd == "migrate":
             return 0
+        if init:  # the one place the journals are created: only when absent, only when asked
+            for name, what in ((FALLBACK_FILE, "fallback"), (ANCHORS_FILE, "anchors")):
+                made = audit.init_journal(runtime.data_dir / name, {"init": what, "at": state.now().isoformat()})
+                logs.log_event("init", journal=what, created=made)
         if cmd == "serve":
             host = "0.0.0.0"  # noqa: S104 — the container's own network; the compose file publishes nothing
             uvicorn.run(create_app(state), host=host, port=8000, log_config=None, access_log=False, server_header=False)

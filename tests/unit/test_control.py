@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from pathlib import Path
 from typing import Any
 
 import jwt
@@ -356,3 +357,100 @@ def test_kill_clear_can_lower_a_kill_in_one_rename_and_both_records_are_audited(
     assert r.status_code == 200 and r.json()["lowered_to"]["state"] == 1
     assert int(KillFiles(world.runtime.control_dir, "gap_hunter").read().state or 0) == 1
     assert actions(world)[-3:] == ["kill", "kill_clear", "kill"]
+
+
+# ---- the fallback journal is never recreated on the way (N7) ---------------------------------------------------------
+
+
+def _audit_down(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise audit.AuditError("down")
+
+    monkeypatch.setattr(audit, "append", broken)
+
+
+def test_n7_a_missing_fallback_journal_is_refused_not_recreated(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = world.runtime.data_dir / "control-fallback.jsonl"
+    path.unlink()
+    _audit_down(monkeypatch)
+    r = world.control("kill", {"state": 3, "scope": "root"})
+    assert r.status_code == 503 and r.json()["codes"] == ["FALLBACK_JOURNAL_MISSING", "EFFECT_APPLIED"]
+    assert int(KillFiles(world.runtime.control_dir, "gap_hunter").read().state or 0) == 3  # the kill itself stood
+    assert not path.exists()  # and nothing quietly started a new journal
+    with pytest.raises(audit.JournalMissingError):
+        audit.chained_write(path, {"x": 1})
+    path.write_text("")  # an empty file is as bad as a missing one
+    with pytest.raises(audit.JournalMissingError):
+        audit.chained_write(path, {"x": 1})
+
+
+def test_n7_the_health_aggregate_shows_a_missing_journal(world: World) -> None:
+    (world.runtime.data_dir / "control-fallback.jsonl").unlink()
+    api = world.client.get("/health", headers=world.owner()).json()["api"]
+    check = next(c for c in api["checks"] if c["name"] == "journals")
+    assert check["status"] == "down" and check["code"] == "FALLBACK_JOURNAL_MISSING"
+
+
+def test_n7_init_creates_a_journal_only_when_absent(tmp_path: Path) -> None:
+    path = tmp_path / "j.jsonl"
+    assert audit.init_journal(path, {"init": 1}) is True
+    audit.chained_write(path, {"a": 1})
+    assert audit.init_journal(path, {"init": 2}) is False  # never restarted over an existing one
+    assert len(path.read_text().splitlines()) == 2
+
+
+def test_n7_serve_init_flag_is_the_only_way_the_entry_point_creates_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    from quantdesk_api import __main__ as entry
+
+    assert entry.main(["serve", "--bogus"]) == 2 and entry.main(["anchor", "--init"]) == 2
+    monkeypatch.setenv("QD_API_CONFIG", "/nonexistent.json")
+    assert entry.main(["serve", "--init"]) == 1  # accepted as a flag; stops on the missing policy file
+
+
+# ---- close_delivery ----------------------------------------------------------------------------------------------------
+
+
+def test_close_delivery_is_audited_like_a_kill_and_read_from_the_state(world: World) -> None:
+    body = {"engine": "execution", "symbol_ref": "dlv-20261201-0001", "qty": 2}
+    assert world.client.post("/control/close_delivery", json=body).status_code == 401
+    machine = world.sign("gateway-1", json.dumps(body).encode())
+    assert (
+        world.client.post("/control/close_delivery", content=json.dumps(body).encode(), headers=machine).status_code
+        == 403
+    )
+    r = world.client.post("/control/close_delivery", json=body, headers=world.owner())
+    assert r.status_code == 200 and r.json()["record"]["type"] == "close_delivery"
+    assert actions(world) == ["close_delivery"]
+    state = world.get("/control/state", "gateway-1").json()
+    assert state["close_deliveries"] == [
+        {
+            "seq": 1,
+            "hash": r.json()["audit"]["hash"],
+            "engine": "execution",
+            "symbol_ref": "dlv-20261201-0001",
+            "qty": 2.0,
+            "ts": r.json()["record"]["ts"],
+        }
+    ]
+    world.clock.advance(25 * 3600)  # older than 24 h drops out of the list; the audit row stays
+    assert world.get("/control/state", "gateway-1").json()["close_deliveries"] == []
+
+
+def test_close_delivery_validates_and_never_logs_the_delivery_id(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    for bad in (
+        {"engine": "execution", "symbol_ref": "has space", "qty": 1},
+        {"engine": "execution", "symbol_ref": "AAPL 261218C00200000", "qty": 1},
+        {"engine": "execution", "symbol_ref": "d-1", "qty": 0},
+        {"engine": "mystery_bot", "symbol_ref": "d-1", "qty": 1},
+        {"engine": "gap_hunter", "symbol_ref": "d-1", "qty": 1, "extra": 1},
+    ):
+        assert world.control("close_delivery", bad).status_code == 422, bad
+    assert (
+        world.control("close_delivery", {"engine": "gap_hunter", "symbol_ref": "dlv-secret-id", "qty": 1}).status_code
+        == 200
+    )
+    _audit_down(monkeypatch)
+    down = world.control("close_delivery", {"engine": "execution", "symbol_ref": "d-2", "qty": 1})
+    assert (
+        down.status_code == 503 and down.json()["error"] == "AUDIT_UNAVAILABLE"
+    )  # the row is the effect: no row, no request

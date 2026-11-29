@@ -140,12 +140,21 @@ def verify(session: Session, *, start: int = 1, stop: int | None = None) -> list
     return breaks
 
 
+class JournalMissingError(ledger.LedgerWriteError):
+    """The journal file is not there (or is empty). It is never recreated on the way: `serve --init` creates it."""
+
+
 def chained_write(path: Path, rec: Mapping[str, Any]) -> None:
-    """Append `rec` to a core hash-chained journal file, creating it first when it is missing or empty (core's `append`
-    never creates one). Raises ledger.LedgerWriteError."""
+    """Append `rec` to a core hash-chained journal that already exists. A missing or empty file is refused
+    (JournalMissingError): a journal that vanished must not quietly start again, the owner has to look."""
     if not path.exists() or path.stat().st_size == 0:
-        if path.exists():
-            raise ledger.LedgerWriteError("an empty journal file: the owner must look")
-        ledger.create(path, rec)
-    else:
-        ledger.append(path, rec)
+        raise JournalMissingError("the journal file is missing or empty")
+    ledger.append(path, rec)
+
+
+def init_journal(path: Path, rec: Mapping[str, Any]) -> bool:
+    """Create the journal with `rec` as its genesis line when it is absent. True when created, False when it exists."""
+    if path.exists():
+        return False
+    ledger.create(path, rec)
+    return True

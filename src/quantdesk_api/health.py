@@ -71,6 +71,9 @@ def api_checks(state: AppState, s: Session, now: dt.datetime) -> list[dict[str, 
     out.append(_check("access_jwks", jwks_ok, "ACCESS_JWKS_UNAVAILABLE", now))
     kill_ok = not KillFiles(state.runtime.control_dir, ROOT_PROBE).read().unreadable
     out.append(_check("control_dir", kill_ok, "CONTROL_DIR_UNREADABLE", now))
+    journals = [state.runtime.data_dir / n for n in ("control-fallback.jsonl", "audit-anchors.jsonl")]
+    present = all(p.is_file() and p.stat().st_size > 0 for p in journals)
+    out.append(_check("journals", present, "FALLBACK_JOURNAL_MISSING", now))
     return out
 
 

@@ -146,7 +146,7 @@ def test_anchor_job_records_the_head_and_a_chained_anchor_file(world: World) -> 
         assert a.seq == 3 and a.chain_ok
     path = world.runtime.data_dir / jobs.ANCHORS_FILE
     assert verify_chain(path) == []
-    assert json.loads(path.read_text().splitlines()[0])["seq"] == 3
+    assert json.loads(path.read_text().splitlines()[-1])["seq"] == 3
 
 
 def test_anchor_job_detects_a_cut_tail_and_a_rewritten_row(world: World) -> None:

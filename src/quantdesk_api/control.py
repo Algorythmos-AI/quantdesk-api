@@ -89,6 +89,14 @@ class KillRequest(_KillScope):
     reason_code: str = Field(default="OWNER", pattern=REASON)
 
 
+class CloseDeliveryRequest(_Req):
+    """Close an option exercise/assignment delivery. `symbol_ref` is the gateway's delivery id (never a raw symbol)."""
+
+    engine: str = Field(pattern=ENGINE_FIELD)
+    symbol_ref: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,64}$")
+    qty: float = Field(gt=0, le=100_000, allow_inf_nan=False)
+
+
 class KillClearRequest(_KillScope):
     reason_code: str = Field(pattern=REASON)  # required: clearing a kill needs a reason
     lower_to: Literal[1, 2] | None = None  # replace the kill with a lower one in a single rename instead of removing it
@@ -154,6 +162,7 @@ def control_state(state: AppState, s: Session) -> dict[str, Any]:
         "arms": [arm_state(s, ref, now) for ref in state.config.account_refs],
         "kill": kill_state(state),
         "audit_head": {"seq": seq, "hash": head},
+        "close_deliveries": close_deliveries(s, now),
     }
 
 
@@ -353,6 +362,9 @@ def _record_kill(
         log_event("control", outcome="audit_failed_after_effect", action=action, level=logging.ERROR)
         try:
             audit.chained_write(state.runtime.data_dir / FALLBACK_FILE, {"action": action, "record": rec})
+        except audit.JournalMissingError as e:  # the effect is done and nothing recorded it: say so loudly
+            log_event("control", outcome="fallback_journal_missing", action=action, level=logging.CRITICAL)
+            raise ApiError(503, "FALLBACK_JOURNAL_MISSING", "FALLBACK_JOURNAL_MISSING", "EFFECT_APPLIED") from e
         except Exception:  # noqa: BLE001
             log_event("control", outcome="fallback_failed", action=action, level=logging.ERROR)
         return None
@@ -396,3 +408,58 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest)
         _record_kill(state, s, owner, "kill", lowered, now)
     log_event("control", outcome="kill_clear", scope=req.scope, lowered=lowered is not None, audited=entry is not None)
     return {"record": cleared, "lowered_to": lowered, "audit": entry}
+
+
+# ---- close_delivery ------------------------------------------------------------------------------------------------
+
+DELIVERY_SCHEMA: Final = "quantdesk-api/close_delivery@1"
+DELIVERY_WINDOW: Final = dt.timedelta(hours=24)
+DELIVERY_LIMIT: Final = 50
+
+
+def close_delivery(state: AppState, s: Session, owner: Owner, req: CloseDeliveryRequest) -> dict[str, Any]:
+    """The owner asks the gateway to close a delivered position. The audit row is the whole effect (like arm): it is
+    refused when it cannot be written, and the gateway reads it from `/control/state` (`close_deliveries`)."""
+    now = state.now()
+    if req.engine != "execution" and req.engine not in state.config.engines:
+        raise ApiError(422, "UNKNOWN_ENGINE")
+    rec: dict[str, Any] = {
+        "schema": DELIVERY_SCHEMA,
+        "type": "close_delivery",
+        "engine": req.engine,
+        "symbol_ref": req.symbol_ref,
+        "qty": req.qty,
+        "actor": owner.actor,
+        "ts": to_utc_iso(now),
+    }
+    try:
+        row = audit.append(
+            s,
+            now=now,
+            actor=owner.actor,
+            action="close_delivery",
+            payload={"record": rec, "via": "access"},
+            engine=req.engine,
+        )
+        s.commit()
+    except audit.AuditError as e:
+        s.rollback()
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    log_event("control", outcome="close_delivery", audit_seq=row.seq, qty=req.qty)  # no delivery id, no symbol
+    return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}}
+
+
+def close_deliveries(s: Session, now: dt.datetime) -> list[dict[str, Any]]:
+    """The journaled close requests of the last 24 h (newest 50), oldest first. `seq` only ever grows: the gateway
+    remembers the highest it has acted on."""
+    rows = s.execute(
+        select(AuditRow)
+        .where(AuditRow.action == "close_delivery", AuditRow.ts >= iso_utc(now - DELIVERY_WINDOW))
+        .order_by(AuditRow.seq.desc())
+        .limit(DELIVERY_LIMIT)
+    ).scalars()
+    out = []
+    for r in sorted(rows, key=lambda r: r.seq):
+        rec = _record_of(r)
+        out.append({"seq": r.seq, "hash": r.hash, **{k: rec.get(k) for k in ("engine", "symbol_ref", "qty", "ts")}})
+    return out

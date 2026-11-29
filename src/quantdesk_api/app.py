@@ -152,6 +152,16 @@ def create_app(state: AppState) -> FastAPI:
 
         return reply(200, await run_in_threadpool(act))
 
+    @app.post("/control/close_delivery")
+    async def control_close_delivery(request: Request) -> JSONResponse:
+        owner, req = await _owned(request, control.CloseDeliveryRequest)
+
+        def act() -> dict[str, Any]:
+            with state.session_factory() as s:
+                return control.close_delivery(state, s, owner, req)
+
+        return reply(200, await run_in_threadpool(act))
+
     @app.post("/control/kill")
     async def control_kill(request: Request) -> JSONResponse:
         owner, req = await _owned(request, control.KillRequest)

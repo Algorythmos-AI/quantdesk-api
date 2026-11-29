@@ -15,6 +15,7 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
 | `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
 | `POST /control/disarm`, `/control/kill`, `/control/kill_clear` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. `kill_clear` needs a reason code. |
+| `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
 | `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. |
 | `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. |
 | `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. |
@@ -39,6 +40,25 @@ step after a newer one), five failures in ten minutes lock it. The code and the 
 arming is refused when the audit row cannot be written. `issued_at` and `actor` are set by the server. Kill and disarm are the
 emergency exits and need the Access identity only; a kill takes effect even if the audit chain is down (it is then spooled to
 `/data/control-fallback.jsonl` and logged).
+
+## Reading `close_delivery` requests (for execution)
+
+`GET /control/state` carries `close_deliveries`: the owner's requests of the last 24 hours (newest 50), oldest first:
+
+```
+"close_deliveries": [{"seq": 41, "hash": "<audit row hash>", "engine": "execution", "symbol_ref": "dlv-20261201-0001", "qty": 2.0, "ts": "2026-12-01T15:00:00+00:00"}]
+```
+
+`seq` is the audit chain's row number and only grows: remember the highest one acted on and act on each request once. The same record
+is in `/audit` as `payload.record` (`schema: quantdesk-api/close_delivery@1`). This record type is api-local (core's control contract
+has no such variant).
+
+## Journals
+
+`/data/control-fallback.jsonl` (a kill that took effect while the audit chain was down) and `/data/audit-anchors.jsonl` are core
+hash-chained files and are **never created on the way**: a missing or empty one is refused (`FALLBACK_JOURNAL_MISSING`: a kill
+then answers 503 with `EFFECT_APPLIED`, the kill file having been written; the anchor job exits 1; `/health` shows `journals` down).
+`python -m quantdesk_api serve --init` creates each one, with a genesis line, only when it is absent; run it on a new host.
 
 ## Configuration
 

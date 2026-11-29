@@ -1,0 +1,845 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantdesk.invalid/schemas/research-report.schema.json",
+  "title": "QuantDesk research report",
+  "description": "Numbers and codes only. No symbol, price level, account number or free text: every string is an enum, a date, a version, or a lowercase code. Undefined metrics are null with a count of the orders that lacked them, never zero.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "schema_version",
+    "kind",
+    "engine",
+    "generated_at",
+    "producer",
+    "days"
+  ],
+  "properties": {
+    "schema": {
+      "const": "quantdesk/research-report"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "kind": {
+      "enum": [
+        "tca",
+        "attribution",
+        "drift",
+        "replay_parity"
+      ]
+    },
+    "engine": {
+      "enum": [
+        "gap_hunter",
+        "options_clone"
+      ]
+    },
+    "generated_at": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "producer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "const": "quantdesk-research"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^\\d+\\.\\d+\\.\\d+$"
+        }
+      }
+    },
+    "days": {
+      "type": "array"
+    },
+    "replay": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "tca"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "days": {
+            "items": {
+              "$ref": "#/$defs/tca_day"
+            }
+          }
+        },
+        "not": {
+          "required": [
+            "replay"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "attribution"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "days": {
+            "items": {
+              "$ref": "#/$defs/attribution_day"
+            }
+          }
+        },
+        "not": {
+          "required": [
+            "replay"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "drift"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "days": {
+            "items": {
+              "$ref": "#/$defs/drift_day"
+            }
+          }
+        },
+        "not": {
+          "required": [
+            "replay"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "replay_parity"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "days": {
+            "items": {
+              "$ref": "#/$defs/parity_session"
+            }
+          },
+          "replay": {
+            "$ref": "#/$defs/parity_summary"
+          }
+        },
+        "required": [
+          "replay"
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "tca_day": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "day",
+        "orders",
+        "orders_with_fill",
+        "orders_fully_filled",
+        "orders_canceled",
+        "orders_rejected",
+        "orders_expired",
+        "overfilled_orders",
+        "ordered_qty",
+        "filled_qty",
+        "fill_rate_qty",
+        "fill_rate_orders",
+        "slippage_decision_bps",
+        "slippage_arrival_bps",
+        "spread_paid_bps",
+        "seconds_to_first_fill_mean",
+        "seconds_to_first_fill_p95",
+        "seconds_to_full_fill_mean",
+        "fees",
+        "skipped_events"
+      ],
+      "properties": {
+        "day": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "orders": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orders_with_fill": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orders_fully_filled": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orders_canceled": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orders_rejected": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "orders_expired": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "overfilled_orders": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ordered_qty": {
+          "type": "number"
+        },
+        "filled_qty": {
+          "type": "number"
+        },
+        "fill_rate_qty": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "fill_rate_orders": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "slippage_decision_bps": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "n",
+            "missing",
+            "value"
+          ],
+          "properties": {
+            "n": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "missing": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "value": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        },
+        "slippage_arrival_bps": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "n",
+            "missing",
+            "value"
+          ],
+          "properties": {
+            "n": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "missing": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "value": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        },
+        "spread_paid_bps": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "n",
+            "missing",
+            "value"
+          ],
+          "properties": {
+            "n": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "missing": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "value": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        },
+        "seconds_to_first_fill_mean": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "n",
+            "missing",
+            "value"
+          ],
+          "properties": {
+            "n": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "missing": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "value": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        },
+        "seconds_to_first_fill_p95": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "n",
+            "missing",
+            "value"
+          ],
+          "properties": {
+            "n": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "missing": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "value": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        },
+        "seconds_to_full_fill_mean": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "n",
+            "missing",
+            "value"
+          ],
+          "properties": {
+            "n": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "missing": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "value": {
+              "type": [
+                "number",
+                "null"
+              ]
+            }
+          }
+        },
+        "fees": {
+          "type": "number"
+        },
+        "skipped_events": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "attribution_day": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "day",
+        "trades",
+        "winners",
+        "entry",
+        "exit",
+        "slippage",
+        "fees",
+        "net"
+      ],
+      "properties": {
+        "day": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "trades": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "winners": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "entry": {
+          "type": "number"
+        },
+        "exit": {
+          "type": "number"
+        },
+        "slippage": {
+          "type": "number"
+        },
+        "fees": {
+          "type": "number"
+        },
+        "net": {
+          "type": "number"
+        }
+      }
+    },
+    "drift_day": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "day",
+        "live",
+        "paper",
+        "identical",
+        "explained",
+        "unexplained",
+        "live_only",
+        "paper_only",
+        "agreement_rate",
+        "transitions",
+        "explained_by"
+      ],
+      "properties": {
+        "day": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "live": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "paper": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "identical": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "explained": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unexplained": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "live_only": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "paper_only": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "agreement_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "transitions": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{1,80}$": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "explained_by": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{1,80}$": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "parity_session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "day",
+        "identical",
+        "passed",
+        "categories",
+        "level_changes",
+        "execution_counts",
+        "unregistered_counts",
+        "decision_change_counts"
+      ],
+      "properties": {
+        "day": {
+          "type": "string",
+          "format": "date",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "identical": {
+          "type": "boolean"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "categories": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "candidates",
+            "signals",
+            "entry_decisions",
+            "levels"
+          ],
+          "properties": {
+            "candidates": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reference",
+                "candidate",
+                "matched",
+                "missing",
+                "extra",
+                "changed",
+                "excused"
+              ],
+              "properties": {
+                "reference": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "candidate": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "matched": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "missing": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "extra": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "changed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "excused": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "signals": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reference",
+                "candidate",
+                "matched",
+                "missing",
+                "extra",
+                "changed",
+                "excused"
+              ],
+              "properties": {
+                "reference": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "candidate": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "matched": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "missing": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "extra": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "changed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "excused": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "entry_decisions": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reference",
+                "candidate",
+                "matched",
+                "missing",
+                "extra",
+                "changed",
+                "excused"
+              ],
+              "properties": {
+                "reference": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "candidate": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "matched": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "missing": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "extra": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "changed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "excused": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "levels": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "reference",
+                "candidate",
+                "matched",
+                "missing",
+                "extra",
+                "changed",
+                "excused"
+              ],
+              "properties": {
+                "reference": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "candidate": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "matched": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "missing": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "extra": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "changed": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "excused": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        },
+        "level_changes": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "entry",
+            "stop",
+            "target"
+          ],
+          "properties": {
+            "entry": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "stop": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "target": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "execution_counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{1,80}$": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "unregistered_counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{1,80}$": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "decision_change_counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{1,80}$": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "parity_summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "verdict",
+        "required_sessions",
+        "sessions_total",
+        "sessions_identical",
+        "sessions_passed",
+        "registered_codes",
+        "registered_decision_changes"
+      ],
+      "properties": {
+        "verdict": {
+          "enum": [
+            "pass",
+            "fail",
+            "insufficient"
+          ]
+        },
+        "required_sessions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sessions_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sessions_identical": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "sessions_passed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "registered_codes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{1,80}$"
+          },
+          "uniqueItems": true
+        },
+        "registered_decision_changes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]{1,80}$"
+          },
+          "uniqueItems": true
+        }
+      }
+    }
+  }
+}

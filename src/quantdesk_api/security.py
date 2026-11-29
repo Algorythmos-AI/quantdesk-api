@@ -123,7 +123,7 @@ def machine_auth(state: AppState, request: Request, body: bytes) -> Machine:
         raise ApiError(503, "SCOPES_UNAVAILABLE")
     scope = scopes.keys.get(kid)
     if scope is None:
-        log_event("auth", outcome="no_scope", key_id=kid)
+        log_event("auth", outcome="refused", code="KEY_SCOPE", reason="no_scope_entry", key_id=kid)
         raise ApiError(403, "KEY_SCOPE")
     return Machine(kid, scope)
 
@@ -169,7 +169,9 @@ def read_auth(state: AppState, request: Request, name: str) -> Principal:
     if has_machine_headers(request):
         m = machine_auth(state, request, b"")
         if name not in m.scope.read:
-            log_event("auth", outcome="read_not_in_scope", key_id=m.key_id, read=name)
+            log_event(
+                "auth", outcome="refused", code="KEY_SCOPE", reason="read_not_in_scope", key_id=m.key_id, read=name
+            )
             raise ApiError(403, "KEY_SCOPE")
         return m
     return owner_auth(state, request)

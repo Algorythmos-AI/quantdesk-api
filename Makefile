@@ -8,7 +8,7 @@ IMAGE ?= quantdesk-api:local
 CORE_SHA := $(shell cat CORE_SHA)
 CORE_SRC ?= ../quantdesk-core
 
-.PHONY: ci bootstrap core lint format typecheck test test-pg contracts contracts-write doubles docker lock
+.PHONY: ci bootstrap core core-export lint format typecheck test test-pg contracts contracts-write doubles docker lock
 
 ci: lint typecheck test contracts doubles
 
@@ -49,9 +49,14 @@ contracts-write:
 doubles:
 	$(PY) scripts/check_no_test_doubles.py src/quantdesk_api
 
-# GH_TOKEN reads the private quantdesk-core repository during the build (BuildKit secret, never stored in a layer).
-docker:
-	docker build --secret id=gh_token,env=GH_TOKEN -t $(IMAGE) .
+# The image builds offline from an export of core at CORE_SHA (git archive of the commit, never a working tree).
+# CI makes the same export after its token checkout of core.
+core-export:
+	mkdir -p .core
+	git -C $(CORE_SRC) archive $(CORE_SHA) | tar -x -C .core
+
+docker: core-export
+	docker build --build-context core=.core -t $(IMAGE) .
 
 lock:
 	uv pip compile pyproject.toml --generate-hashes --universal --python-version 3.12 -c ../quantdesk-core/requirements.txt -o requirements.txt

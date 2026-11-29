@@ -40,7 +40,12 @@ def test_owner_write_routes_refuse_any_request_that_carries_a_machine_key(world:
         assert r.status_code == 403 and r.json()["error"] == "MACHINE_KEY_REFUSED", headers.keys()
     for path in ("arm", "disarm", "kill_clear"):
         assert world.client.post(f"/control/{path}", content=b"{}", headers=machine).status_code == 403
-    assert actions(world) == [] and KillFiles(world.runtime.control_dir, "gap_hunter").read().entries_allowed
+    assert (
+        actions(world) == []
+        and KillFiles(world.runtime.control_dir, "gap_hunter", engines=["gap_hunter", "options_clone"])
+        .read()
+        .entries_allowed
+    )
 
 
 def test_owner_routes_need_the_access_jwt_of_the_owner(world: World) -> None:
@@ -256,7 +261,7 @@ def test_an_arming_ends_with_its_window(world: World) -> None:
 def test_kill_writes_cores_kill_file_and_one_audit_row(world: World) -> None:
     r = world.control("kill", {"state": 3, "scope": "root", "reason_code": "OWNER_DRILL"})
     assert r.status_code == 200 and r.json()["audit"]["seq"] == 1
-    reading = KillFiles(world.runtime.control_dir, "gap_hunter").read()
+    reading = KillFiles(world.runtime.control_dir, "gap_hunter", engines=["gap_hunter", "options_clone"]).read()
     assert int(reading.state or 0) == 3 and reading.source == "root" and not reading.unreadable
     assert (world.runtime.control_dir / "ROOT").is_file()
     state = world.client.get("/control/state", headers=world.owner()).json()["kill"]
@@ -293,10 +298,18 @@ def test_kill_clear_needs_a_reason_code_and_is_audited(world: World) -> None:
     world.control("kill", {"state": 1, "scope": "root"})
     for bad in ({"scope": "root"}, {"scope": "root", "reason_code": ""}, {"scope": "root", "reason_code": "no spaces"}):
         assert world.control("kill_clear", bad).status_code == 422, bad
-    assert not KillFiles(world.runtime.control_dir, "gap_hunter").read().entries_allowed
+    assert (
+        not KillFiles(world.runtime.control_dir, "gap_hunter", engines=["gap_hunter", "options_clone"])
+        .read()
+        .entries_allowed
+    )
     ok = world.control("kill_clear", {"scope": "root", "reason_code": "ALL_CHECKED"})
     assert ok.status_code == 200 and ok.json()["record"]["reason_code"] == "ALL_CHECKED"
-    assert KillFiles(world.runtime.control_dir, "gap_hunter").read().entries_allowed
+    assert (
+        KillFiles(world.runtime.control_dir, "gap_hunter", engines=["gap_hunter", "options_clone"])
+        .read()
+        .entries_allowed
+    )
     assert actions(world) == ["kill", "kill_clear"]
 
 
@@ -307,7 +320,13 @@ def test_a_kill_takes_effect_even_if_the_audit_chain_is_down(world: World, monke
     monkeypatch.setattr(audit, "append", broken)
     r = world.control("kill", {"state": 3, "scope": "root"})
     assert r.status_code == 200 and r.json()["audit"] is None
-    assert int(KillFiles(world.runtime.control_dir, "gap_hunter").read().state or 0) == 3
+    assert (
+        int(
+            KillFiles(world.runtime.control_dir, "gap_hunter", engines=["gap_hunter", "options_clone"]).read().state
+            or 0
+        )
+        == 3
+    )
     assert (world.runtime.data_dir / "control-fallback.jsonl").is_file()  # spooled to a local chained file
 
 
@@ -355,7 +374,13 @@ def test_kill_clear_can_lower_a_kill_in_one_rename_and_both_records_are_audited(
     world.control("kill", {"state": 3, "scope": "root"})
     r = world.control("kill_clear", {"scope": "root", "reason_code": "STEP_DOWN", "lower_to": 1})
     assert r.status_code == 200 and r.json()["lowered_to"]["state"] == 1
-    assert int(KillFiles(world.runtime.control_dir, "gap_hunter").read().state or 0) == 1
+    assert (
+        int(
+            KillFiles(world.runtime.control_dir, "gap_hunter", engines=["gap_hunter", "options_clone"]).read().state
+            or 0
+        )
+        == 1
+    )
     assert actions(world)[-3:] == ["kill", "kill_clear", "kill"]
 
 
@@ -375,7 +400,13 @@ def test_n7_a_missing_fallback_journal_is_refused_not_recreated(world: World, mo
     _audit_down(monkeypatch)
     r = world.control("kill", {"state": 3, "scope": "root"})
     assert r.status_code == 503 and r.json()["codes"] == ["FALLBACK_JOURNAL_MISSING", "EFFECT_APPLIED"]
-    assert int(KillFiles(world.runtime.control_dir, "gap_hunter").read().state or 0) == 3  # the kill itself stood
+    assert (
+        int(
+            KillFiles(world.runtime.control_dir, "gap_hunter", engines=["gap_hunter", "options_clone"]).read().state
+            or 0
+        )
+        == 3
+    )  # the kill itself stood
     assert not path.exists()  # and nothing quietly started a new journal
     with pytest.raises(audit.JournalMissingError):
         audit.chained_write(path, {"x": 1})

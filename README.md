@@ -21,7 +21,8 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. |
 | `GET /snapshot/{engine}`, `/orders`, `/positions`, `/audit`, `/audit/verify`, `/tca`, `/drift`, `/attribution`, `/replay`, `/gates`, `/trades?since&engine` | machine key (the same-named read) or owner | `/tca`, `/drift`, `/attribution`, `/replay` (replay_parity) and `/gates` serve stored research reports (quantdesk-research's `report.schema.json`, vendored in `src/quantdesk_api/schemas/`; gates use an api-local schema). `/trades` is derived from order events: an intent's `-e` fills against its `-p/-x/-f` fills, realised dollars and R from the intent's `risk.max_loss_usd`, which the gateway must send as the intent JSON in the `intent_received` event's `raw`; trades without it are counted in `unpriced`, open ones in `open`. Leases are not here: execution's own Postgres table is authoritative. |
 | `POST /internal/alerts` | machine key with the `alerts` ingest scope (the engines, on `qd-engines`) | Body `{key, priority, title, message, at}` (core's relay client). Title, message and key are sanitised again with core's scrubber, paged once per key per New York day, forwarded to ntfy, spooled when ntfy is down. Refused without the scope. Give an engine's key `"ingest": [..., "alerts"]` in `scopes.json` (see `config/scopes.example.json`). Core's relay client does not sign requests yet: it must send the machine-key headers. |
-| `GET /livez` | anyone | The container health check; up or down and nothing else. |
+| `GET /livez` | anyone | The container health check (the process is up); nothing else. |
+| `GET /readyz` | anyone | Ready to serve: database reachable, migrations at head, both journals present; 503 with the three booleans otherwise. A deploy (`qd-deploy`, compose `up --wait`, CI smoke) waits for this; the container HEALTHCHECK stays on `/livez` so a new host does not roll back before `serve --init`. |
 
 **Machine keys** send `x-qd-key-id`, `x-qd-timestamp`, `x-qd-signature` (core's `quantdesk_core.publish`): HMAC-SHA256 over
 `<ts>.<body>`. A GET has no body and signs its request line instead, `GET /path?query`, so a signature is good for that one
@@ -89,7 +90,7 @@ ceilings and a missing or invalid one stops the api from starting.
 make bootstrap   # hash-locked dev set into ../.venv, then quantdesk-core from ../quantdesk-core (must be at CORE_SHA)
 make ci          # ruff, mypy --strict, pytest (SQLite layer, network blocked), contract lock, no test doubles
 make test-pg     # the same tests on Postgres 16 in a container (needs Docker; CI job test-postgres)
-make docker      # needs BuildKit and GH_TOKEN (read-only on quantdesk-core)
+make docker      # exports core at CORE_SHA into .core/ (git archive) and builds offline with --build-context core=.core
 python -m quantdesk_api [serve|migrate|anchor|digest|jwks]
 ```
 

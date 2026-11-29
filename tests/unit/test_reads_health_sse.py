@@ -317,3 +317,41 @@ def test_trades_options_use_the_contract_multiplier_and_open_or_unpriced_ones_ar
 def test_trades_need_a_zone_and_the_read_scope(world: World) -> None:
     assert world.get("/trades?since=2026-12-01T00:00:00", "console").status_code == 422
     assert world.get("/trades?since=2026-12-01T00:00:00Z", "clone").status_code == 403
+
+
+def test_readyz_is_distinct_from_livez_and_needs_db_migrations_and_journals(world: World) -> None:
+    ok = world.client.get("/readyz")
+    assert ok.status_code == 200 and ok.json() == {
+        "status": "ready",
+        "checks": {"database": True, "migrations": True, "journals": True},
+    }
+    (world.runtime.data_dir / "control-fallback.jsonl").unlink()
+    bad = world.client.get("/readyz")
+    assert bad.status_code == 503 and bad.json()["checks"] == {"database": True, "migrations": True, "journals": False}
+    assert world.client.get("/livez").status_code == 200  # alive, just not ready
+
+
+def test_key_scope_refusals_are_logged_with_the_code_and_key_id_never_the_key(world: World) -> None:
+    import io
+    import logging
+
+    from quantdesk_api import logs
+    from tests.conftest import health_doc
+
+    buf = io.StringIO()
+    h = logging.StreamHandler(buf)
+    h.setFormatter(logs.JsonFormatter())
+    log = logging.getLogger(logs.LOGGER_NAME)
+    log.addHandler(h)
+    log.setLevel(logging.INFO)
+    try:
+        assert (
+            world.post("/ingest/health", health_doc("market-data"), "gateway-1").status_code == 403
+        )  # a wrong service name
+        assert world.get("/orders", "clone").status_code == 403
+    finally:
+        log.removeHandler(h)
+    lines = [json.loads(x) for x in buf.getvalue().splitlines()]
+    refused = [x for x in lines if x.get("code") == "KEY_SCOPE"]
+    assert {x["key_id"] for x in refused} == {"gateway-1", "clone"} and all(x["outcome"] == "refused" for x in refused)
+    assert world.keys["gateway-1"] not in buf.getvalue()

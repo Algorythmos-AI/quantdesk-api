@@ -133,9 +133,8 @@ def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
 
 
 def kill_state(state: AppState) -> dict[str, Any]:
-    d = state.runtime.control_dir
-    root = KillFiles(d, ROOT_PROBE).read()
-    engines = {e: KillFiles(d, e).read() for e in state.config.engines}
+    root = kill_files(state, ROOT_PROBE).read()
+    engines = {e: kill_files(state, e).read() for e in state.config.engines}
     return {
         "root": {"state": int(root.state) if root.state else None, "unreadable": root.unreadable},
         "engines": {
@@ -329,6 +328,11 @@ def disarm(state: AppState, s: Session, owner: Owner, req: DisarmRequest) -> dic
 # ---- kill ----------------------------------------------------------------------------------------------------------
 
 
+def kill_files(state: AppState, engine: str) -> KillFiles:
+    """Core's KillFiles for `engine` (or the root probe), over the policy file's engine list."""
+    return KillFiles(state.runtime.control_dir, engine, engines=[*state.config.engines, ROOT_PROBE])
+
+
 def _file_state(kf: KillFiles, scope: str) -> tuple[int | None, bool]:
     """(state, unreadable) of the one file `scope` names, never the merge of root and engine."""
     path = kf.root_path if scope == "root" else kf.engine_path
@@ -374,7 +378,7 @@ def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[st
     now = state.now()
     if req.engine is not None and req.engine not in state.config.engines:
         raise ApiError(422, "UNKNOWN_ENGINE")
-    kf = KillFiles(state.runtime.control_dir, req.engine or ROOT_PROBE)
+    kf = kill_files(state, req.engine or ROOT_PROBE)
     cur, unreadable = _file_state(kf, req.scope)
     if cur is not None and not unreadable and cur > req.state:
         raise ApiError(409, "KILL_WOULD_LOWER")  # clear it (with a reason) before setting a lower state
@@ -394,7 +398,7 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest)
     now = state.now()
     if req.engine is not None and req.engine not in state.config.engines:
         raise ApiError(422, "UNKNOWN_ENGINE")
-    kf = KillFiles(state.runtime.control_dir, req.engine or ROOT_PROBE)
+    kf = kill_files(state, req.engine or ROOT_PROBE)
     try:
         if req.lower_to is not None:  # core's `lower`: clear and the lower kill in one rename, both recorded
             cleared, lowered = kf.lower(KillState(req.lower_to), req.scope, owner.actor, req.reason_code, now)

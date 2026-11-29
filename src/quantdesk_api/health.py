@@ -13,14 +13,13 @@ import datetime as dt
 from typing import Any, Final
 
 from quantdesk_core.config import ConfigError
-from quantdesk_core.kill import KillFiles
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit
 from quantdesk_api.cfaccess import load_jwks
 from quantdesk_api.config import load_ingest_keys
-from quantdesk_api.control import ROOT_PROBE
+from quantdesk_api.control import ROOT_PROBE, kill_files
 from quantdesk_api.errors import ApiError
 from quantdesk_api.models import HealthBeat
 from quantdesk_api.scopes import parse_scopes
@@ -69,7 +68,7 @@ def api_checks(state: AppState, s: Session, now: dt.datetime) -> list[dict[str, 
     except ApiError:
         jwks_ok = False
     out.append(_check("access_jwks", jwks_ok, "ACCESS_JWKS_UNAVAILABLE", now))
-    kill_ok = not KillFiles(state.runtime.control_dir, ROOT_PROBE).read().unreadable
+    kill_ok = not kill_files(state, ROOT_PROBE).read().unreadable
     out.append(_check("control_dir", kill_ok, "CONTROL_DIR_UNREADABLE", now))
     journals = [state.runtime.data_dir / n for n in ("control-fallback.jsonl", "audit-anchors.jsonl")]
     present = all(p.is_file() and p.stat().st_size > 0 for p in journals)

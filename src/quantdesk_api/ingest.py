@@ -327,6 +327,7 @@ def _store_events(state: AppState, s: Session, data: object, key: Machine, now: 
 def _store_health(state: AppState, s: Session, data: dict[str, Any], key: Machine, now: dt.datetime) -> Outcome:
     service = data["service"]
     if service not in key.scope.services:
+        log_event("ingest", outcome="refused", code="KEY_SCOPE", key_id=key.key_id, doc="health", service=service)
         raise ApiError(403, "KEY_SCOPE")
     sha = sha_of(data)
     lock(s, f"ingest:health:{service}")
@@ -430,7 +431,7 @@ def ingest(state: AppState, doc: str, body: bytes, key: Machine) -> Outcome:
     except RecursionError as e:  # a document nested thousands deep
         raise ApiError(422, "BAD_JSON", errors=["/: nested too deeply"]) from e
     if doc not in key.scope.ingest:
-        log_event("ingest", outcome="key-scope", key_id=key.key_id, doc=doc)
+        log_event("ingest", outcome="refused", code="KEY_SCOPE", key_id=key.key_id, doc=doc)
         raise ApiError(403, "KEY_SCOPE")
     try:
         problems = problems_for(doc, data)

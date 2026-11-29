@@ -11,3 +11,4 @@ build/
 mutants/
 .env
 .env.*
+.core/

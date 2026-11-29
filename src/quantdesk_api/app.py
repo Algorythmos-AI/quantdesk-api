@@ -27,7 +27,7 @@ from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from quantdesk_api import alerts_relay, audit, control, health, ingest, reads, sse
+from quantdesk_api import alerts_relay, audit, control, health, ingest, migrate, reads, sse
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.security import Owner, machine_auth, owner_auth, read_auth, read_body
@@ -120,7 +120,7 @@ def create_app(state: AppState) -> FastAPI:
         body = await read_body(request, SMALL_BODY)
         key = await run_in_threadpool(machine_auth, state, request, body)
         if "alerts" not in key.scope.ingest:
-            log_event("alert", outcome="key-scope", key_id=key.key_id)
+            log_event("alert", outcome="refused", code="KEY_SCOPE", key_id=key.key_id)
             raise ApiError(403, "KEY_SCOPE")
         req = parse(alerts_relay.AlertIn, body)
         return reply(200, await run_in_threadpool(alerts_relay.relay, state, req, key.key_id))
@@ -280,6 +280,24 @@ def create_app(state: AppState) -> FastAPI:
         except Exception:  # noqa: BLE001
             return reply(503, {"status": "down"})
         return reply(200, {"status": "ok"})
+
+    @app.get("/readyz")
+    def readyz() -> JSONResponse:
+        """Ready to serve: the database answers, the migrations are at head, and both journals exist. Distinct from
+        /livez (the process is up): a deploy waits for this, the container health check does not."""
+        checks = {"database": False, "migrations": False, "journals": False}
+        try:
+            with state.session_factory() as s:
+                s.execute(text("SELECT 1"))
+            checks["database"] = True
+            checks["migrations"] = migrate.at_head(s.get_bind())  # type: ignore[arg-type]
+        except Exception:  # noqa: BLE001
+            log_event("readyz", outcome="not_ready", level=logging.WARNING)
+        names = ("control-fallback.jsonl", "audit-anchors.jsonl")
+        paths = [state.runtime.data_dir / n for n in names]
+        checks["journals"] = all(p.is_file() and p.stat().st_size > 0 for p in paths)
+        ready = all(checks.values())
+        return reply(200 if ready else 503, {"status": "ready" if ready else "not_ready", "checks": checks})
 
     @app.get("/sse")
     async def get_sse(request: Request) -> StreamingResponse:

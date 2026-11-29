@@ -7,10 +7,11 @@ reached core spools the page and the next one flushes it. Only a machine key wit
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
-from quantdesk_core.alerts import Alerts
+from quantdesk_core.alerts import Alerts, PageLostError
 from quantdesk_core.config import ConfigError, read_secret
 from quantdesk_core.sanitise import scrub
 
@@ -36,7 +37,11 @@ def _alerts(state: AppState) -> Alerts:
         built: Alerts = state.alerts_factory()
         return built
     try:
-        return Alerts(state.runtime.data_dir / "alerts", read_secret(SECRET_NTFY, state.runtime.secrets_dir))
+        return Alerts(
+            state.runtime.data_dir / "alerts",
+            read_secret(SECRET_NTFY, state.runtime.secrets_dir),
+            proxy=state.runtime.proxy_url,
+        )
     except ConfigError as e:
         raise ApiError(503, "PAGER_UNAVAILABLE") from e
 
@@ -46,7 +51,11 @@ def relay(state: AppState, req: AlertIn, key_id: str) -> dict[str, Any]:
     spool = alerts.root / "spool"
     before = len(list(spool.glob("*.json"))) if spool.is_dir() else 0
     key = "engine:" + (scrub(req.key)[:64] or "page")  # sanitised again here: an engine's own scrub is not trusted
-    fired = alerts.once_per_day(key, req.title or "QuantDesk engine page", req.message, req.priority)
+    try:
+        fired = alerts.once_per_day(key, req.title or "QuantDesk engine page", req.message, req.priority)
+    except PageLostError as e:  # neither delivered nor spooled: say so, so the engine fails closed
+        log_event("alert", outcome="lost", key_id=key_id, page_key=req.key, level=logging.ERROR)
+        raise ApiError(503, "PAGE_LOST", "PAGE_LOST", "PAGE_NOT_SPOOLED") from e
     after = len(list(spool.glob("*.json"))) if spool.is_dir() else 0
     status = "suppressed" if not fired else ("spooled" if after > before else "sent")
     log_event("alert", outcome=status, key_id=key_id, page_key=req.key, priority=req.priority)

@@ -328,3 +328,31 @@ def test_disarm_is_audited_and_validates_the_contract(world: World) -> None:
     assert r.status_code == 200 and r.json()["record"]["reason_code"] == "OWNER"
     assert contracts.errors("control", r.json()["record"]) == []
     assert world.control("disarm", {"account_ref": "nope"}).status_code == 422
+
+
+def test_arm_must_expire_on_its_new_york_issue_day_by_1630(world: World) -> None:
+    # now is 10:00 New York on 2026-12-01 (15:00Z): 16:30 is 21:30Z
+    ok = world.arm(expires_at=dt.datetime(2026, 12, 1, 21, 30, tzinfo=dt.UTC).isoformat())
+    assert ok.status_code == 200, ok.text
+    world.control("disarm", {"account_ref": "live-main"})
+    world.clock.advance(31)
+    late = world.arm(expires_at=dt.datetime(2026, 12, 1, 21, 31, tzinfo=dt.UTC).isoformat())
+    assert late.status_code == 422 and "ARM_AFTER_1630_ET" in late.json()["codes"]
+    world.clock.advance(31)
+    next_day = world.arm(expires_at=dt.datetime(2026, 12, 2, 13, 0, tzinfo=dt.UTC).isoformat())
+    assert "ARM_NOT_SAME_NY_DAY" in next_day.json()["codes"]
+
+
+def test_kill_clear_can_lower_a_kill_in_one_rename_and_both_records_are_audited(world: World) -> None:
+    world.control("kill", {"state": 3, "scope": "root"})
+    assert world.control("kill_clear", {"scope": "root", "reason_code": "STEP_DOWN", "lower_to": 3}).status_code == 422
+    world.control("kill_clear", {"scope": "root", "reason_code": "STEP_DOWN", "lower_to": 1})
+    assert (
+        world.control("kill_clear", {"scope": "root", "reason_code": "AGAIN", "lower_to": 1}).status_code == 409
+    )  # not lower
+    world.control("kill_clear", {"scope": "root", "reason_code": "RESET"})
+    world.control("kill", {"state": 3, "scope": "root"})
+    r = world.control("kill_clear", {"scope": "root", "reason_code": "STEP_DOWN", "lower_to": 1})
+    assert r.status_code == 200 and r.json()["lowered_to"]["state"] == 1
+    assert int(KillFiles(world.runtime.control_dir, "gap_hunter").read().state or 0) == 1
+    assert actions(world)[-3:] == ["kill", "kill_clear", "kill"]

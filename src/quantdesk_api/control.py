@@ -26,11 +26,10 @@ from decimal import Decimal
 from typing import Any, Final, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from quantdesk_core import ledger
-from quantdesk_core.clock import to_utc_iso
+from quantdesk_core.clock import ET, to_utc_iso
 from quantdesk_core.config import ConfigError, read_secret
 from quantdesk_core.kill import KillError, KillFiles, KillState
-from quantdesk_core.safety import ArmingError, ArmingRecord
+from quantdesk_core.safety import ARM_LATEST_ET, ArmingError, ArmingRecord
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
@@ -92,6 +91,7 @@ class KillRequest(_KillScope):
 
 class KillClearRequest(_KillScope):
     reason_code: str = Field(pattern=REASON)  # required: clearing a kill needs a reason
+    lower_to: Literal[1, 2] | None = None  # replace the kill with a lower one in a single rename instead of removing it
 
 
 # ---- state ---------------------------------------------------------------------------------------------------------
@@ -224,6 +224,12 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
         codes.append("EXPIRES_IN_PAST")
     elif req.expires_at - issued > dt.timedelta(hours=min(ceil.max_arm_hours, 24)):
         codes.append("ARM_TOO_LONG")
+    if req.expires_at > now:  # core's rule, mirrored so a bad request fails here too: the issue day, by 16:30 New York
+        issued_ny, expires_ny = issued.astimezone(ET), req.expires_at.astimezone(ET)
+        if expires_ny.date() != issued_ny.date():
+            codes.append("ARM_NOT_SAME_NY_DAY")
+        elif expires_ny.timetz().replace(tzinfo=None) > ARM_LATEST_ET:
+            codes.append("ARM_AFTER_1630_ET")
     if any_kill(state):
         codes.append("KILL_IN_FORCE")
     if req.account_ref in cfg.account_refs and arm_state(s, req.account_ref, now)["armed"]:
@@ -346,7 +352,7 @@ def _record_kill(
         s.rollback()
         log_event("control", outcome="audit_failed_after_effect", action=action, level=logging.ERROR)
         try:
-            ledger.append(state.runtime.data_dir / FALLBACK_FILE, {"action": action, "record": rec})
+            audit.chained_write(state.runtime.data_dir / FALLBACK_FILE, {"action": action, "record": rec})
         except Exception:  # noqa: BLE001
             log_event("control", outcome="fallback_failed", action=action, level=logging.ERROR)
         return None
@@ -363,6 +369,8 @@ def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[st
     try:
         rec = kf.set(KillState(req.state), req.scope, owner.actor, req.reason_code, now)
     except KillError as e:
+        if "KILL_WOULD_LOWER" in e.codes:
+            raise ApiError(409, "KILL_WOULD_LOWER") from e
         log_event("control", outcome="kill_not_written", level=logging.CRITICAL)
         raise ApiError(500, "KILL_WRITE_FAILED") from e
     entry = _record_kill(state, s, owner, "kill", rec, now)
@@ -376,9 +384,15 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest)
         raise ApiError(422, "UNKNOWN_ENGINE")
     kf = KillFiles(state.runtime.control_dir, req.engine or ROOT_PROBE)
     try:
-        rec = kf.clear(req.scope, owner.actor, req.reason_code, now)
+        if req.lower_to is not None:  # core's `lower`: clear and the lower kill in one rename, both recorded
+            cleared, lowered = kf.lower(KillState(req.lower_to), req.scope, owner.actor, req.reason_code, now)
+        else:
+            cleared, lowered = kf.clear(req.scope, owner.actor, req.reason_code, now), None
     except KillError as e:
-        raise ApiError(422 if "REASON" in e.codes[0] else 500, e.codes[0]) from e
-    entry = _record_kill(state, s, owner, "kill_clear", rec, now)
-    log_event("control", outcome="kill_clear", scope=req.scope, audited=entry is not None)
-    return {"record": rec, "audit": entry}
+        code = e.codes[0]
+        raise ApiError(409 if code == "KILL_NOT_LOWER" else (422 if "REASON" in code else 500), code) from e
+    entry = _record_kill(state, s, owner, "kill_clear", cleared, now)
+    if lowered is not None:
+        _record_kill(state, s, owner, "kill", lowered, now)
+    log_event("control", outcome="kill_clear", scope=req.scope, lowered=lowered is not None, audited=entry is not None)
+    return {"record": cleared, "lowered_to": lowered, "audit": entry}

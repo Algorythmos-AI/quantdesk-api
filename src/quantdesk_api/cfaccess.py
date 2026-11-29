@@ -80,9 +80,10 @@ def verify_owner(token: str | None, access: AccessConfig, now: dt.datetime, jwks
     return claims
 
 
-def fetch_jwks(url: str) -> bytes:
-    """The team's certs over https (httpx honours HTTPS_PROXY; redirects are refused)."""
-    r = httpx.get(url, timeout=5.0, follow_redirects=False)
+def fetch_jwks(url: str, proxy: str | None = None) -> bytes:
+    """The team's certs over https through the egress proxy (`QD_PROXY_URL`); redirects are refused."""
+    with httpx.Client(proxy=proxy, timeout=5.0, follow_redirects=False, trust_env=False) as c:
+        r = c.get(url)
     r.raise_for_status()
     return r.content
 
@@ -98,7 +99,11 @@ def refresh_jwks(state: AppState, force: bool = False) -> bool:
         return False
     state.memo["jwks_attempt"] = now
     try:
-        raw = (state.jwks_fetch or fetch_jwks)(access.jwks_url)
+        raw = (
+            state.jwks_fetch(access.jwks_url)
+            if state.jwks_fetch
+            else fetch_jwks(access.jwks_url, state.runtime.proxy_url)
+        )
         data = json.loads(raw)
         if not any(isinstance(k, dict) and k.get("kty") == "RSA" and "kid" in k for k in data["keys"]):
             raise ValueError("no usable key")

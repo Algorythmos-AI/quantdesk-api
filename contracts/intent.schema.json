@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.algorythmos.com/quantdesk/intent.schema.json",
   "title": "Order intent",
-  "description": "What an engine asks the execution gateway to do. The gateway alone talks to the broker. intent_id is derived from the other terms (quantdesk_core.ids.intent_id), so a re-sent intent carries the same id and a duplicate id with different terms is refused (H3). A cancel intent (kind cancel) names the intent whose working orders it cancels in target_intent_id and carries no order, qty or protection.",
+  "description": "What an engine asks the execution gateway to do. The gateway alone talks to the broker. intent_id is derived from the other terms (quantdesk_core.ids.intent_id), so a re-sent intent carries the same id and a duplicate id with different terms is refused (H3). A cancel intent (kind cancel) names the intent whose working orders it cancels in target_intent_id and carries no order, qty or protection. Entries are day orders with a TTL of 1 to 600 s; gtc is allowed only for protect (intraday only).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -315,6 +315,14 @@
                   "limit",
                   "stop_limit"
                 ]
+              },
+              "tif": {
+                "const": "day"
+              },
+              "ttl_s": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 600
               }
             }
           }
@@ -384,34 +392,56 @@
           ]
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "kind": {
+            "not": {
+              "const": "protect"
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "order": {
+            "properties": {
+              "tif": {
+                "const": "day"
+              }
+            }
+          }
+        }
+      }
     }
   ],
   "$defs": {
     "ts": {
       "type": "string",
       "maxLength": 40,
-      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d{1,9})?(Z|[+-]\\d{2}:\\d{2})$"
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])"
     },
     "engine": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9_]{1,23}$"
+      "pattern": "^[a-z][a-z0-9_]{1,23}(?![\\s\\S])"
     },
     "account_ref": {
       "description": "An opaque label for an account (for example live-main). Never an account number: no run of four digits.",
       "type": "string",
-      "pattern": "^(?!.*[0-9]{4})[a-z][a-z0-9-]{1,31}$"
+      "pattern": "^(?!.*[0-9]{4})[a-z][a-z0-9-]{1,31}(?![\\s\\S])"
     },
     "intent_id": {
       "type": "string",
-      "pattern": "^qd-[a-z][a-z0-9_]{1,23}-\\d{8}-[0-9a-f]{16}$"
+      "pattern": "^qd-[a-z][a-z0-9_]{1,23}-[0-9]{8}-[0-9a-f]{16}(?![\\s\\S])"
     },
     "symbol": {
       "type": "string",
-      "pattern": "^[A-Z][A-Z0-9.]{0,9}$"
+      "pattern": "^[A-Z][A-Z0-9.]{0,9}(?![\\s\\S])"
     },
     "occ": {
       "type": "string",
-      "pattern": "^[A-Z]{1,6}\\d{6}[CP]\\d{8}$"
+      "pattern": "^[A-Z]{1,6}[0-9]{6}[CP][0-9]{8}(?![\\s\\S])"
     },
     "price": {
       "type": "number",
@@ -425,7 +455,7 @@
     },
     "reason_code": {
       "type": "string",
-      "pattern": "^[A-Z0-9_]{2,32}$"
+      "pattern": "^[A-Z0-9_]{2,32}(?![\\s\\S])"
     }
   }
 }

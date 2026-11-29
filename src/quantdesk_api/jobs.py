@@ -12,11 +12,12 @@ Both exit non-zero on failure, so the host's unit shows it and `OnFailure` pages
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from typing import Final
 
 from quantdesk_core import ledger
-from quantdesk_core.alerts import Alerts
+from quantdesk_core.alerts import Alerts, PageLostError
 from quantdesk_core.clock import ET
 from quantdesk_core.hc import HealthChecks
 from sqlalchemy import select
@@ -45,7 +46,7 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
         s.add(AuditAnchor(anchored_at=now, seq=seq, hash=head, chain_ok=not breaks))
         s.commit()
     try:
-        ledger.append(
+        audit.chained_write(
             state.runtime.data_dir / ANCHORS_FILE,
             {"anchored_at": now.isoformat(), "seq": seq, "hash": head, "chain_ok": not breaks},
         )
@@ -55,12 +56,13 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
     log_event("anchor", outcome="broken" if breaks else "ok", seq=seq, n_breaks=len(breaks))
     if breaks:
         if alerts is not None:
-            alerts.fire(
-                "audit-chain",
-                "Audit chain broken",
-                f"The control audit chain failed its check: {len(breaks)} break(s).",
-                5,
-            )
+            with contextlib.suppress(PageLostError):  # the exit code below is still the loud signal
+                alerts.fire(
+                    "audit-chain",
+                    "Audit chain broken",
+                    f"The control audit chain failed its check: {len(breaks)} break(s).",
+                    5,
+                )
         if hc is not None:
             hc.ping(SLUG_ANCHOR, "fail", f"{len(breaks)} breaks")
         return 1

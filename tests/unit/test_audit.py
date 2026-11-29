@@ -169,9 +169,9 @@ def test_anchor_job_pages_and_fails_loudly_on_a_break(world: World, tmp_path: Pa
     sent: list[str] = []
 
     class Spy(Alerts):
-        def notify(self, title: str, message: str, priority: int = 3, key: str = "page") -> bool:
+        def _deliver(self, title: str, message: str, priority: int, key: str) -> str:
             sent.append(f"{priority}:{message}")
-            return True
+            return "sent"
 
     put(world, 3)
     with world.engine.begin() as c:

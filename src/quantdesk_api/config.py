@@ -130,6 +130,7 @@ class Runtime:
     control_dir: Path
     data_dir: Path
     secrets_dir: Path = SECRETS_DIR
+    proxy_url: str | None = None  # QD_PROXY_URL: core's HTTP clients ignore HTTPS_PROXY and take this explicitly
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str]) -> Runtime:
@@ -138,6 +139,7 @@ class Runtime:
             scopes_path=Path(environ.get("QD_API_SCOPES", "/data/config/scopes.json")),
             control_dir=Path(environ.get("QD_CONTROL_DIR", "/control")),
             data_dir=Path(environ.get("QD_DATA_DIR", "/data")),
+            proxy_url=environ.get("QD_PROXY_URL") or None,
         )
 
 

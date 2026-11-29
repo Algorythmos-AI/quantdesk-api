@@ -11,8 +11,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Final
 
+from quantdesk_core import ledger
 from quantdesk_core.ids import canonical_json
 from quantdesk_core.ledger import GENESIS
 from sqlalchemy import select
@@ -136,3 +138,14 @@ def verify(session: Session, *, start: int = 1, stop: int | None = None) -> list
             if len(breaks) >= 10:
                 return breaks
     return breaks
+
+
+def chained_write(path: Path, rec: Mapping[str, Any]) -> None:
+    """Append `rec` to a core hash-chained journal file, creating it first when it is missing or empty (core's `append`
+    never creates one). Raises ledger.LedgerWriteError."""
+    if not path.exists() or path.stat().st_size == 0:
+        if path.exists():
+            raise ledger.LedgerWriteError("an empty journal file: the owner must look")
+        ledger.create(path, rec)
+    else:
+        ledger.append(path, rec)

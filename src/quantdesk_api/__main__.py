@@ -34,11 +34,13 @@ def build_state(environ: Mapping[str, str], runtime: Runtime) -> AppState:
 def _pagers(runtime: Runtime) -> tuple[Alerts | None, HealthChecks | None]:
     alerts = hc = None
     try:
-        alerts = Alerts(runtime.data_dir / "alerts", read_secret(SECRET_NTFY, runtime.secrets_dir))
+        alerts = Alerts(
+            runtime.data_dir / "alerts", read_secret(SECRET_NTFY, runtime.secrets_dir), proxy=runtime.proxy_url
+        )
     except ConfigError:
         logs.log_event("job", outcome="no_pager")
     try:
-        hc = HealthChecks(read_secret(SECRET_HC, runtime.secrets_dir), "api")
+        hc = HealthChecks(read_secret(SECRET_HC, runtime.secrets_dir), "api", proxy=runtime.proxy_url)
     except ConfigError:
         logs.log_event("job", outcome="no_deadman")
     return alerts, hc

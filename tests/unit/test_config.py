@@ -102,5 +102,12 @@ def test_runtime_never_builds_a_sqlite_url_and_reads_no_secret_from_the_environm
 
 
 def test_secret_names_are_core_style_qd_files(world: World) -> None:
-    for name in (config.SECRET_INGEST_KEYS, config.SECRET_TOTP, config.SECRET_NTFY, config.SECRET_HC, config.SECRET_DB):
+    for name in (
+        config.SECRET_INGEST_KEYS,
+        config.SECRET_TOTP,
+        config.SECRET_TELEGRAM_TOKEN,
+        config.SECRET_TELEGRAM_CHAT,
+        config.SECRET_HC,
+        config.SECRET_DB,
+    ):
         assert re.fullmatch(r"qd_[a-z0-9_]{1,60}", name)

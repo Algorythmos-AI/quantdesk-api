@@ -20,7 +20,7 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. |
 | `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. |
 | `GET /snapshot/{engine}`, `/orders`, `/positions`, `/audit`, `/audit/verify`, `/tca`, `/drift`, `/attribution`, `/replay`, `/gates`, `/trades?since&engine` | machine key (the same-named read) or owner | `/tca`, `/drift`, `/attribution`, `/replay` (replay_parity) and `/gates` serve stored research reports (quantdesk-research's `report.schema.json`, vendored in `src/quantdesk_api/schemas/`; gates use an api-local schema). `/trades` is derived from order events: an intent's `-e` fills against its `-p/-x/-f` fills, realised dollars and R from the intent's `risk.max_loss_usd`, which the gateway must send as the intent JSON in the `intent_received` event's `raw`; trades without it are counted in `unpriced`, open ones in `open`. Leases are not here: execution's own Postgres table is authoritative. |
-| `POST /internal/alerts` | machine key with the `alerts` ingest scope (the engines, on `qd-engines`) | Body `{key, priority, title, message, at}` (core's relay client). Title, message and key are sanitised again with core's scrubber, paged once per key per New York day, forwarded to ntfy, spooled when ntfy is down. Refused without the scope. Give an engine's key `"ingest": [..., "alerts"]` in `scopes.json` (see `config/scopes.example.json`). Core's relay client does not sign requests yet: it must send the machine-key headers. |
+| `POST /internal/alerts` | machine key with the `alerts` ingest scope (the engines, on `qd-engines`) | Body `{key, priority, title, message, at}` (core's relay client). Title, message and key are sanitised again with core's scrubber, paged once per key per New York day, forwarded to Telegram, spooled when Telegram is down. Refused without the scope. Give an engine's key `"ingest": [..., "alerts"]` in `scopes.json` (see `config/scopes.example.json`). Core's relay client does not sign requests yet: it must send the machine-key headers. |
 | `GET /livez` | anyone | The container health check (the process is up); nothing else. |
 | `GET /readyz` | anyone | Ready to serve: database reachable, migrations at head, both journals present; 503 with the three booleans otherwise. A deploy (`qd-deploy`, compose `up --wait`, CI smoke) waits for this; the container HEALTHCHECK stays on `/livez` so a new host does not roll back before `serve --init`. |
 
@@ -71,7 +71,7 @@ Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_CONTR
 | `qd_api_db_password` | the Postgres role's password (the api only ever builds a Postgres URL) |
 | `qd_ingest_keys` | JSON `{"<key id>": "<secret>"}` for every machine key |
 | `qd_totp_secret` | the arming step-up secret, base32 |
-| `qd_ntfy_topic`, `qd_hc_ping_key` | pages and the dead-man pings for the jobs |
+| `qd_telegram_bot_token`, `qd_telegram_chat_id`, `qd_hc_ping_key` | Telegram pages (own and relayed) and the dead-man pings for the jobs |
 
 **Kill file:** the api writes core's `<control dir>/ROOT` (root) or `<control dir>/<engine>` as the contract's `kill` JSON record, never a touched `KILL`.
 

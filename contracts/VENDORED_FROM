@@ -1,1 +1,1 @@
-quantdesk-core@bf506f010a17df7ca694f7f5625f42f531729a32 contracts/ (copied unchanged from the commit, not a working tree; `make contracts` checks it against contracts.lock.json, tests/unit/test_contracts_vendor.py against the installed core)
+quantdesk-core@0eaa7b08709e158c30b8f554c3807e8b0845450e contracts/ (copied unchanged from the commit, not a working tree; `make contracts` checks it against contracts.lock.json, tests/unit/test_contracts_vendor.py against the installed core)

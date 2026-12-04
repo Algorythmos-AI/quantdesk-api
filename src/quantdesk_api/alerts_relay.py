@@ -1,7 +1,7 @@
 """`POST /internal/alerts`: the engines have no internet, so they page through the api.
 
 Body `{key, priority, title, message, at}` (core's relay client). Title and message go through core's sanitiser again
-(an engine's own scrub is not trusted); the key is scrubbed too, then core's once-per-key-per-New-York-day rule, then ntfy. When ntfy cannot be
+(an engine's own scrub is not trusted); the key is scrubbed too, then core's once-per-key-per-New-York-day rule, then Telegram. When Telegram cannot be
 reached core spools the page and the next one flushes it. Only a machine key with the `alerts` scope may call it.
 """
 
@@ -12,10 +12,9 @@ from typing import Any
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from quantdesk_core.alerts import Alerts, PageLostError
-from quantdesk_core.config import ConfigError, read_secret
+from quantdesk_core.config import ConfigError
 from quantdesk_core.sanitise import scrub
 
-from quantdesk_api.config import SECRET_NTFY
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.state import AppState
@@ -37,10 +36,8 @@ def _alerts(state: AppState) -> Alerts:
         built: Alerts = state.alerts_factory()
         return built
     try:
-        return Alerts(
-            state.runtime.data_dir / "alerts",
-            read_secret(SECRET_NTFY, state.runtime.secrets_dir),
-            proxy=state.runtime.proxy_url,
+        return Alerts.from_secrets(
+            state.runtime.data_dir / "alerts", state.runtime.secrets_dir, proxy=state.runtime.proxy_url
         )
     except ConfigError as e:
         raise ApiError(503, "PAGER_UNAVAILABLE") from e

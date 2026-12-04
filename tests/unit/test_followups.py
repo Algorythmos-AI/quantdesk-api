@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from quantdesk_core.alerts import Alerts
+from quantdesk_core.telegram import TelegramTarget
 
 from quantdesk_api import jobs
 from quantdesk_api.app import create_app
@@ -24,6 +25,8 @@ from tests.conftest import AUDIENCE, NOW, OWNER_EMAIL, TEAM, World, iso, options
 
 # ---- POST /internal/alerts ----------------------------------------------------------------------------------------
 
+TARGET = TelegramTarget.of(SecretStr("4242:fake-token-for-tests-only_x"), "-1007")  # test values
+
 
 def with_pager(w: World, tmp_path: Path, fail: bool = False) -> list[httpx.Request]:
     seen: list[httpx.Request] = []
@@ -32,10 +35,9 @@ def with_pager(w: World, tmp_path: Path, fail: bool = False) -> list[httpx.Reque
         seen.append(req)
         if fail:
             raise httpx.ConnectError("down")
-        return httpx.Response(200)
+        return httpx.Response(200, json={"ok": True})
 
-    client = httpx.Client(transport=httpx.MockTransport(handler))
-    alerts = Alerts(tmp_path / "alerts", SecretStr("topic-for-test"), client=client)
+    alerts = Alerts(tmp_path / "alerts", TARGET, transport=httpx.MockTransport(handler))
     object.__setattr__(w.state, "alerts_factory", lambda: alerts)
     return seen
 
@@ -62,11 +64,12 @@ def test_alerts_sanitiser_is_applied_again_server_side(world: World, tmp_path: P
         assert leak not in text, leak
 
 
-def test_alerts_are_forwarded_to_ntfy_with_the_priority_and_a_fixed_title(world: World, tmp_path: Path) -> None:
+def test_alerts_are_forwarded_to_telegram_with_the_priority_and_a_fixed_title(world: World, tmp_path: Path) -> None:
     seen = with_pager(world, tmp_path)
     assert page(world, priority=4).json()["status"] == "sent"
-    sent = json.loads(seen[0].content)  # core's ntfy page: JSON to the server root
-    assert len(seen) == 1 and seen[0].url.host == "ntfy.sh" and sent["priority"] == 4 and sent["title"] == "Engine"
+    sent = json.loads(seen[0].content)  # core's Telegram page: sendMessage with a JSON body
+    assert len(seen) == 1 and seen[0].url.host == "api.telegram.org" and seen[0].url.path.endswith("/sendMessage")
+    assert sent["chat_id"] == -1007 and sent["text"].startswith("QuantDesk ALERT: Engine\n")
 
 
 def test_alerts_once_per_key_per_day(world: World, tmp_path: Path) -> None:
@@ -80,7 +83,7 @@ def test_alerts_once_per_key_per_day(world: World, tmp_path: Path) -> None:
     assert len(seen) == 2
 
 
-def test_alerts_are_spooled_when_ntfy_fails(world: World, tmp_path: Path) -> None:
+def test_alerts_are_spooled_when_telegram_fails(world: World, tmp_path: Path) -> None:
     with_pager(world, tmp_path, fail=True)
     r = page(world)
     assert r.status_code == 200 and r.json() == {"status": "spooled"}
@@ -282,7 +285,7 @@ def test_alerts_a_lost_priority_5_page_is_a_503_so_the_engine_fails_closed(world
         def once_per_day(self, *a: Any, **k: Any) -> bool:
             raise PageLostError
 
-    alerts = Lost(tmp_path / "alerts", SecretStr("topic-for-test"))
+    alerts = Lost(tmp_path / "alerts", TARGET)
     object.__setattr__(world.state, "alerts_factory", lambda: alerts)
     r = page(world)
     assert r.status_code == 503 and r.json()["codes"] == ["PAGE_LOST", "PAGE_NOT_SPOOLED"]

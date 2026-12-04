@@ -31,7 +31,8 @@ SERVICE_RE: Final = re.compile(r"[a-z][a-z0-9-]{1,39}")
 ACTOR_RE: Final = re.compile(r"[a-z][a-z0-9_.-]{1,31}")
 SECRET_INGEST_KEYS: Final = "qd_ingest_keys"  # noqa: S105 — a file name, not a value
 SECRET_TOTP: Final = "qd_totp_secret"  # noqa: S105 — a file name, not a value
-SECRET_NTFY: Final = "qd_ntfy_topic"  # noqa: S105 — a file name, not a value
+SECRET_TELEGRAM_TOKEN: Final = "qd_telegram_bot_token"  # noqa: S105 — a file name, not a value
+SECRET_TELEGRAM_CHAT: Final = "qd_telegram_chat_id"  # noqa: S105 — a file name, not a value
 SECRET_HC: Final = "qd_hc_ping_key"  # noqa: S105 — a file name, not a value
 SECRET_DB: Final = "qd_api_db_password"  # noqa: S105 — a file name, not a value
 

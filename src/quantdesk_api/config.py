@@ -132,6 +132,8 @@ class Runtime:
     data_dir: Path
     secrets_dir: Path = SECRETS_DIR
     proxy_url: str | None = None  # QD_PROXY_URL: core's HTTP clients ignore HTTPS_PROXY and take this explicitly
+    readiness_path: Path = Path("/data/config/readiness.json")  # owner-maintained; absent means 404 NO_READINESS
+    calendar_url: str = "http://market-data:8081/calendar"  # market-data on qd-internal; plain http, no credential
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str]) -> Runtime:
@@ -141,6 +143,8 @@ class Runtime:
             control_dir=Path(environ.get("QD_CONTROL_DIR", "/control")),
             data_dir=Path(environ.get("QD_DATA_DIR", "/data")),
             proxy_url=environ.get("QD_PROXY_URL") or None,
+            readiness_path=Path(environ.get("QD_API_READINESS", "/data/config/readiness.json")),
+            calendar_url=environ.get("QD_API_CALENDAR_URL", "http://market-data:8081/calendar"),
         )
 
 

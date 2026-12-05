@@ -21,6 +21,7 @@ class AppState:
     contracts_digest: str
     jwks_fetch: Callable[[str], bytes] | None = None  # tests inject; None means an https GET through HTTPS_PROXY
     alerts_factory: Callable[[], Any] | None = None  # tests inject a core Alerts; None builds one from the secrets
+    calendar_transport: Any = None  # tests inject an httpx transport for market-data's /calendar; None is the network
     memo: dict[str, float] = field(default_factory=dict)  # last JWKS attempt, in epoch seconds
 
     def now(self) -> dt.datetime:

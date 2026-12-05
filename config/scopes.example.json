@@ -80,7 +80,11 @@
         "sse",
         "control",
         "focus",
-        "edition"
+        "edition",
+        "readiness",
+        "calendar",
+        "deliveries",
+        "decisions"
       ]
     }
   }

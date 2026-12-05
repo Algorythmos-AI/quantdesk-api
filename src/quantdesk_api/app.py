@@ -8,7 +8,7 @@ Auth model, by route:
   nobody               GET /livez (the container health check; answers up or down and nothing else)
 
   reads: /api/focus /api/edition/{date} /control/state /snapshot/{engine} /orders /positions /audit /audit/verify
-         /tca /drift /health /sse
+         /tca /drift /health /sse /readiness /calendar /deliveries /decisions
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from quantdesk_api import alerts_relay, audit, control, health, ingest, migrate, reads, sse
+from quantdesk_api import alerts_relay, audit, control, desk, health, ingest, migrate, reads, sse
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.security import Owner, machine_auth, owner_auth, read_auth, read_body
@@ -267,6 +267,32 @@ def create_app(state: AppState) -> FastAPI:
         if since.tzinfo is None:
             raise ApiError(422, "INVALID", errors=["/since: needs a time zone"])
         return _read(request, "trades", lambda s: reads.trades(s, engine, since, limit))
+
+    @app.get("/readiness")
+    def get_readiness(request: Request) -> JSONResponse:
+        read_auth(state, request, "readiness")
+        return reply(200, desk.readiness(state))
+
+    @app.get("/calendar")
+    def get_calendar(
+        request: Request,
+        start: str | None = Query(default=None, alias="from", max_length=10),
+        end: str | None = Query(default=None, alias="to", max_length=10),
+    ) -> JSONResponse:
+        read_auth(state, request, "calendar")
+        return reply(200, desk.calendar(state, start, end))
+
+    @app.get("/deliveries")
+    def get_deliveries(request: Request) -> JSONResponse:
+        return _read(request, "deliveries", lambda s: desk.deliveries(state, s))
+
+    @app.get("/decisions")
+    def get_decisions(
+        request: Request,
+        engine: str = Query(pattern=r"^[a-z][a-z0-9_]{1,23}$"),
+        day: str | None = Query(default=None, max_length=10),
+    ) -> JSONResponse:
+        return _read(request, "decisions", lambda s: desk.decisions(state, s, engine, day))
 
     @app.get("/health")
     def get_health(request: Request) -> JSONResponse:

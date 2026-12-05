@@ -84,11 +84,15 @@ def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
     if api_bad:
         msg += f"; api checks failing: {', '.join(api_bad[:8])}"
     log_event("digest", outcome=report["status"], n_not_ok=len(bad), n_api_failing=len(api_bad))
+    # The digest's own notice is the one page the owner gets for a degraded desk (priority 4). The job then exits 0
+    # and pings success: a non-zero exit would make systemd's OnFailure page again through qd-alert@, and a /fail ping
+    # would make healthchecks.io page a third time. The healthchecks check says "the digest ran", nothing more; a
+    # digest that cannot be built still fails the job (the exception path above this line).
     if alerts is not None:
         alerts.notify("QuantDesk health digest", msg, 2 if ok else 4)
     if hc is not None:
-        hc.ping(SLUG_DIGEST, "" if ok else "fail", msg)
-    return 0 if ok else 1
+        hc.ping(SLUG_DIGEST, "", msg)
+    return 0
 
 
 def main_error(code: str) -> int:

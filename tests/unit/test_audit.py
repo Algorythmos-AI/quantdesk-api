@@ -165,6 +165,7 @@ def test_anchor_job_detects_a_cut_tail_and_a_rewritten_row(world: World) -> None
 def test_anchor_job_pages_and_fails_loudly_on_a_break(world: World, tmp_path: Path) -> None:
     from pydantic import SecretStr
     from quantdesk_core.alerts import Alerts
+    from quantdesk_core.telegram import TelegramTarget
 
     sent: list[str] = []
 
@@ -176,5 +177,11 @@ def test_anchor_job_pages_and_fails_loudly_on_a_break(world: World, tmp_path: Pa
     put(world, 3)
     with world.engine.begin() as c:
         c.execute(update(AuditRow).where(AuditRow.seq == 2).values(actor="intruder"))
-    assert jobs.run_anchor(world.state, alerts=Spy(tmp_path / "a", SecretStr("t" * 12))) == 1
+    assert (
+        jobs.run_anchor(
+            world.state,
+            alerts=Spy(tmp_path / "a", TelegramTarget.of(SecretStr("4242:fake-token-for-tests-only_x"), "-1007")),
+        )
+        == 1
+    )
     assert sent and sent[0].startswith("5:") and "break" in sent[0]

@@ -13,7 +13,7 @@ from quantdesk_core.hc import HealthChecks
 
 from quantdesk_api import audit, contracts, jobs, logs, migrate
 from quantdesk_api.app import create_app
-from quantdesk_api.config import SECRET_HC, SECRET_NTFY, Runtime, StartupError, database_url, load_config
+from quantdesk_api.config import SECRET_HC, Runtime, StartupError, database_url, load_config
 from quantdesk_api.control import FALLBACK_FILE
 from quantdesk_api.db import make_engine, make_sessionmaker
 from quantdesk_api.jobs import ANCHORS_FILE
@@ -36,9 +36,7 @@ def build_state(environ: Mapping[str, str], runtime: Runtime) -> AppState:
 def _pagers(runtime: Runtime) -> tuple[Alerts | None, HealthChecks | None]:
     alerts = hc = None
     try:
-        alerts = Alerts(
-            runtime.data_dir / "alerts", read_secret(SECRET_NTFY, runtime.secrets_dir), proxy=runtime.proxy_url
-        )
+        alerts = Alerts.from_secrets(runtime.data_dir / "alerts", runtime.secrets_dir, proxy=runtime.proxy_url)
     except ConfigError:
         logs.log_event("job", outcome="no_pager")
     try:

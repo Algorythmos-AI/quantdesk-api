@@ -275,6 +275,10 @@ DEFAULT_SCOPES: dict[str, Any] = {
                 "control",
                 "focus",
                 "edition",
+                "readiness",
+                "calendar",
+                "deliveries",
+                "decisions",
             ]
         },
         "research": {"ingest": ["research"]},
@@ -303,7 +307,15 @@ def world(engine: Engine, tmp_path: Path) -> Iterator[World]:
     (secrets_dir / "qd_totp_secret").write_text(totp_secret)
     (cfg_dir / "api.json").write_text(json.dumps(api_config(jwks)))
     (cfg_dir / "scopes.json").write_text(json.dumps(DEFAULT_SCOPES))
-    runtime = Runtime(cfg_dir / "api.json", cfg_dir / "scopes.json", control, data, secrets_dir)
+    runtime = Runtime(
+        cfg_dir / "api.json",
+        cfg_dir / "scopes.json",
+        control,
+        data,
+        secrets_dir,
+        readiness_path=cfg_dir / "readiness.json",
+        calendar_url="http://market-data:8081/calendar",
+    )
     for name in ("control-fallback.jsonl", "audit-anchors.jsonl"):  # what `serve --init` does on a new host
         audit.init_journal(data / name, {"init": name})
     clock = Clock()

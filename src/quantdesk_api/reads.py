@@ -12,7 +12,7 @@ from quantdesk_core.ids import CLIENT_ORDER_ID_RE
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit
+from quantdesk_api import audit, desk
 from quantdesk_api import focus as focus_rules
 from quantdesk_api.errors import ApiError
 from quantdesk_api.models import AuditRow, OrderEvent, PremarketCheck, ResearchReport, RoutineDocument, SnapshotEngine
@@ -80,6 +80,7 @@ def snapshot_of(state: AppState, s: Session, engine: str) -> dict[str, Any]:
                 "age_s": round(age, 1),
                 "stale": age > state.config.snapshot_stale_s,  # a stale source is never shown as current
                 "state": r.state,
+                "account": desk.account_fields(s, r.snapshot_id),
             }
         )
     return {"snapshots": out}

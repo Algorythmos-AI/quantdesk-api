@@ -29,8 +29,11 @@ on a deployed api, creates a TOTP secret for a real deployment, or edits the own
    Author and committer: `skalaliya <skalaliya@gmail.com>`.
 5. **Python 3.12, `mypy --strict`, ruff, pytest, hypothesis.** Hash-locked requirements (`make lock`); quantdesk-core is pinned by
    commit in `CORE_SHA`. Tests run with the network blocked (`tests/conftest.py`).
-6. **Branches.** Branch from `origin/integration`, open the PR into `integration` only when `make ci` passes and your own review
-   found nothing. The owner merges. GitHub Actions is billing-blocked; `make ci` is the gate and the PR body says so.
+6. **Branches and releases.** Branch from `origin/integration`, open the PR into `integration` only when your own review found
+   nothing. The gate is the `ci` workflow's required checks `test`, `test-postgres` and `image` (run `make ci` locally first).
+   The owner merges (squash). `main` is the release branch: it takes only a release PR from `integration`, merged by the owner
+   with a merge commit, never squashed. No release has been cut yet; the host deploys by image digest from the integration `ci`
+   run, and the first release waits on the `qd-deploy-notify` decision in quantdesk-infra.
 7. **Contracts** are core's. `contracts/` is a verbatim vendored copy with its lock; a core bump re-vendors it in the same commit.
    Anything the api needs that core lacks stays api-local under `src/quantdesk_api/schemas/` until core adopts it.
 8. **Fail closed.** No scope, no JWKS, no policy file, a stale source, an unwritable audit row for an arming: refuse. Never add a

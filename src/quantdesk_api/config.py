@@ -1,8 +1,8 @@
 """Configuration: one policy file, one scopes file, secrets from `/run/secrets` files only.
 
 Nothing here reads a secret from the environment. The environment holds only non-secret locations (`QD_API_CONFIG`,
-`QD_API_SCOPES`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`, `QD_DB_USER`). The database password is
-the secret file `qd_api_db_password`.
+`QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_PROXY_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`,
+`QD_DB_NAME`, `QD_DB_USER`). The database password is the secret file `qd_api_db_password`.
 
 The policy file (`api.json`) is required and closed: a missing or malformed one stops the api from starting, because
 without it the owner's identity and the arming ceilings are unknown. Its ceilings have no defaults on purpose.

@@ -1,6 +1,8 @@
 # Security
 
-This repository is private and proprietary (see LICENSE). It holds no credentials and must never hold one.
+This repository is proprietary (see LICENSE). Its visibility is the owner's decision: it is temporarily public while the desk is
+built, so nothing PRIVATE or RESTRICTED (host details, account facts, balances, key ids, course-derived text) may be committed. It
+holds no credentials and must never hold one.
 
 ## Reporting
 

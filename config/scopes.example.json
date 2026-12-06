@@ -1,0 +1,91 @@
+{
+  "keys": {
+    "gateway-1": {
+      "ingest": [
+        "snapshot",
+        "order_events",
+        "health",
+        "disarm",
+        "alerts"
+      ],
+      "read": [
+        "control"
+      ],
+      "services": [
+        "execution"
+      ]
+    },
+    "market-data-1": {
+      "ingest": [
+        "health"
+      ],
+      "services": [
+        "market-data"
+      ]
+    },
+    "gap-hunter-1": {
+      "ingest": [
+        "health",
+        "alerts"
+      ],
+      "read": [
+        "control"
+      ],
+      "services": [
+        "gap-hunter"
+      ]
+    },
+    "options-clone-1": {
+      "ingest": [
+        "health",
+        "alerts"
+      ],
+      "read": [
+        "focus",
+        "edition",
+        "control"
+      ],
+      "services": [
+        "options-clone"
+      ]
+    },
+    "routine": {
+      "ingest": [
+        "radar",
+        "options",
+        "journal"
+      ]
+    },
+    "research": {
+      "ingest": [
+        "research"
+      ],
+      "read": [
+        "audit"
+      ]
+    },
+    "console": {
+      "read": [
+        "snapshot",
+        "orders",
+        "positions",
+        "audit",
+        "tca",
+        "drift",
+        "attribution",
+        "replay",
+        "gates",
+        "trades",
+        "health",
+        "sse",
+        "control",
+        "focus",
+        "edition",
+        "readiness",
+        "calendar",
+        "deliveries",
+        "decisions"
+      ]
+    }
+  }
+}

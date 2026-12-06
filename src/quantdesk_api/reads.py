@@ -1,0 +1,255 @@
+"""The read side: what the console and the engines ask for. Every function takes an open session and returns plain
+data; routes decide who may call. Stored documents were validated and denylisted when they came in."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from typing import Any, Final
+
+from quantdesk_core.ids import CLIENT_ORDER_ID_RE
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from quantdesk_api import audit, desk
+from quantdesk_api import focus as focus_rules
+from quantdesk_api.errors import ApiError
+from quantdesk_api.models import AuditRow, OrderEvent, PremarketCheck, ResearchReport, RoutineDocument, SnapshotEngine
+from quantdesk_api.state import AppState
+from quantdesk_api.timeutil import iso_utc
+
+DATE_RE: Final = re.compile(r"\d{4}-\d{2}-\d{2}")
+KINDS: Final = ("radar", "options", "journal")
+
+
+def latest_routine(s: Session, doc: str) -> RoutineDocument | None:
+    return s.execute(
+        select(RoutineDocument).where(RoutineDocument.doc == doc).order_by(RoutineDocument.id.desc()).limit(1)
+    ).scalar_one_or_none()
+
+
+def focus(s: Session) -> dict[str, Any]:
+    """What the options clone reads: the newest options edition's focus names by rank and its session, in the shape the
+    production dashboard's `/api/focus` returned (`session`, `items`). Nothing else of the edition leaves through here."""
+    row = latest_routine(s, "options")
+    if row is None:
+        raise ApiError(404, "NO_EDITION")
+    body = row.body
+    items = [
+        {"symbol": i["symbol"], "rank": i["rank"], "bias": i["bias"]}
+        for i in ((body.get("focus") or {}).get("items") or [])
+    ]
+    items.sort(key=lambda i: i["rank"])
+    return {"session": body["session"], "items": items, "as_of": body["as_of"]}
+
+
+def edition(s: Session, day: str, kind: str) -> dict[str, Any]:
+    if kind not in KINDS:
+        raise ApiError(404, "NOT_FOUND")
+    if not DATE_RE.fullmatch(day):
+        raise ApiError(422, "BAD_DATE")
+    row = s.execute(
+        select(RoutineDocument)
+        .where(RoutineDocument.doc == kind, RoutineDocument.session == day)
+        .order_by(RoutineDocument.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if row is None:
+        raise ApiError(404, "NO_EDITION")
+    body = row.body
+    if kind == "options":
+        kept = s.get(PremarketCheck, day)
+        body = focus_rules.with_premarket(body, kept.check if kept else None)
+    return {"kind": kind, "session": day, "edition": body}
+
+
+def snapshot_of(state: AppState, s: Session, engine: str) -> dict[str, Any]:
+    now = state.now()
+    rows = list(s.execute(select(SnapshotEngine).where(SnapshotEngine.engine == engine)).scalars())
+    if not rows:
+        raise ApiError(404, "NO_SNAPSHOT")
+    out = []
+    for r in rows:
+        age = (now - r.received_at).total_seconds()
+        out.append(
+            {
+                "account_ref": r.account_ref,
+                "engine": engine,
+                "as_of": iso_utc(r.as_of),
+                "age_s": round(age, 1),
+                "stale": age > state.config.snapshot_stale_s,  # a stale source is never shown as current
+                "state": r.state,
+                "account": desk.account_fields(s, r.snapshot_id),
+            }
+        )
+    return {"snapshots": out}
+
+
+def orders(
+    s: Session, engine: str | None, intent_id: str | None, before_id: int | None, limit: int, with_raw: bool
+) -> dict[str, Any]:
+    q = select(OrderEvent).order_by(OrderEvent.id.desc()).limit(min(max(limit, 1), 500))
+    if engine:
+        q = q.where(OrderEvent.engine == engine)
+    if intent_id:
+        q = q.where(OrderEvent.intent_id == intent_id)
+    if before_id:
+        q = q.where(OrderEvent.id < before_id)
+    rows = list(s.execute(q).scalars())
+    events = []
+    for r in rows:
+        doc = dict(r.doc)
+        if not with_raw:
+            doc["raw"] = None  # up to 64 KB each: asked for by intent, not in a list
+        events.append({"id": r.id, "event": doc})
+    return {"events": events, "next_before_id": rows[-1].id if rows else None}
+
+
+def positions(state: AppState, s: Session) -> dict[str, Any]:
+    now = state.now()
+    out = []
+    for r in s.execute(select(SnapshotEngine)).scalars():
+        age = (now - r.received_at).total_seconds()
+        for p in r.state.get("positions", []):
+            out.append(
+                {
+                    "engine": r.engine,
+                    "account_ref": r.account_ref,
+                    "as_of": iso_utc(r.as_of),
+                    "stale": age > state.config.snapshot_stale_s,
+                    **p,
+                }
+            )
+    return {"positions": out}
+
+
+def audit_rows(s: Session, before_seq: int | None, limit: int) -> dict[str, Any]:
+    q = select(AuditRow).order_by(AuditRow.seq.desc()).limit(min(max(limit, 1), 500))
+    if before_seq:
+        q = q.where(AuditRow.seq < before_seq)
+    rows = list(s.execute(q).scalars())
+    seq, head = audit.head(s)
+    lo, hi = (rows[-1].seq, rows[0].seq) if rows else (1, 0)
+    breaks = audit.verify(s, start=lo, stop=hi) if rows else []
+    return {
+        "head": {"seq": seq, "hash": head},
+        "window_ok": not breaks,
+        "rows": [
+            {"seq": r.seq, "ts": r.ts, "actor": r.actor, "action": r.action, "account_ref": r.account_ref, "scope": r.scope,
+             "engine": r.engine, "payload": r.payload, "prev_hash": r.prev_hash, "hash": r.hash}
+            for r in rows
+        ],
+    }  # fmt: skip
+
+
+def reports(s: Session, kind: str, engine: str | None, limit: int) -> dict[str, Any]:
+    q = (
+        select(ResearchReport)
+        .where(ResearchReport.kind == kind)
+        .order_by(ResearchReport.id.desc())
+        .limit(min(max(limit, 1), 100))
+    )
+    if engine:
+        q = q.where(ResearchReport.engine == engine)
+    return {"kind": kind, "reports": [r.body for r in s.execute(q).scalars()]}
+
+
+CLOSING_LEGS: Final = frozenset({"p", "x", "f"})  # protect, exit, flatten: the orders that close what an entry opened
+FILLS: Final = ("fill", "partial_fill")
+MAX_TRADES: Final = 500
+
+
+def _last_fill(events: list[OrderEvent]) -> tuple[float, float] | None:
+    """(qty, avg price) of one order from its newest fill event (a fill event carries the order's running quantity)."""
+    fills = [e for e in events if e.event in FILLS and e.qty_filled and e.avg_price]
+    if not fills:
+        return None
+    last = max(fills, key=lambda e: e.seq)
+    return float(last.qty_filled or 0), float(last.avg_price or 0)
+
+
+def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> dict[str, Any]:
+    """Booked trades derived from order events alone, newest close first.
+
+    An intent's orders share its id: the entry order's client id ends `-e<n>`, and what closes it (`-p` protective stop,
+    `-x` exit, `-f` flatten) carries the same intent id. A trade is booked when closing fills reach the entry's filled
+    quantity. Realised dollars = (closing value - entry value) for a buy, the reverse for a sell, times 100 for an
+    option; R = dollars / the intent's `risk.max_loss_usd`, read from the `intent_received` event, whose `raw` is the
+    intent as a JSON string. Without that intent, side and risk are unknown, so the trade is counted in `unpriced` and
+    not listed (never guessed).
+    """
+    q = select(OrderEvent.intent_id).where(OrderEvent.event.in_(FILLS), OrderEvent.ts >= since)
+    if engine:
+        q = q.where(OrderEvent.engine == engine)
+    ids = sorted(set(s.execute(q.distinct().limit(MAX_TRADES * 4)).scalars()))
+    out: list[dict[str, Any]] = []
+    unpriced = open_ = 0
+    for intent_id in ids:
+        evs = list(s.execute(select(OrderEvent).where(OrderEvent.intent_id == intent_id)).scalars())
+        legs: dict[str, list[OrderEvent]] = {}
+        for e in evs:
+            m = CLIENT_ORDER_ID_RE.fullmatch(e.client_order_id or "")
+            if m:
+                legs.setdefault(m.group(0), []).append(e)
+        entry = [
+            (_last_fill(v), v)
+            for k, v in legs.items()
+            if CLIENT_ORDER_ID_RE.fullmatch(k) and k.split("-")[-1][0] == "e"
+        ]
+        closing = [(_last_fill(v), v) for k, v in legs.items() if k.split("-")[-1][0] in CLOSING_LEGS]
+        entry_fills = [f for f, _ in entry if f]
+        close_fills = [f for f, _ in closing if f]
+        if not entry_fills:
+            continue
+        qty = sum(q_ for q_, _ in entry_fills)
+        closed_qty = sum(q_ for q_, _ in close_fills)
+        if closed_qty < qty:
+            open_ += 1
+            continue
+        intent = _intent_of(evs)
+        if intent is None:
+            unpriced += 1
+            continue
+        entry_val = sum(q_ * p for q_, p in entry_fills)
+        close_val = sum(q_ * p for q_, p in close_fills)
+        mult = 100.0 if intent.get("asset_class") == "option" else 1.0
+        usd = (close_val - entry_val if intent.get("side") == "buy" else entry_val - close_val) * mult
+        risk = float((intent.get("risk") or {}).get("max_loss_usd") or 0)
+        closed_at = max(e.ts for _, v in closing for e in v if e.event in FILLS)
+        first = evs[0]
+        out.append(
+            {
+                "intent_id": intent_id,
+                "engine": first.engine,
+                "asset_class": intent.get("asset_class"),
+                "symbol": intent.get("symbol"),
+                "side": intent.get("side"),
+                "qty": qty,
+                "entry_avg": round(entry_val / qty, 6),
+                "exit_avg": round(close_val / closed_qty, 6),
+                "realised_usd": round(usd, 2),
+                "max_loss_usd": risk or None,
+                "r": round(usd / risk, 4) if risk > 0 else None,
+                "closed_at": iso_utc(closed_at),
+            }
+        )
+    out.sort(key=lambda t: t["closed_at"], reverse=True)
+    return {
+        "since": iso_utc(since),
+        "trades": out[: min(max(limit, 1), MAX_TRADES)],
+        "open": open_,
+        "unpriced": unpriced,
+    }
+
+
+def _intent_of(evs: list[OrderEvent]) -> dict[str, Any] | None:
+    for e in sorted(evs, key=lambda e: e.seq):
+        if e.event == "intent_received" and e.doc.get("raw"):
+            try:
+                doc = json.loads(e.doc["raw"])
+            except ValueError:
+                return None
+            if isinstance(doc, dict) and doc.get("kind") == "entry" and isinstance(doc.get("risk"), dict):
+                return doc
+    return None

@@ -1,0 +1,469 @@
+"""Owner controls: arm, disarm, kill, kill_clear, and the state they leave.
+
+Who may call: the owner, by Cloudflare Access JWT, and never a machine key (`security.owner_auth`). Arming also needs
+the step-up: a TOTP code in `x-qd-step-up`, checked against the secret file, good once. Kill and disarm are the
+emergency exits and stay one authenticated call. Every outcome is a row in the hash chain (`audit.py`), refusals
+included once the owner's identity is proven.
+
+Effects:
+  * arm      the audit row IS the arming (execution reads it through `GET /control/state`); refused when the row cannot
+             be written, so nothing is armed without a record. The record is the control contract's `arm`, with
+             `issued_at` and `actor` set here, never taken from the request.
+  * kill     a core kill file under the control directory (fsynced), then the audit row. A failed audit never undoes
+             a kill: it is logged, paged and spooled to a local chained file, and the response says so.
+  * disarm   the audit row; execution sees it in the state.
+
+Arming is refused above the ceilings in the policy file, for an unknown account or engine, while any kill is in
+force, while an unexpired arming exists (disarm first), and for more than the shortest of the ceiling and 24 hours.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+from decimal import Decimal
+from typing import Any, Final, Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+from quantdesk_core.clock import ET, to_utc_iso
+from quantdesk_core.config import ConfigError, read_secret
+from quantdesk_core.kill import KillError, KillFiles, KillState
+from quantdesk_core.safety import ARM_LATEST_ET, ArmingError, ArmingRecord
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import Session
+
+from quantdesk_api import audit, contracts, totp
+from quantdesk_api.config import ACCOUNT_REF_FIELD, ENGINE_FIELD, SECRET_TOTP
+from quantdesk_api.errors import ApiError
+from quantdesk_api.logs import log_event
+from quantdesk_api.models import AuditRow, StepUpState
+from quantdesk_api.security import Owner
+from quantdesk_api.state import AppState
+from quantdesk_api.timeutil import iso_utc
+
+ROOT_PROBE: Final = "api_control"  # a name that is never an engine: reads the root kill file alone
+LOCKOUT_FAILS: Final = 5
+LOCKOUT_WINDOW: Final = dt.timedelta(minutes=10)
+FALLBACK_FILE: Final = "control-fallback.jsonl"
+REASON: Final = r"^[A-Z0-9_]{2,32}$"
+
+
+class _Req(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class BudgetIn(_Req):
+    engine: str = Field(pattern=ENGINE_FIELD)
+    usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
+
+
+class ArmRequest(_Req):
+    account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
+    budgets: list[BudgetIn] = Field(min_length=1, max_length=16)
+    per_trade_max_loss_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
+    per_day_max_loss_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
+    per_week_max_loss_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
+    max_positions: int = Field(ge=0, le=100)
+    max_gross_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
+    expires_at: AwareDatetime
+
+
+class DisarmRequest(_Req):
+    account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
+
+
+class _KillScope(_Req):
+    scope: Literal["root", "engine"]
+    engine: str | None = Field(default=None, pattern=ENGINE_FIELD)
+
+    @model_validator(mode="after")
+    def _engine_matches_scope(self) -> _KillScope:
+        if (self.scope == "engine") != (self.engine is not None):
+            raise ValueError("engine is required for scope engine and forbidden for scope root")
+        return self
+
+
+class KillRequest(_KillScope):
+    state: Literal[1, 2, 3]
+    reason_code: str = Field(default="OWNER", pattern=REASON)
+
+
+class CloseDeliveryRequest(_Req):
+    """Close an option exercise/assignment delivery. `symbol_ref` is the gateway's delivery id (never a raw symbol)."""
+
+    engine: str = Field(pattern=ENGINE_FIELD)
+    symbol_ref: str = Field(pattern=r"^[A-Za-z0-9._:-]{1,64}$")
+    qty: float = Field(gt=0, le=100_000, allow_inf_nan=False)
+
+
+class KillClearRequest(_KillScope):
+    reason_code: str = Field(pattern=REASON)  # required: clearing a kill needs a reason
+    lower_to: Literal[1, 2] | None = None  # replace the kill with a lower one in a single rename instead of removing it
+
+
+# ---- state ---------------------------------------------------------------------------------------------------------
+
+
+def _record_of(row: AuditRow) -> dict[str, Any]:
+    payload = json.loads(row.payload)
+    rec = payload.get("record") if isinstance(payload, dict) else None
+    return rec if isinstance(rec, dict) else {}
+
+
+def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
+    """`{"account_ref", "armed", "record"}`: armed only when the newest arm/disarm row for the account is an arm whose
+    window has not ended."""
+    row = s.execute(
+        select(AuditRow)
+        .where(AuditRow.account_ref == ref, AuditRow.action.in_(("arm", "disarm")))
+        .order_by(AuditRow.seq.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if row is None:
+        return {"account_ref": ref, "armed": False, "record": None, "seq": None}
+    rec = _record_of(row)
+    armed = False
+    if row.action == "arm":
+        try:
+            armed = dt.datetime.fromisoformat(str(rec["expires_at"])) > now
+        except (KeyError, ValueError):
+            armed = False
+    return {"account_ref": ref, "armed": armed, "record": rec, "seq": row.seq}
+
+
+def kill_state(state: AppState) -> dict[str, Any]:
+    root = kill_files(state, ROOT_PROBE).read()
+    engines = {e: kill_files(state, e).read() for e in state.config.engines}
+    return {
+        "root": {"state": int(root.state) if root.state else None, "unreadable": root.unreadable},
+        "engines": {
+            e: {"state": int(r.state) if r.state else None, "unreadable": r.unreadable, "source": r.source}
+            for e, r in engines.items()
+        },
+    }
+
+
+def any_kill(state: AppState) -> bool:
+    k = kill_state(state)
+    return bool(
+        k["root"]["state"]
+        or k["root"]["unreadable"]
+        or any(v["state"] or v["unreadable"] for v in k["engines"].values())
+    )
+
+
+def control_state(state: AppState, s: Session) -> dict[str, Any]:
+    now = state.now()
+    seq, head = audit.head(s)
+    return {
+        "as_of": iso_utc(now),
+        "arms": [arm_state(s, ref, now) for ref in state.config.account_refs],
+        "kill": kill_state(state),
+        "audit_head": {"seq": seq, "hash": head},
+        "close_deliveries": close_deliveries(s, now),
+    }
+
+
+# ---- arming --------------------------------------------------------------------------------------------------------
+
+
+def _refuse(
+    s: Session, now: dt.datetime, owner: Owner, action: str, codes: list[str], status: int, ref: str | None
+) -> ApiError:
+    audit.append(s, now=now, actor=owner.actor, action=action, payload={"codes": codes}, account_ref=ref)
+    s.commit()
+    log_event("control", outcome="refused", action=action, codes=codes)
+    return ApiError(status, "STEP_UP_REFUSED" if action == "step_up_failed" else "ARM_REFUSED", *codes)
+
+
+def _verify_step_up(
+    state: AppState, s: Session, owner: Owner, code: str | None, ref: str | None, now: dt.datetime
+) -> int:
+    cutoff = iso_utc(now - LOCKOUT_WINDOW)
+    fails = s.execute(
+        select(func.count()).select_from(AuditRow).where(AuditRow.action == "step_up_failed", AuditRow.ts >= cutoff)
+    ).scalar_one()
+    if fails >= LOCKOUT_FAILS:
+        log_event("control", outcome="step_up_locked")
+        raise ApiError(429, "STEP_UP_LOCKED")
+    try:
+        secret = read_secret(SECRET_TOTP, state.runtime.secrets_dir).get_secret_value()
+        counter = totp.match(secret, code, now) if code is not None else None
+    except (ConfigError, totp.TotpError) as e:
+        log_event("control", outcome="step_up_unavailable", level=logging.ERROR)
+        raise ApiError(503, "STEP_UP_UNAVAILABLE") from e
+    if counter is None:
+        raise _refuse(
+            s, now, owner, "step_up_failed", ["STEP_UP_MISSING" if code is None else "STEP_UP_INVALID"], 403, ref
+        )
+    return counter
+
+
+def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | None) -> dict[str, Any]:
+    now = state.now()
+    counter = _verify_step_up(state, s, owner, code, req.account_ref, now)
+    cfg, ceil = state.config, state.config.ceilings
+    codes: list[str] = []
+    if req.account_ref not in cfg.account_refs:
+        codes.append("UNKNOWN_ACCOUNT_REF")
+    engines = [b.engine for b in req.budgets]
+    if any(e not in cfg.engines for e in engines):
+        codes.append("UNKNOWN_ENGINE")
+    if len(set(engines)) != len(engines):
+        codes.append("DUPLICATE_ENGINE")
+    dec = Decimal
+    if any(dec(str(b.usd)) > dec(str(ceil.per_engine_budget_usd)) for b in req.budgets):
+        codes.append("BUDGET_ABOVE_CEILING")
+    if sum((dec(str(b.usd)) for b in req.budgets), dec(0)) > dec(str(ceil.total_budget_usd)):
+        codes.append("TOTAL_BUDGET_ABOVE_CEILING")
+    for got, cap, name in (
+        (req.per_trade_max_loss_usd, ceil.per_trade_max_loss_usd, "PER_TRADE_LOSS_ABOVE_CEILING"),
+        (req.per_day_max_loss_usd, ceil.per_day_max_loss_usd, "PER_DAY_LOSS_ABOVE_CEILING"),
+        (req.per_week_max_loss_usd, ceil.per_week_max_loss_usd, "PER_WEEK_LOSS_ABOVE_CEILING"),
+        (req.max_gross_usd, ceil.max_gross_usd, "GROSS_ABOVE_CEILING"),
+    ):
+        if dec(str(got)) > dec(str(cap)):
+            codes.append(name)
+    if req.max_positions > ceil.max_positions:
+        codes.append("POSITIONS_ABOVE_CEILING")
+    issued = now.replace(microsecond=0)
+    if req.expires_at <= now:
+        codes.append("EXPIRES_IN_PAST")
+    elif req.expires_at - issued > dt.timedelta(hours=min(ceil.max_arm_hours, 24)):
+        codes.append("ARM_TOO_LONG")
+    if req.expires_at > now:  # core's rule, mirrored so a bad request fails here too: the issue day, by 16:30 New York
+        issued_ny, expires_ny = issued.astimezone(ET), req.expires_at.astimezone(ET)
+        if expires_ny.date() != issued_ny.date():
+            codes.append("ARM_NOT_SAME_NY_DAY")
+        elif expires_ny.timetz().replace(tzinfo=None) > ARM_LATEST_ET:
+            codes.append("ARM_AFTER_1630_ET")
+    if any_kill(state):
+        codes.append("KILL_IN_FORCE")
+    if req.account_ref in cfg.account_refs and arm_state(s, req.account_ref, now)["armed"]:
+        codes.append("ALREADY_ARMED")
+    rec: dict[str, Any] = {
+        "schema": "quantdesk/control@1",
+        "type": "arm",
+        "account_ref": req.account_ref,
+        "env": "live",
+        "budgets": [{"engine": b.engine, "usd": b.usd} for b in req.budgets],
+        "per_trade_max_loss_usd": req.per_trade_max_loss_usd,
+        "per_day_max_loss_usd": req.per_day_max_loss_usd,
+        "per_week_max_loss_usd": req.per_week_max_loss_usd,
+        "max_positions": req.max_positions,
+        "max_gross_usd": req.max_gross_usd,
+        "issued_at": to_utc_iso(issued),
+        "expires_at": to_utc_iso(req.expires_at),
+        "actor": owner.actor,
+    }
+    if not codes:
+        problems = contracts.errors("control", rec)
+        try:
+            if problems:
+                raise ArmingError("ARM_INVALID", "; ".join(problems[:3]))
+            ArmingRecord.from_dict(rec)
+        except ArmingError as e:
+            codes.extend(e.codes)
+    if codes:
+        raise _refuse(s, now, owner, "arm_refused", sorted(set(codes)), 422, req.account_ref)
+    # The code is consumed and the arming recorded in ONE transaction: a failure leaves neither.
+    won = s.execute(
+        update(StepUpState)
+        .where(StepUpState.id == 1, StepUpState.last_counter < counter)
+        .values(last_counter=counter, used_at=now)
+    )
+    if won.rowcount != 1:  # type: ignore[attr-defined]
+        s.rollback()
+        raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, req.account_ref)
+    try:
+        row = audit.append(
+            s,
+            now=now,
+            actor=owner.actor,
+            action="arm",
+            payload={"record": rec, "via": "access"},
+            account_ref=req.account_ref,
+        )
+        s.commit()
+    except audit.AuditError as e:
+        s.rollback()
+        log_event("control", outcome="arm_not_recorded", level=logging.ERROR)
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    log_event("control", outcome="armed", audit_seq=row.seq)
+    return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}}
+
+
+def disarm(state: AppState, s: Session, owner: Owner, req: DisarmRequest) -> dict[str, Any]:
+    now = state.now()
+    if req.account_ref not in state.config.account_refs:
+        raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
+    rec: dict[str, Any] = {
+        "schema": "quantdesk/control@1",
+        "type": "disarm",
+        "account_ref": req.account_ref,
+        "reason_code": "OWNER",
+        "actor": owner.actor,
+        "ts": to_utc_iso(now),
+    }
+    if contracts.errors("control", rec):  # pragma: no cover
+        raise ApiError(500, "RECORD_INVALID")
+    try:
+        row = audit.append(
+            s,
+            now=now,
+            actor=owner.actor,
+            action="disarm",
+            payload={"record": rec, "via": "access"},
+            account_ref=req.account_ref,
+        )
+        s.commit()
+    except audit.AuditError as e:
+        s.rollback()
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    log_event("control", outcome="disarmed", audit_seq=row.seq)
+    return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}}
+
+
+# ---- kill ----------------------------------------------------------------------------------------------------------
+
+
+def kill_files(state: AppState, engine: str) -> KillFiles:
+    """Core's KillFiles for `engine` (or the root probe), over the policy file's engine list."""
+    return KillFiles(state.runtime.control_dir, engine, engines=[*state.config.engines, ROOT_PROBE])
+
+
+def _file_state(kf: KillFiles, scope: str) -> tuple[int | None, bool]:
+    """(state, unreadable) of the one file `scope` names, never the merge of root and engine."""
+    path = kf.root_path if scope == "root" else kf.engine_path
+    try:
+        if not path.exists() and not path.is_symlink():
+            return None, False
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return int(doc["state"]), False
+    except (OSError, ValueError, KeyError, TypeError):
+        return 1, True
+
+
+def _record_kill(
+    state: AppState, s: Session, owner: Owner, action: str, rec: dict[str, Any], now: dt.datetime
+) -> dict[str, Any] | None:
+    """The audit row after the effect. Never raises: a kill that took effect is reported even if the chain is down."""
+    try:
+        row = audit.append(
+            s,
+            now=now,
+            actor=owner.actor,
+            action=action,
+            payload={"record": rec, "via": "access"},
+            scope=rec["scope"],
+            engine=rec["engine"],
+        )
+        s.commit()
+        return {"seq": row.seq, "hash": row.hash}
+    except Exception:  # noqa: BLE001 — the kill file is already written; report, page, spool
+        s.rollback()
+        log_event("control", outcome="audit_failed_after_effect", action=action, level=logging.ERROR)
+        try:
+            audit.chained_write(state.runtime.data_dir / FALLBACK_FILE, {"action": action, "record": rec})
+        except audit.JournalMissingError as e:  # the effect is done and nothing recorded it: say so loudly
+            log_event("control", outcome="fallback_journal_missing", action=action, level=logging.CRITICAL)
+            raise ApiError(503, "FALLBACK_JOURNAL_MISSING", "FALLBACK_JOURNAL_MISSING", "EFFECT_APPLIED") from e
+        except Exception:  # noqa: BLE001
+            log_event("control", outcome="fallback_failed", action=action, level=logging.ERROR)
+        return None
+
+
+def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[str, Any]:
+    now = state.now()
+    if req.engine is not None and req.engine not in state.config.engines:
+        raise ApiError(422, "UNKNOWN_ENGINE")
+    kf = kill_files(state, req.engine or ROOT_PROBE)
+    cur, unreadable = _file_state(kf, req.scope)
+    if cur is not None and not unreadable and cur > req.state:
+        raise ApiError(409, "KILL_WOULD_LOWER")  # clear it (with a reason) before setting a lower state
+    try:
+        rec = kf.set(KillState(req.state), req.scope, owner.actor, req.reason_code, now)
+    except KillError as e:
+        if "KILL_WOULD_LOWER" in e.codes:
+            raise ApiError(409, "KILL_WOULD_LOWER") from e
+        log_event("control", outcome="kill_not_written", level=logging.CRITICAL)
+        raise ApiError(500, "KILL_WRITE_FAILED") from e
+    entry = _record_kill(state, s, owner, "kill", rec, now)
+    log_event("control", outcome="kill", state=req.state, scope=req.scope, audited=entry is not None)
+    return {"record": rec, "audit": entry}
+
+
+def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest) -> dict[str, Any]:
+    now = state.now()
+    if req.engine is not None and req.engine not in state.config.engines:
+        raise ApiError(422, "UNKNOWN_ENGINE")
+    kf = kill_files(state, req.engine or ROOT_PROBE)
+    try:
+        if req.lower_to is not None:  # core's `lower`: clear and the lower kill in one rename, both recorded
+            cleared, lowered = kf.lower(KillState(req.lower_to), req.scope, owner.actor, req.reason_code, now)
+        else:
+            cleared, lowered = kf.clear(req.scope, owner.actor, req.reason_code, now), None
+    except KillError as e:
+        code = e.codes[0]
+        raise ApiError(409 if code == "KILL_NOT_LOWER" else (422 if "REASON" in code else 500), code) from e
+    entry = _record_kill(state, s, owner, "kill_clear", cleared, now)
+    if lowered is not None:
+        _record_kill(state, s, owner, "kill", lowered, now)
+    log_event("control", outcome="kill_clear", scope=req.scope, lowered=lowered is not None, audited=entry is not None)
+    return {"record": cleared, "lowered_to": lowered, "audit": entry}
+
+
+# ---- close_delivery ------------------------------------------------------------------------------------------------
+
+DELIVERY_SCHEMA: Final = "quantdesk-api/close_delivery@1"
+DELIVERY_WINDOW: Final = dt.timedelta(hours=24)
+DELIVERY_LIMIT: Final = 50
+
+
+def close_delivery(state: AppState, s: Session, owner: Owner, req: CloseDeliveryRequest) -> dict[str, Any]:
+    """The owner asks the gateway to close a delivered position. The audit row is the whole effect (like arm): it is
+    refused when it cannot be written, and the gateway reads it from `/control/state` (`close_deliveries`)."""
+    now = state.now()
+    if req.engine != "execution" and req.engine not in state.config.engines:
+        raise ApiError(422, "UNKNOWN_ENGINE")
+    rec: dict[str, Any] = {
+        "schema": DELIVERY_SCHEMA,
+        "type": "close_delivery",
+        "engine": req.engine,
+        "symbol_ref": req.symbol_ref,
+        "qty": req.qty,
+        "actor": owner.actor,
+        "ts": to_utc_iso(now),
+    }
+    try:
+        row = audit.append(
+            s,
+            now=now,
+            actor=owner.actor,
+            action="close_delivery",
+            payload={"record": rec, "via": "access"},
+            engine=req.engine,
+        )
+        s.commit()
+    except audit.AuditError as e:
+        s.rollback()
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    log_event("control", outcome="close_delivery", audit_seq=row.seq, qty=req.qty)  # no delivery id, no symbol
+    return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}}
+
+
+def close_deliveries(s: Session, now: dt.datetime) -> list[dict[str, Any]]:
+    """The journaled close requests of the last 24 h (newest 50), oldest first. `seq` only ever grows: the gateway
+    remembers the highest it has acted on."""
+    rows = s.execute(
+        select(AuditRow)
+        .where(AuditRow.action == "close_delivery", AuditRow.ts >= iso_utc(now - DELIVERY_WINDOW))
+        .order_by(AuditRow.seq.desc())
+        .limit(DELIVERY_LIMIT)
+    ).scalars()
+    out = []
+    for r in sorted(rows, key=lambda r: r.seq):
+        rec = _record_of(r)
+        out.append({"seq": r.seq, "hash": r.hash, **{k: rec.get(k) for k in ("engine", "symbol_ref", "qty", "ts")}})
+    return out

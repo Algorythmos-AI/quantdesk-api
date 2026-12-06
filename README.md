@@ -1,2 +1,127 @@
 # quantdesk-api
-QuantDesk: control plane — signed ingest, Postgres read models, SSE, owner controls with audit log, health (FastAPI)
+
+The control plane of QuantDesk, the owner's live-money trading platform on Alpaca. A FastAPI service on Postgres 16
+(SQLAlchemy 2, Alembic) that takes what the other services and the owner's cloud routines send, keeps it as read models,
+serves the console and the options clone, and holds the owner's controls (arm, disarm, kill) behind a hash-chained audit.
+It never trades and never talks to a broker: orders belong to quantdesk-execution.
+
+Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bundle, vendored unchanged with its lock.
+
+**Status:** deployed on the host since 2026-12-05. `GET /readiness` answers 404 `NO_READINESS` until the owner's
+`/data/config/readiness.json` exists on the host.
+
+## Routes and who may call them
+
+| Route | Caller | Notes |
+|---|---|---|
+| `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
+| `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
+| `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
+| `POST /control/disarm`, `/control/kill`, `/control/kill_clear` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. `kill_clear` needs a reason code. |
+| `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
+| `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. |
+| `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. |
+| `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. |
+| `GET /snapshot/{engine}` (each engine row also carries `account: {gross_usd, broker_position_count}` from its snapshot, null when not sent), `/orders`, `/positions`, `/audit`, `/audit/verify`, `/tca`, `/drift`, `/attribution`, `/replay`, `/gates`, `/trades?since&engine` | machine key (the same-named read) or owner | `/tca`, `/drift`, `/attribution`, `/replay` (replay_parity) and `/gates` serve stored research reports (quantdesk-research's `report.schema.json`, vendored in `src/quantdesk_api/schemas/`; gates use an api-local schema). `/trades` is derived from order events: an intent's `-e` fills against its `-p/-x/-f` fills, realised dollars and R from the intent's `risk.max_loss_usd`, which the gateway must send as the intent JSON in the `intent_received` event's `raw`; trades without it are counted in `unpriced`, open ones in `open`. Leases are not here: execution's own Postgres table is authoritative. |
+| `GET /readiness` | machine key (`readiness`) or owner | The owner-maintained `/data/config/readiness.json` (`QD_API_READINESS`), checked against core's `readiness@1` and the denylist on every read. Absent: 404 `NO_READINESS`. Unreadable, too big or not fitting the contract: 503 `READINESS_INVALID` (never served in part). The owner edits the file on the host; nothing in the api writes it. |
+| `GET /calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` | machine key (`calendar`) or owner | market-data's `GET /calendar?start&end` relayed over `qd-internal` (`QD_API_CALENDAR_URL`, default `http://market-data:8081/calendar`; plain http, no credential, no proxy), as core's `calendar@1`: every date in the range, a closed day with `open`/`close` null. Defaults: today in New York, 14 days on; at most 400 days. market-data's 503 is passed through with its codes (`CALENDAR_UNAVAILABLE` with `CALENDAR_NO_SOURCE`, `CALENDAR_NOT_COVERED`, ...); no answer or an answer that does not fit is 503 `CALENDAR_UNAVAILABLE`. Nothing is guessed. |
+| `GET /deliveries` | machine key (`deliveries`) or owner | The latest snapshot's `deliveries[]` per account (`{id, symbol_ref_only, qty, kind, date, closed, account_ref}`; ids only, a symbol is refused at ingest), and per account `{as_of, age_s, stale, reported}`: `reported: false` means the snapshot did not carry the field (an execution older than core 0.2.0), not "no deliveries". 404 `NO_SNAPSHOT` before any snapshot. The id is what `POST /control/close_delivery` takes as `symbol_ref`. |
+| `GET /decisions?engine=&day=YYYY-MM-DD` | machine key (`decisions`) or owner | Counts for one engine and New York session day (default today) from the stored order events, by the session date in the intent id: `intents` (received), `entries`, `accepted` (an order was sent), `filled`, `refused` and `refused_by_code` (the gateway's refusals: `rejected` with no client order id, first code per intent). `candidates` and `signals` are `"not in snapshot"`: the engines do not send them to the api yet. |
+| `POST /internal/alerts` | machine key with the `alerts` ingest scope (the engines, on `qd-engines`) | Body `{key, priority, title, message, at}` (core's relay client). Title, message and key are sanitised again with core's scrubber, paged once per key per New York day, forwarded to Telegram, spooled when Telegram is down. Refused without the scope. Give an engine's key `"ingest": [..., "alerts"]` in `scopes.json` (see `config/scopes.example.json`). Core's relay client (`quantdesk_core.alerts`, at `CORE_SHA`) signs every POST with the engine's publish key, so that key needs `"alerts"` in its `ingest` scope. |
+| `GET /livez` | anyone | The container health check (the process is up); nothing else. |
+| `GET /readyz` | anyone | Ready to serve: database reachable, migrations at head, both journals present; 503 with the three booleans otherwise. A deploy (`qd-deploy`, compose `up --wait`, CI smoke) waits for this; the container HEALTHCHECK stays on `/livez` so a new host does not roll back before `serve --init`. |
+
+**Machine keys** send `x-qd-key-id`, `x-qd-timestamp`, `x-qd-signature` (core's `quantdesk_core.publish`): HMAC-SHA256 over
+`<ts>.<body>`. A GET has no body and signs its request line instead, `GET /path?query`, so a signature is good for that one
+request. A POST signature is accepted once: a second identical request within the window is refused as a replay (a client
+that re-signs a retry at a later second is not affected). Every authentication failure is the same `401`. A key's scope comes
+from `scopes.json`; a key with no entry is refused, and an unreadable file refuses every machine call (`503`) while the owner
+routes keep working.
+
+**The owner** is a Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`, RS256, audience, issuer and expiry checked, `email` equal to
+the owner's address in `api.json`; a service token has no email and never passes) against a JWKS file the host keeps fresh. An
+owner-write route refuses any request that carries a machine-key header, before anything else. The audit records the label
+`owner_actor` from the policy file, never the address.
+
+**Arming** also needs `x-qd-step-up`: a 6-digit TOTP code from the secret `qd_totp_secret`, good once (and never an older
+step after a newer one), five failures in ten minutes lock it. The code and the arm record are written in one transaction, and
+arming is refused when the audit row cannot be written. `issued_at` and `actor` are set by the server. Kill and disarm are the
+emergency exits and need the Access identity only; a kill takes effect even if the audit chain is down (it is then spooled to
+`/data/control-fallback.jsonl` and logged).
+
+## Reading `close_delivery` requests (for execution)
+
+`GET /control/state` carries `close_deliveries`: the owner's requests of the last 24 hours (newest 50), oldest first:
+
+```
+"close_deliveries": [{"seq": 41, "hash": "<audit row hash>", "engine": "execution", "symbol_ref": "dlv-20261201-0001", "qty": 2.0, "ts": "2026-12-01T15:00:00+00:00"}]
+```
+
+`seq` is the audit chain's row number and only grows: remember the highest one acted on and act on each request once. The same record
+is in `/audit` as `payload.record` (`schema: quantdesk-api/close_delivery@1`). This record type is api-local (core's control contract
+has no such variant).
+
+## Journals
+
+`/data/control-fallback.jsonl` (a kill that took effect while the audit chain was down) and `/data/audit-anchors.jsonl` are core
+hash-chained files and are **never created on the way**: a missing or empty one is refused (`FALLBACK_JOURNAL_MISSING`: a kill
+then answers 503 with `EFFECT_APPLIED`, the kill file having been written; the anchor job exits 1; `/health` shows `journals` down).
+`python -m quantdesk_api serve --init` creates each one, with a genesis line, only when it is absent; run it on a new host.
+
+## Configuration
+
+Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_PROXY_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
+`QD_DB_USER`); **secrets only from files in `/run/secrets/`**:
+
+| File | What |
+|---|---|
+| `qd_api_db_password` | the Postgres role's password (the api only ever builds a Postgres URL) |
+| `qd_ingest_keys` | JSON `{"<key id>": "<secret>"}` for every machine key |
+| `qd_totp_secret` | the arming step-up secret, base32 |
+| `qd_telegram_bot_token`, `qd_telegram_chat_id`, `qd_hc_ping_key` | Telegram pages (own and relayed) and the dead-man pings for the jobs |
+
+**Kill file:** the api writes core's `<control dir>/ROOT` (root) or `<control dir>/<engine>` as the contract's `kill` JSON record, never a touched `KILL`.
+
+**Access JWKS:** `access.jwks_url` (optional) is re-fetched through `QD_PROXY_URL` on a kid miss, when the file is older than `jwks_refresh_s`, and hourly by the `jwks-refresh` job; the last good file stays on any failure.
+
+**Focus freeze:** from 09:25 New York on a session, an options edition replaces that session's held edition only if nothing but run, time and pre-market check differ (409 `frozen` otherwise); the newest pre-market check is kept apart and put back on the served edition.
+
+**Staleness:** execution publishes a snapshot and a health beat every 60 s. `snapshot_stale_s` is 90 (one missed beat plus the HMAC window's slack is still current, two are stale) and each expected service's `stale_after_s` is 150 (two missed 60 s beats and a margin before it reads `down`); `market-data` is expected because it publishes every 60 s. Shorten them only with the publishers' cadence.
+
+`config/api.example.json` and `config/scopes.example.json` show the two policy files. `api.json` has no defaults for the arming
+ceilings and a missing or invalid one stops the api from starting.
+
+## Run
+
+```
+make bootstrap   # hash-locked dev set into ../.venv, then quantdesk-core from ../quantdesk-core (must be at CORE_SHA)
+make ci          # ruff, mypy --strict, pytest (SQLite layer, network blocked), contract lock, no test doubles
+make test-pg     # the same tests on Postgres 16 in a container (needs Docker; CI job test-postgres)
+make docker      # exports core at CORE_SHA into .core/ (git archive) and builds offline with --build-context core=.core
+python -m quantdesk_api [serve|migrate|anchor|digest|jwks]
+```
+
+## Deploy
+
+CI publishes `ghcr.io/algorythmos-ai/quantdesk-api` on `integration` and `main` (digest in the job summary); the host pulls it
+by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first. `jobs.yaml` holds the three scheduled
+jobs (compose service `job`, project `qd-platform`): the audit anchor at 16:50 New York, the health digest at 07:00, and `jwks-refresh` (`python -m quantdesk_api jwks`, hourly at :07), which re-fetches the Access JWKS from `access.jwks_url` through `QD_PROXY_URL`, keeps the last good file on any failure and exits non-zero when it could not refresh. The anchor verifies the whole
+chain, records its head, appends it to `/data/audit-anchors.jsonl` (a core hash-chained file the host's anchor job can carry
+off the host) and checks that the previous anchor still holds; a break pages at priority 5 and exits non-zero.
+
+## Branches and releases
+
+`integration` is the default branch: branch from `origin/integration`, open the PR into `integration`, let the `ci` checks
+(`test`, `test-postgres`, `image`) pass, squash-merge. `main` is the release branch: it takes only a release PR from
+`integration`, merged by the owner with a merge commit, never squashed. No release has been cut yet (`main` holds the initial
+commit). The host deploys by image digest from the integration `ci` run, so `main` does not change what runs; the first release
+waits on the `qd-deploy-notify` decision in quantdesk-infra (it compares the host against the `:main` tag).
+
+## What it never does
+
+- It never places or cancels an order, holds a broker key, or arms trading by itself: only the owner, through Access and a TOTP code.
+- It never accepts an arm record, a kill or a clear from a machine key. A service may report a `disarm` (the safe direction).
+- It never reads a secret from the environment or a dotenv file, and never logs one: logs are JSON lines with a redaction rule and no request bodies.
+- It never contains a shadow mode, paper profile, simulator, dry-run flag or fixture switch. The SQLite engine of the unit layer exists only under `tests/`.
+- It never stores a headline, statement, setup name or review link (the denylist), and never puts a symbol, price or account number in a page.
+- It never falls back: no scope means no access, no JWKS means no owner, a missing policy file means no start, a stale source is `down`.

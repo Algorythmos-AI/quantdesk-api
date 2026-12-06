@@ -1,0 +1,89 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "quantdesk-api"
+version = "0.1.0"
+description = "QuantDesk control plane: signed ingest, Postgres read models, SSE, owner controls with a chained audit, health."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12,<3.13"
+authors = [{ name = "Algorythmos Pty Ltd" }]
+# quantdesk-core is pinned by commit in CORE_SHA and installed in its own step (git dependencies cannot be hash-locked);
+# its own dependencies are listed here so they are locked.
+dependencies = [
+    "alembic>=1.14,<2",
+    "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
+    "jsonschema>=4.23,<5",
+    "psycopg[binary]>=3.2,<4",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6,<3",
+    "pyjwt[crypto]>=2.9,<3",
+    "sqlalchemy>=2.0,<3",
+    "uvicorn>=0.32,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "hypothesis>=6.112,<7",
+    "mypy>=1.13,<2",
+    "pytest>=9.0.3,<10",
+    "pyyaml>=6,<7",
+    "ruff>=0.7,<1",
+    "types-jsonschema>=4.23",
+    "types-pyyaml",
+]
+pg = [
+    "testcontainers[postgres]>=4.8,<5",
+]
+
+[project.scripts]
+quantdesk-api = "quantdesk_api.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quantdesk_api"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"contracts" = "quantdesk_api/_contracts"
+
+[tool.hatch.build.targets.sdist]
+include = ["src/quantdesk_api", "contracts", "README.md", "LICENSE"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src", "scripts"]
+testpaths = ["tests"]
+addopts = "-q --strict-markers -p no:cacheprovider"
+xfail_strict = true
+markers = [
+    "postgres: needs a real Postgres 16 (testcontainers); runs only with QD_TEST_POSTGRES=1 and Docker",
+]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+mypy_path = "src:scripts"
+files = ["src", "scripts", "tests"]
+warn_unreachable = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["testcontainers.*"]
+ignore_missing_imports = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+src = ["src", "scripts", "tests"]
+extend-exclude = ["src/quantdesk_api/migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "BLE", "RUF", "PL", "SIM", "DTZ", "PTH", "N"]
+ignore = ["PLR0913", "PLR0917", "PLR2004", "PLR0911", "PLR0912", "PLR0915", "S101", "B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "PLR", "PLC0415", "DTZ001", "PTH"]
+
+[tool.ruff.lint.pycodestyle]
+max-line-length = 240   # the one-line "Ported from" provenance headers; code itself stays within line-length

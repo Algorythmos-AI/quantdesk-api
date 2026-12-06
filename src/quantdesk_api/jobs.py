@@ -1,0 +1,108 @@
+"""The two scheduled jobs (`jobs.yaml`): the audit anchor at 16:50 New York and the health digest at 07:00.
+
+anchor   verifies the whole audit chain, records its head (and appends it to a hash-chained anchors file under the data
+         folder, which the host's anchor job can carry off the host), and checks that the previous anchor's head is
+         still in the chain unchanged: a cut tail or a rewritten row shows up here. A break pages at priority 5 and
+         exits 1; success pings the dead-man check.
+digest   one page: the overall status and the names of services that are stale, down or never reported. No symbol, price
+         or account number: names of services and counts only.
+
+Both exit non-zero on failure, so the host's unit shows it and `OnFailure` pages.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import sys
+from typing import Final
+
+from quantdesk_core import ledger
+from quantdesk_core.alerts import Alerts, PageLostError
+from quantdesk_core.clock import ET
+from quantdesk_core.hc import HealthChecks
+from sqlalchemy import select
+
+from quantdesk_api import audit, health
+from quantdesk_api.cfaccess import refresh_jwks
+from quantdesk_api.logs import log_event
+from quantdesk_api.models import AuditAnchor, AuditRow
+from quantdesk_api.state import AppState
+
+ANCHORS_FILE: Final = "audit-anchors.jsonl"
+SLUG_ANCHOR: Final = "qd-api-audit-anchor"
+SLUG_DIGEST: Final = "qd-api-health-digest"
+
+
+def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks | None = None) -> int:
+    now = state.now()
+    with state.session_factory() as s:
+        seq, head = audit.head(s)
+        breaks = audit.verify(s)
+        prior = s.execute(select(AuditAnchor).order_by(AuditAnchor.id.desc()).limit(1)).scalar_one_or_none()
+        if prior is not None and prior.seq > 0:
+            row = s.execute(select(AuditRow.hash).where(AuditRow.seq == prior.seq)).scalar_one_or_none()
+            if row != prior.hash:
+                breaks.append(f"anchor at row {prior.seq}: the chain no longer holds that row")
+        s.add(AuditAnchor(anchored_at=now, seq=seq, hash=head, chain_ok=not breaks))
+        s.commit()
+    try:
+        audit.chained_write(
+            state.runtime.data_dir / ANCHORS_FILE,
+            {"anchored_at": now.isoformat(), "seq": seq, "hash": head, "chain_ok": not breaks},
+        )
+    except ledger.LedgerWriteError as e:
+        breaks.append("the anchors file could not be written")
+        log_event("anchor", outcome="file_failed", code=e.codes[0])
+    log_event("anchor", outcome="broken" if breaks else "ok", seq=seq, n_breaks=len(breaks))
+    if breaks:
+        if alerts is not None:
+            with contextlib.suppress(PageLostError):  # the exit code below is still the loud signal
+                alerts.fire(
+                    "audit-chain",
+                    "Audit chain broken",
+                    f"The control audit chain failed its check: {len(breaks)} break(s).",
+                    5,
+                )
+        if hc is not None:
+            hc.ping(SLUG_ANCHOR, "fail", f"{len(breaks)} breaks")
+        return 1
+    if hc is not None:
+        hc.ping(SLUG_ANCHOR, "", f"rows {seq}")
+    return 0
+
+
+def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks | None = None) -> int:
+    with state.session_factory() as s:
+        report = health.aggregate(state, s)
+    bad = [x["service"] for x in report["services"] if x["status"] != "ok"]
+    api_bad = [c["name"] for c in report["api"]["checks"] if c["status"] != "ok"]
+    day = state.now().astimezone(ET).date().isoformat()
+    ok = report["status"] == "ok"
+    msg = f"Health digest {day}: {report['status']}; {len(report['services'])} services, {len(bad)} not ok"
+    if bad:
+        msg += f" ({', '.join(bad[:8])})"
+    if api_bad:
+        msg += f"; api checks failing: {', '.join(api_bad[:8])}"
+    log_event("digest", outcome=report["status"], n_not_ok=len(bad), n_api_failing=len(api_bad))
+    # The digest's own notice is the one page the owner gets for a degraded desk (priority 4). The job then exits 0
+    # and pings success: a non-zero exit would make systemd's OnFailure page again through qd-alert@, and a /fail ping
+    # would make healthchecks.io page a third time. The healthchecks check says "the digest ran", nothing more; a
+    # digest that cannot be built still fails the job (the exception path above this line).
+    if alerts is not None:
+        alerts.notify("QuantDesk health digest", msg, 2 if ok else 4)
+    if hc is not None:
+        hc.ping(SLUG_DIGEST, "", msg)
+    return 0
+
+
+def main_error(code: str) -> int:
+    log_event("job", outcome="failed", code=code)
+    print(code, file=sys.stderr)
+    return 1
+
+
+def run_jwks(state: AppState) -> int:
+    """Refresh the Access JWKS file now (the timer's job); the last good file stays when the fetch fails."""
+    ok = refresh_jwks(state, force=True)
+    log_event("jwks_job", outcome="refreshed" if ok else "kept")
+    return 0 if ok else 1

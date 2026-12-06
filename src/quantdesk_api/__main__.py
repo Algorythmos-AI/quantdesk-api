@@ -1,0 +1,84 @@
+"""`python -m quantdesk_api [serve|migrate|anchor|digest]`: the image's one entry point (default `serve`)."""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Mapping, Sequence
+
+import uvicorn
+from quantdesk_core.alerts import Alerts
+from quantdesk_core.config import ConfigError, read_secret
+from quantdesk_core.hc import HealthChecks
+
+from quantdesk_api import audit, contracts, jobs, logs, migrate
+from quantdesk_api.app import create_app
+from quantdesk_api.config import SECRET_HC, Runtime, StartupError, database_url, load_config
+from quantdesk_api.control import FALLBACK_FILE
+from quantdesk_api.db import make_engine, make_sessionmaker
+from quantdesk_api.jobs import ANCHORS_FILE
+from quantdesk_api.state import AppState
+from quantdesk_api.timeutil import utcnow
+
+COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks")
+
+
+def build_state(environ: Mapping[str, str], runtime: Runtime) -> AppState:
+    config = load_config(runtime.config_path)
+    try:
+        digest = contracts.assert_bundle()
+    except Exception as e:
+        raise StartupError("CONTRACT_MISMATCH") from e
+    engine = make_engine(database_url(environ, runtime.secrets_dir))
+    return AppState(runtime, config, make_sessionmaker(engine), utcnow, digest)
+
+
+def _pagers(runtime: Runtime) -> tuple[Alerts | None, HealthChecks | None]:
+    alerts = hc = None
+    try:
+        alerts = Alerts.from_secrets(runtime.data_dir / "alerts", runtime.secrets_dir, proxy=runtime.proxy_url)
+    except ConfigError:
+        logs.log_event("job", outcome="no_pager")
+    try:
+        hc = HealthChecks(read_secret(SECRET_HC, runtime.secrets_dir), "api", proxy=runtime.proxy_url)
+    except ConfigError:
+        logs.log_event("job", outcome="no_deadman")
+    return alerts, hc
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    cmd = args[0] if args else "serve"
+    logs.configure()
+    init = args == ["serve", "--init"]
+    if cmd not in COMMANDS or (len(args) > 1 and not init):
+        print(f"usage: python -m quantdesk_api [{'|'.join(COMMANDS)}]", file=sys.stderr)
+        return 2
+    runtime = Runtime.from_environ(os.environ)
+    try:
+        state = build_state(os.environ, runtime)
+        engine = state.session_factory.kw["bind"]
+        if cmd in ("serve", "migrate"):
+            migrate.upgrade(engine)
+        elif not migrate.at_head(engine):
+            raise StartupError("DB_NOT_AT_HEAD")
+        if cmd == "migrate":
+            return 0
+        if init:  # the one place the journals are created: only when absent, only when asked
+            for name, what in ((FALLBACK_FILE, "fallback"), (ANCHORS_FILE, "anchors")):
+                made = audit.init_journal(runtime.data_dir / name, {"init": what, "at": state.now().isoformat()})
+                logs.log_event("init", journal=what, created=made)
+        if cmd == "serve":
+            host = "0.0.0.0"  # noqa: S104 — the container's own network; the compose file publishes nothing
+            uvicorn.run(create_app(state), host=host, port=8000, log_config=None, access_log=False, server_header=False)
+            return 0
+        if cmd == "jwks":
+            return jobs.run_jwks(state)
+        alerts, hc = _pagers(runtime)
+        return jobs.run_anchor(state, alerts, hc) if cmd == "anchor" else jobs.run_digest(state, alerts, hc)
+    except StartupError as e:
+        return jobs.main_error(e.code)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -113,8 +113,9 @@ off the host) and checks that the previous anchor still holds; a break pages at 
 
 `integration` is the default branch: branch from `origin/integration`, open the PR into `integration`, let the `ci` checks
 (`test`, `test-postgres`, `image`) pass, squash-merge. `main` is the release branch: it takes only a release PR from
-`integration`, merged by the owner with a merge commit, never squashed. The first release PR (#7, 2026-12-06) was merged as `97e2175`.
-The host deploys by image digest, so `main` does not change what runs until the owner runs `qd-deploy`; quantdesk-infra's
+`integration`, merged by the owner with a merge commit, never squashed. The first release PR (#7, 2026-12-06) was merged as `97e2175`,
+and the host has run its image since 2026-12-06 (quantdesk-infra `docs/runbooks/p2-record.md`, step 3e). The host
+deploys by image digest, so `main` does not change what runs until the owner runs `qd-deploy`; quantdesk-infra's
 `qd-deploy-notify` (weekdays 17:15 New York) pages when `main`'s image was built after the one the host runs.
 
 ## What it never does

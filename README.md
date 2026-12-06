@@ -7,6 +7,9 @@ It never trades and never talks to a broker: orders belong to quantdesk-executio
 
 Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bundle, vendored unchanged with its lock.
 
+**Status:** deployed on the host since 2026-12-05. `GET /readiness` answers 404 `NO_READINESS` until the owner's
+`/data/config/readiness.json` exists on the host.
+
 ## Routes and who may call them
 
 | Route | Caller | Notes |
@@ -24,7 +27,7 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `GET /calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` | machine key (`calendar`) or owner | market-data's `GET /calendar?start&end` relayed over `qd-internal` (`QD_API_CALENDAR_URL`, default `http://market-data:8081/calendar`; plain http, no credential, no proxy), as core's `calendar@1`: every date in the range, a closed day with `open`/`close` null. Defaults: today in New York, 14 days on; at most 400 days. market-data's 503 is passed through with its codes (`CALENDAR_UNAVAILABLE` with `CALENDAR_NO_SOURCE`, `CALENDAR_NOT_COVERED`, ...); no answer or an answer that does not fit is 503 `CALENDAR_UNAVAILABLE`. Nothing is guessed. |
 | `GET /deliveries` | machine key (`deliveries`) or owner | The latest snapshot's `deliveries[]` per account (`{id, symbol_ref_only, qty, kind, date, closed, account_ref}`; ids only, a symbol is refused at ingest), and per account `{as_of, age_s, stale, reported}`: `reported: false` means the snapshot did not carry the field (an execution older than core 0.2.0), not "no deliveries". 404 `NO_SNAPSHOT` before any snapshot. The id is what `POST /control/close_delivery` takes as `symbol_ref`. |
 | `GET /decisions?engine=&day=YYYY-MM-DD` | machine key (`decisions`) or owner | Counts for one engine and New York session day (default today) from the stored order events, by the session date in the intent id: `intents` (received), `entries`, `accepted` (an order was sent), `filled`, `refused` and `refused_by_code` (the gateway's refusals: `rejected` with no client order id, first code per intent). `candidates` and `signals` are `"not in snapshot"`: the engines do not send them to the api yet. |
-| `POST /internal/alerts` | machine key with the `alerts` ingest scope (the engines, on `qd-engines`) | Body `{key, priority, title, message, at}` (core's relay client). Title, message and key are sanitised again with core's scrubber, paged once per key per New York day, forwarded to Telegram, spooled when Telegram is down. Refused without the scope. Give an engine's key `"ingest": [..., "alerts"]` in `scopes.json` (see `config/scopes.example.json`). Core's relay client does not sign requests yet: it must send the machine-key headers. |
+| `POST /internal/alerts` | machine key with the `alerts` ingest scope (the engines, on `qd-engines`) | Body `{key, priority, title, message, at}` (core's relay client). Title, message and key are sanitised again with core's scrubber, paged once per key per New York day, forwarded to Telegram, spooled when Telegram is down. Refused without the scope. Give an engine's key `"ingest": [..., "alerts"]` in `scopes.json` (see `config/scopes.example.json`). Core's relay client (`quantdesk_core.alerts`, at `CORE_SHA`) signs every POST with the engine's publish key, so that key needs `"alerts"` in its `ingest` scope. |
 | `GET /livez` | anyone | The container health check (the process is up); nothing else. |
 | `GET /readyz` | anyone | Ready to serve: database reachable, migrations at head, both journals present; 503 with the three booleans otherwise. A deploy (`qd-deploy`, compose `up --wait`, CI smoke) waits for this; the container HEALTHCHECK stays on `/livez` so a new host does not roll back before `serve --init`. |
 
@@ -67,7 +70,7 @@ then answers 503 with `EFFECT_APPLIED`, the kill file having been written; the a
 
 ## Configuration
 
-Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
+Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_PROXY_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
 `QD_DB_USER`); **secrets only from files in `/run/secrets/`**:
 
 | File | What |
@@ -79,7 +82,7 @@ Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_R
 
 **Kill file:** the api writes core's `<control dir>/ROOT` (root) or `<control dir>/<engine>` as the contract's `kill` JSON record, never a touched `KILL`.
 
-**Access JWKS:** `access.jwks_url` (optional) is re-fetched through `HTTPS_PROXY` on a kid miss, when the file is older than `jwks_refresh_s`, and hourly by the `jwks-refresh` job; the last good file stays on any failure.
+**Access JWKS:** `access.jwks_url` (optional) is re-fetched through `QD_PROXY_URL` on a kid miss, when the file is older than `jwks_refresh_s`, and hourly by the `jwks-refresh` job; the last good file stays on any failure.
 
 **Focus freeze:** from 09:25 New York on a session, an options edition replaces that session's held edition only if nothing but run, time and pre-market check differ (409 `frozen` otherwise); the newest pre-market check is kept apart and put back on the served edition.
 
@@ -105,6 +108,14 @@ by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head 
 jobs (compose service `job`, project `qd-platform`): the audit anchor at 16:50 New York, the health digest at 07:00, and `jwks-refresh` (`python -m quantdesk_api jwks`, hourly at :07), which re-fetches the Access JWKS from `access.jwks_url` through `QD_PROXY_URL`, keeps the last good file on any failure and exits non-zero when it could not refresh. The anchor verifies the whole
 chain, records its head, appends it to `/data/audit-anchors.jsonl` (a core hash-chained file the host's anchor job can carry
 off the host) and checks that the previous anchor still holds; a break pages at priority 5 and exits non-zero.
+
+## Branches and releases
+
+`integration` is the default branch: branch from `origin/integration`, open the PR into `integration`, let the `ci` checks
+(`test`, `test-postgres`, `image`) pass, squash-merge. `main` is the release branch: it takes only a release PR from
+`integration`, merged by the owner with a merge commit, never squashed. No release has been cut yet (`main` holds the initial
+commit). The host deploys by image digest from the integration `ci` run, so `main` does not change what runs; the first release
+waits on the `qd-deploy-notify` decision in quantdesk-infra (it compares the host against the `:main` tag).
 
 ## What it never does
 

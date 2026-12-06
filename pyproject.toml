@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "quantdesk-api"
 version = "0.1.0"
-description = "QuantDesk control plane: signed ingest, Postgres read models, SSE, owner controls with a chained audit, leases, health."
+description = "QuantDesk control plane: signed ingest, Postgres read models, SSE, owner controls with a chained audit, health."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.13"

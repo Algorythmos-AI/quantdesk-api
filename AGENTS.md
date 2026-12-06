@@ -32,8 +32,9 @@ on a deployed api, creates a TOTP secret for a real deployment, or edits the own
 6. **Branches and releases.** Branch from `origin/integration`, open the PR into `integration` only when your own review found
    nothing. The gate is the `ci` workflow's required checks `test`, `test-postgres` and `image` (run `make ci` locally first).
    The owner merges (squash). `main` is the release branch: it takes only a release PR from `integration`, merged by the owner
-   with a merge commit, never squashed. No release has been cut yet; the host deploys by image digest from the integration `ci`
-   run, and the first release waits on the `qd-deploy-notify` decision in quantdesk-infra.
+   with a merge commit, never squashed. The first release (#7, 2026-12-06) is on `main`. The host deploys by image digest, so a merge to
+   `main` changes nothing that runs until the owner's `qd-deploy`; `qd-deploy-notify` in quantdesk-infra pages when `main`'s
+   image is newer than the host's.
 7. **Contracts** are core's. `contracts/` is a verbatim vendored copy with its lock; a core bump re-vendors it in the same commit.
    Anything the api needs that core lacks stays api-local under `src/quantdesk_api/schemas/` until core adopts it.
 8. **Fail closed.** No scope, no JWKS, no policy file, a stale source, an unwritable audit row for an arming: refuse. Never add a

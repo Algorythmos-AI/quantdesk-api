@@ -179,3 +179,23 @@ def test_without_database_settings_the_step_down_stops_with_a_named_code(
     for k in ("QD_DB_HOST", "QD_DB_NAME", "QD_DB_USER"):
         monkeypatch.delenv(k, raising=False)
     assert entry.main(["downgrade", "0002"]) == 1 and "DB_NOT_CONFIGURED" in capsys.readouterr().err
+
+
+def test_on_postgres_a_step_down_that_cannot_get_its_lock_gives_up_and_changes_nothing(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if engine.dialect.name != "postgresql":
+        pytest.skip("the lock timeout is set on Postgres only")
+    from sqlalchemy.exc import OperationalError
+
+    monkeypatch.setattr(migrate, "LOCK_TIMEOUT_S", 1)
+    holder = engine.connect()
+    tx = holder.begin()
+    holder.execute(text("LOCK TABLE order_events IN ACCESS SHARE MODE"))  # a reader DROP INDEX must wait for
+    try:
+        with pytest.raises(OperationalError):
+            migrate.downgrade(engine, "0002")
+    finally:
+        tx.rollback()
+        holder.close()
+    assert migrate.current(engine) == "0003" and INDEX in _indexes(engine)

@@ -7,13 +7,18 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import os
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from typing import Any
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from starlette.requests import Request
 
-from quantdesk_api import security, sse
+from quantdesk_api import cfaccess, security, sse
+from quantdesk_api.logs import log_event
 from tests.conftest import World, order_event, snapshot
 
 INTENT = "qd-gap_hunter-20261201-0123456789abcdef"
@@ -200,6 +205,138 @@ def test_a_failed_poll_ends_every_stream_and_the_next_client_starts_a_new_poller
     assert all(o == [HELLO.format("o0;s0")] for o in outs) and ids(again) == ["o1;s0"]
 
 
+def test_a_poll_that_hangs_ends_the_streams_instead_of_leaving_them_on_keep_alives(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = sse._since
+    hang, release = {"on": False}, threading.Event()
+
+    def stuck(state: Any, cur: sse.Cursor) -> Any:
+        if hang["on"]:
+            release.wait(10)
+        return real(state, cur)
+
+    monkeypatch.setattr(sse, "_since", stuck)
+
+    async def go() -> tuple[list[list[str]], list[str]]:
+        hub = sse.Hub(world.state, poll_s=0.005)
+        hub.stale_s = 0.1
+        outs: list[list[str]] = [[], []]
+        try:
+            streams = [hub.stream(None, until(hub, lambda: False), heartbeat_s=0.02) for _ in outs]
+            tasks = [asyncio.create_task(collect(s, o)) for s, o in zip(streams, outs, strict=True)]
+            while not all(outs):
+                await asyncio.sleep(0.001)
+            hang["on"] = True
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)  # they end: no keep-alive over a dead poll
+            assert hub.subscribers == 0
+            # The stuck poller is still inside its read: a new client is not given a second poller beside it.
+            late: list[str] = []
+            await asyncio.wait_for(collect(hub.stream(None, until(hub, lambda: False)), late), timeout=2.0)
+            return outs, late
+        finally:
+            hang["on"] = False
+            release.set()
+
+    outs, late = asyncio.run(go())
+    assert all(o[0] == HELLO.format("o0;s0") and not events(o) for o in outs)
+    assert late == []
+
+
+def test_reads_are_bounded_by_a_statement_timeout_on_postgres(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sse, "READ_TIMEOUT_MS", 50)
+    with world.state.session_factory() as s:
+        sse._bound(s)
+        if s.get_bind().dialect.name != "postgresql":
+            return  # nothing to set; the call must simply be harmless
+        with pytest.raises(DBAPIError):
+            s.execute(text("select pg_sleep(2)"))
+    assert sse._head(world.state) == sse.Cursor(0, 0)  # the limit was the transaction's, not the connection's
+
+
+def test_streams_end_on_a_failed_poll_even_when_its_log_line_cannot_be_written(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_log(event: str, **fields: Any) -> None:
+        if fields.get("outcome") == "poll_failed":
+            raise OSError("stdout is gone")
+        log_event(event, **fields)
+
+    def broken(state: Any, cur: sse.Cursor) -> Any:
+        raise RuntimeError("database gone")
+
+    async def go() -> list[list[str]]:
+        hub = sse.Hub(world.state, poll_s=0.005)
+        outs: list[list[str]] = [[], []]
+        tasks = [asyncio.create_task(collect(hub.stream(None, until(hub, lambda: False)), o)) for o in outs]
+        while not all(outs):
+            await asyncio.sleep(0.001)
+        monkeypatch.setattr(sse, "log_event", no_log)
+        monkeypatch.setattr(sse, "_since", broken)
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+        assert hub.subscribers == 0 and not hub.polling
+        return outs
+
+    assert all(o == [HELLO.format("o0;s0")] for o in asyncio.run(go()))
+
+
+def test_a_client_far_behind_catches_up_at_the_pollers_pace(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sse, "PER_POLL", 5)
+    for seq in range(1, 13):
+        world.post("/ingest/order_events", order_event(seq))
+
+    async def go() -> tuple[list[str], list[float]]:
+        hub = sse.Hub(world.state, poll_s=0.1)
+        loop = asyncio.get_running_loop()
+        out: list[str] = []
+        at: list[float] = []
+        async for f in hub.stream(sse.Cursor(0, 0), until(hub, lambda: len(events(out)) == 12)):
+            out.append(f)
+            if f.startswith("id:"):
+                at.append(loop.time())
+        return out, at
+
+    out, at = asyncio.run(go())
+    assert ids(out) == [f"o{n};s0" for n in range(1, 13)]  # everything, once, in order
+    # Five rows a read, one read per `poll_s` while more are waiting: rows 6 and 11 each wait for the next read.
+    assert at[5] - at[4] >= 0.08 and at[10] - at[9] >= 0.08
+    assert at[4] - at[0] < 0.08 and at[11] - at[10] < 0.08
+
+
+def test_closing_the_hub_stops_the_poller_and_ends_every_stream(world: World) -> None:
+    async def go() -> list[list[str]]:
+        hub = sse.Hub(world.state, poll_s=0.005)
+        outs: list[list[str]] = [[], []]
+        tasks = [asyncio.create_task(collect(hub.stream(None, until(hub, lambda: False)), o)) for o in outs]
+        while not all(outs):
+            await asyncio.sleep(0.001)
+        was_polling = hub.polling
+        await hub.close()
+        assert was_polling
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)  # each returns; none is cancelled
+        assert hub.subscribers == 0 and not hub.polling
+        return outs
+
+    assert all(o == [HELLO.format("o0;s0")] for o in asyncio.run(go()))
+
+
+def test_app_shutdown_closes_the_hub(world: World) -> None:
+    app: Any = world.client.app
+    hub: sse.Hub = app.state.sse_hub
+
+    async def go() -> list[str]:
+        out: list[str] = []
+        async with app.router.lifespan_context(app):
+            task = asyncio.create_task(collect(hub.stream(None, until(hub, lambda: False)), out))
+            while not out:
+                await asyncio.sleep(0.001)
+        await asyncio.wait_for(task, timeout=2.0)
+        assert hub.subscribers == 0 and not hub.polling
+        return out
+
+    assert asyncio.run(go()) == [HELLO.format("o0;s0")]
+
+
 def test_a_stream_ends_when_its_caller_is_no_longer_authorized(world: World) -> None:
     async def go() -> tuple[list[str], int]:
         hub = sse.Hub(world.state, poll_s=0.005)
@@ -280,6 +417,35 @@ def test_an_owner_stream_is_authorized_only_while_its_token_is(world: World) -> 
     assert still() is True
     world.state.config.access.jwks_path.unlink()
     assert still() is False  # no JWKS file: not confirmed
+
+
+def test_the_check_reads_the_keys_and_jwks_files_once_while_they_do_not_change(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    keys_file, jwks_file = world.runtime.secrets_dir / "qd_ingest_keys", world.state.config.access.jwks_path
+    for path in (keys_file, jwks_file, world.runtime.scopes_path):
+        old = path.stat().st_mtime - 60  # a just-written file is never served from memory
+        os.utime(path, (old, old))
+    machine = machine_check(world)
+    request = request_of(world.owner())
+    owner = security.still_authorized(world.state, request, security.read_auth(world.state, request, "sse"), "sse")
+    reads: list[str] = []
+
+    def spy(module: Any, name: str, label: str) -> None:
+        real = getattr(module, name)
+
+        def counted(*a: Any) -> Any:
+            reads.append(label)
+            return real(*a)
+
+        monkeypatch.setattr(module, name, counted)
+
+    spy(security, "load_ingest_keys", "keys")
+    spy(cfaccess, "load_jwks", "jwks")
+    assert all(machine() and owner() for _ in range(5))
+    assert reads == []  # both files were parsed when the stream was admitted, and have not changed since
+    keys_file.write_text(json.dumps({**world.keys, "console": "0" * 48}))
+    assert machine() is False and "keys" in reads  # a changed file is read again, at once
 
 
 # ---- the route ------------------------------------------------------------------------------------------------------

@@ -13,6 +13,7 @@ Auth model, by route:
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import logging
 import time
@@ -89,8 +90,14 @@ class _Edge:
 
 
 def create_app(state: AppState) -> FastAPI:
-    app = FastAPI(title="quantdesk-api", docs_url=None, redoc_url=None, openapi_url=None)
     hub = sse.Hub(state)  # the one poller behind every /sse client of this process
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        yield
+        await hub.close()  # shutdown: stop the poller, end the open streams
+
+    app = FastAPI(title="quantdesk-api", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.sse_hub = hub
     app.add_middleware(_Edge)
 

@@ -196,7 +196,10 @@ def still_authorized(state: AppState, request: Request, who: Principal, name: st
         signature is verified again at its own timestamp, so the ±300 s window is not what ends a stream; a removed or
         replaced secret is), the scopes file is readable, and the key's scope still lists `name`;
       * the owner: the Access JWT the request carried still verifies against the JWKS file at the present time, so
-        a stream ends when its token expires. The JWKS is read from the file; nothing is fetched here.
+        a stream ends when its token expires. Nothing is fetched here.
+
+    The keys, scopes and JWKS come from the same per-file caches the request path uses, so a check reads a file only
+    when that file has changed.
     """
     if isinstance(who, Machine):
         headers = {h: request.headers.get(h, "") for h in MACHINE_HEADERS}
@@ -205,7 +208,7 @@ def still_authorized(state: AppState, request: Request, who: Principal, name: st
 
         def machine_ok() -> bool:
             try:
-                keys = load_ingest_keys(state.runtime.secrets_dir)
+                keys = ingest_keys(state)
                 known = {k: SecretStr(v) for k, v in keys.items()}
                 if publish.verify(signed, headers, known, signed_at, REPLAY_WINDOW_S) != key_id:
                     return False
@@ -221,7 +224,7 @@ def still_authorized(state: AppState, request: Request, who: Principal, name: st
     def owner_ok() -> bool:
         try:
             access = state.config.access
-            cfaccess.verify_owner(token, access, state.now(), cfaccess.load_jwks(access.jwks_path))
+            cfaccess.verify_owner(token, access, state.now(), cfaccess.cached_jwks(state))
             return True
         except Exception:  # noqa: BLE001 - not confirmed is not authorized
             return False

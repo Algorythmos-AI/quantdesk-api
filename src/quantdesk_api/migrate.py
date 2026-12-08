@@ -19,6 +19,7 @@ from alembic.script import Script, ScriptDirectory
 from sqlalchemy.engine import Engine
 
 SCRIPT_LOCATION = Path(__file__).resolve().parent / "migrations"
+LOCK_TIMEOUT_S = 10  # a step-down that cannot take its lock in this time fails (exit 1) and changes nothing
 
 
 class DowngradeError(RuntimeError):
@@ -97,6 +98,8 @@ def downgrade(engine: Engine, target: str) -> list[str]:
     undone = [s.revision for s in steps]
     cfg = _config()
     with engine.begin() as conn:
+        if conn.dialect.name == "postgresql":  # a DROP INDEX waits for open readers of the table: never for long
+            conn.exec_driver_sql(f"SET LOCAL lock_timeout = '{LOCK_TIMEOUT_S}s'")
         cfg.attributes["connection"] = conn
         command.downgrade(cfg, target)
     return undone

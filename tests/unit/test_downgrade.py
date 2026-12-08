@@ -129,9 +129,16 @@ def _fake_state(engine: Engine) -> SimpleNamespace:
 def test_the_entry_point_steps_down_and_refuses_bad_arguments(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(entry, "build_state", lambda environ, runtime: _fake_state(engine))
-    for bad in (["downgrade"], ["downgrade", "0002", "x"], ["downgrade", "../0002"], ["migrate", "0002"]):
-        assert entry.main(bad) == 2
+    monkeypatch.setattr(entry, "downgrade_engine", lambda environ, runtime: engine)
+    monkeypatch.setattr(
+        entry, "build_state", lambda environ, runtime: pytest.fail("downgrade must not load the config")
+    )
+    bad = (["downgrade"], ["downgrade", "0002", "x"], ["downgrade", "../0002"], ["migrate", "0002"])
+    for args in (*bad, ["downgrade", "-1"], ["downgrade", "0002@-1"], ["downgrade", "@head"], ["downgrade", " 0002"]):
+        assert entry.main(args) == 2
+    for symbolic in ("head", "base", "heads", "current", "000", "0"):  # pass the pattern; Alembic never sees them
+        capsys.readouterr()
+        assert entry.main(["downgrade", symbolic]) == 2 and "UNKNOWN_TARGET" in capsys.readouterr().err
     assert migrate.current(engine) == "0003"
     assert entry.main(["downgrade", "0001"]) == 2 and "DOWN_LOSES_DATA" in capsys.readouterr().err
     assert entry.main(["downgrade", "0002"]) == 0 and migrate.current(engine) == "0002"
@@ -147,3 +154,28 @@ def test_an_image_older_than_the_database_stops_with_a_named_code(
     assert entry.main([cmd]) == 1
     assert "DB_AHEAD_OF_IMAGE" in capsys.readouterr().err
     assert migrate.current(engine) == "0099"  # nothing was migrated
+
+
+def test_the_step_down_needs_only_the_database_and_a_database_error_is_exit_1(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("QD_API_CONFIG", str(tmp_path / "missing.json"))  # serve would stop on this; downgrade does not
+    monkeypatch.setattr(entry, "downgrade_engine", lambda environ, runtime: engine)
+    assert entry.main(["downgrade", "0002"]) == 0 and migrate.current(engine) == "0002"
+
+    def unreachable(environ: object, runtime: object) -> Engine:
+        from sqlalchemy import create_engine
+
+        return create_engine(f"sqlite:///{tmp_path}/no/such/dir/db.sqlite")
+
+    monkeypatch.setattr(entry, "downgrade_engine", unreachable)
+    capsys.readouterr()
+    assert entry.main(["downgrade", "0002"]) == 1 and "DB_ERROR" in capsys.readouterr().err
+
+
+def test_without_database_settings_the_step_down_stops_with_a_named_code(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for k in ("QD_DB_HOST", "QD_DB_NAME", "QD_DB_USER"):
+        monkeypatch.delenv(k, raising=False)
+    assert entry.main(["downgrade", "0002"]) == 1 and "DB_NOT_CONFIGURED" in capsys.readouterr().err

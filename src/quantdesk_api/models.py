@@ -19,6 +19,7 @@ class OrderEvent(Base):
         UniqueConstraint("engine", "intent_id", "seq", name="uq_order_events_engine_intent_seq"),
         Index("ix_order_events_engine_id", "engine", "id"),
         Index("ix_order_events_intent", "intent_id"),
+        Index("ix_order_events_event_ts", "event", "ts"),
     )
     id: Mapped[int] = mapped_column(BigInt, primary_key=True, autoincrement=True)
     engine: Mapped[str] = mapped_column(String(24))

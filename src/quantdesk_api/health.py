@@ -7,8 +7,22 @@ from when the api received the heartbeat, not from the sender's own timestamp. T
 Codes only, never free text.
 
 Clocks: `now` is this api's clock when it answered. Each service that has reported carries `clock_skew_s`, the time the
-api received its newest heartbeat minus the time the service stamped on it: the transit time plus the difference of the
-two clocks, so a value far from zero either way means a clock is off (negative: the sender's clock is ahead).
+api received its newest heartbeat (its clock, taken in `ingest` after the signature, JSON and contract checks) minus the
+`ts` the service stamped on that heartbeat (the sender's clock, when it built the document). Nothing is subtracted or
+averaged:
+
+    clock_skew_s = (api clock - sender clock) + d,   d >= 0
+
+where d is everything between the stamp and the api's reading: the rest of the sender's tick (execution posts its
+snapshot first), its retries (core's publisher backs off 2 s, then 4 s), the network and the api's own checks. So the true
+offset (api clock minus sender clock) is at most `clock_skew_s`, and at least `clock_skew_s - d`. The bound is one-sided:
+a sender whose clock is behind reads high by d, one whose clock is ahead reads closer to zero by d. The value is to the
+millisecond, and it is the newest stored heartbeat's, so it is as old as `age_s`. A sender more than `SERVICE_AHEAD`
+(60 s) ahead is refused at ingest and goes STALE instead of showing a skew.
+
+`clock_skew_warn` is true when `|clock_skew_s|` is over `CLOCK_SKEW_WARN_S` (0.5 s, the answer's `clock_skew_warn_s`). It
+is a flag for a reader to show and never changes a status: one slow or retried send can raise it for a beat; a clock
+that is off raises it beat after beat.
 """
 
 from __future__ import annotations
@@ -32,6 +46,7 @@ from quantdesk_api.timeutil import iso_utc
 RANK: Final = {"ok": 0, "degraded": 1, "down": 2}
 AUDIT_TAIL: Final = 100
 AUDIT_TTL_S: Final = 5.0
+CLOCK_SKEW_WARN_S: Final = 0.5  # the console's warning line; a flag only, never a status
 
 
 def _worst(statuses: list[str]) -> str:
@@ -110,6 +125,7 @@ def aggregate(state: AppState, s: Session) -> dict[str, Any]:
             )
             continue
         age = (now - b.received_at).total_seconds()
+        skew = round((b.received_at - b.ts).total_seconds(), 3)
         status, code = b.status, None
         for c in b.doc.get("checks", []):
             if c["status"] != "ok":
@@ -128,7 +144,8 @@ def aggregate(state: AppState, s: Session) -> dict[str, Any]:
                 "age_s": round(age, 1),
                 "version": b.version,
                 "reported_at": iso_utc(b.ts),
-                "clock_skew_s": round((b.received_at - b.ts).total_seconds(), 3),
+                "clock_skew_s": skew,
+                "clock_skew_warn": abs(skew) > CLOCK_SKEW_WARN_S,
                 "checks": [{k: c[k] for k in ("name", "status", "code")} for c in b.doc.get("checks", [])],
             }
         )
@@ -139,6 +156,7 @@ def aggregate(state: AppState, s: Session) -> dict[str, Any]:
         "now": iso_utc(
             now
         ),  # this api's own clock when it answered, to the microsecond: what a reader measures skew against
+        "clock_skew_warn_s": CLOCK_SKEW_WARN_S,
         "status": _worst([x["status"] for x in services] + [api_status]),
         "api": {"status": api_status, "contracts_sha256": state.contracts_digest, "checks": api},
         "services": services,

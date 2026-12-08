@@ -183,3 +183,32 @@ def test_health_reports_the_apis_clock_and_each_services_skew(world: World) -> N
         "age_s",
         "version",
     }  # nothing removed
+
+
+def test_health_skew_keeps_the_millisecond_and_reads_a_nine_digit_stamp(world: World) -> None:
+    stamp = (NOW - dt.timedelta(milliseconds=137)).strftime("%Y-%m-%dT%H:%M:%S.%f") + "000Z"  # nine digits, allowed
+    assert world.post("/ingest/health", health_doc("execution", stamp)).status_code == 200
+    late = (NOW - dt.timedelta(microseconds=1_500)).astimezone(dt.UTC).isoformat()
+    assert world.post("/ingest/health", health_doc("market-data", late), "mdata").status_code == 200
+    by = {s["service"]: s for s in world.get("/health", "console").json()["services"]}
+    assert by["execution"]["clock_skew_s"] == 0.137
+    assert by["market-data"]["clock_skew_s"] == 0.002  # 1.5 ms, to the millisecond
+
+
+def test_health_flags_a_skew_over_half_a_second_either_way_without_changing_a_status(world: World) -> None:
+    world.post("/ingest/health", health_doc("execution", iso(NOW - dt.timedelta(milliseconds=501))))
+    world.post("/ingest/health", health_doc("market-data", iso(NOW + dt.timedelta(milliseconds=600))), "mdata")
+    body = world.get("/health", "console").json()
+    assert body["clock_skew_warn_s"] == 0.5
+    by = {s["service"]: s for s in body["services"]}
+    assert by["execution"]["clock_skew_s"] == 0.501 and by["execution"]["clock_skew_warn"] is True
+    assert by["market-data"]["clock_skew_s"] == -0.6 and by["market-data"]["clock_skew_warn"] is True  # sender ahead
+    assert by["execution"]["status"] == by["market-data"]["status"] == "ok"  # a flag, never a status
+
+
+def test_health_does_not_flag_a_skew_of_half_a_second_or_less(world: World) -> None:
+    world.post("/ingest/health", health_doc("execution", iso(NOW - dt.timedelta(milliseconds=500))))
+    world.post("/ingest/health", health_doc("market-data", iso(NOW + dt.timedelta(milliseconds=499))), "mdata")
+    by = {s["service"]: s for s in world.get("/health", "console").json()["services"]}
+    assert by["execution"]["clock_skew_s"] == 0.5 and by["execution"]["clock_skew_warn"] is False
+    assert by["market-data"]["clock_skew_s"] == -0.499 and by["market-data"]["clock_skew_warn"] is False

@@ -38,6 +38,7 @@ READS: Final = (
     "calendar",
     "deliveries",
     "decisions",
+    "metrics",
 )
 KEY_ID_RE: Final = re.compile(r"[a-z][a-z0-9-]{1,39}")
 _FIELDS: Final = frozenset({"ingest", "read", "services"})

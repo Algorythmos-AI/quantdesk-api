@@ -226,10 +226,10 @@ def test_arm_is_not_armed_when_the_audit_row_cannot_be_written(world: World, mon
     def broken(*_a: Any, **_k: Any) -> Any:
         raise audit.AuditError("down")
 
-    monkeypatch.setattr(audit, "append", broken)
-    r = world.arm()
-    assert r.status_code == 503 and r.json()["error"] == "AUDIT_UNAVAILABLE"
-    monkeypatch.undo()
+    with monkeypatch.context() as m:
+        m.setattr(audit, "append", broken)
+        r = world.arm()
+        assert r.status_code == 503 and r.json()["error"] == "AUDIT_UNAVAILABLE"
     assert world.client.get("/control/state", headers=world.owner()).json()["arms"][0]["armed"] is False
     assert world.arm().status_code == 200  # and the code was not consumed by the failed attempt
 
@@ -497,17 +497,83 @@ def test_nothing_is_cleared_and_no_code_is_spent_while_the_audit_chain_cannot_re
     def broken(*_a: Any, **_k: Any) -> Any:
         raise audit.AuditError("down")
 
-    monkeypatch.setattr(audit, "append", broken)
-    for code in ("000001" if world.code() != "000001" else "000002", world.code()):  # a wrong code, then the right one
-        r = world.control("kill_clear", CLEAR, code=code)
-        assert r.status_code == 503 and r.json()["error"] == "AUDIT_UNAVAILABLE"
-    assert root_state(world) == 2
-    with world.state.session_factory() as s:
-        assert s.get(StepUpState, 1).last_counter == 0  # type: ignore[union-attr]
-    assert world.control("kill", {"state": 3, "scope": "root"}, code=None).status_code == 200  # setting one still works
-    monkeypatch.undo()
+    with monkeypatch.context() as m:  # only this patch ends with the block; the no-network guard stays on
+        m.setattr(audit, "append", broken)
+        for code in ("000001" if world.code() != "000001" else "000002", world.code()):  # a wrong code, then the right
+            r = world.control("kill_clear", CLEAR, code=code)
+            assert r.status_code == 503 and r.json()["error"] == "AUDIT_UNAVAILABLE"
+        assert root_state(world) == 2
+        with world.state.session_factory() as s:
+            assert s.get(StepUpState, 1).last_counter == 0  # type: ignore[union-attr]
+        assert world.control("kill", {"state": 3, "scope": "root"}, code=None).status_code == 200  # setting still works
     assert world.control("kill_clear", CLEAR).status_code == 200 and root_state(world) == 0
     assert actions(world)[-2:] == ["step_up_used", "kill_clear"]
+
+
+def test_a_database_error_while_recording_the_use_leaves_the_kill_and_the_code(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    world.control("kill", {"state": 2, "scope": "root"})
+    code = world.code()
+
+    def down(*_a: Any, **_k: Any) -> Any:
+        raise OperationalError("insert", {}, Exception("down"))
+
+    with monkeypatch.context() as m:
+        m.setattr(audit, "append", down)
+        r = world.control("kill_clear", CLEAR, code=code)
+        assert r.status_code == 503 and r.json()["error"] == "STEP_UP_UNAVAILABLE" and root_state(world) == 2
+    with world.state.session_factory() as s:
+        assert s.get(StepUpState, 1).last_counter == 0  # type: ignore[union-attr]  # rolled back with the row
+    assert "step_up_used" not in actions(world)
+    assert world.control("kill_clear", CLEAR, code=code).status_code == 200 and root_state(world) == 0
+
+
+def test_a_kill_file_error_after_the_code_is_spent_keeps_it_spent_and_on_record(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quantdesk_core.kill import KillError
+
+    world.control("kill", {"state": 2, "scope": "root"})
+    code = world.code()
+
+    def refused(*_a: Any, **_k: Any) -> Any:
+        raise KillError("KILL_CLEAR_FAILED", "PermissionError")
+
+    with monkeypatch.context() as m:
+        m.setattr(KillFiles, "clear", refused)
+        r = world.control("kill_clear", CLEAR, code=code)
+        assert r.status_code == 500 and r.json()["error"] == "KILL_CLEAR_FAILED" and root_state(world) == 2
+    assert actions(world)[-1] == "step_up_used"  # the use is on the chain; no `kill_clear` row follows it
+    with world.state.session_factory() as s:
+        assert s.get(StepUpState, 1).last_counter > 0  # type: ignore[union-attr]
+    again = world.control("kill_clear", CLEAR, code=code)
+    assert again.status_code == 403 and again.json()["codes"] == ["STEP_UP_REUSED"] and root_state(world) == 2
+    world.clock.advance(30)
+    assert world.control("kill_clear", CLEAR).status_code == 200 and root_state(world) == 0
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {"state": 3},  # a number, but not a kill record
+        "wrong-scope",  # a valid record, written for an engine, sitting in the root file
+    ],
+)
+def test_lowering_a_kill_file_core_would_not_trust_is_refused_before_the_code_is_spent(world: World, doc: Any) -> None:
+    world.control("kill", {"state": 3, "scope": "engine", "engine": "gap_hunter"})
+    root = world.runtime.control_dir / "ROOT"
+    if doc == "wrong-scope":
+        root.write_text((world.runtime.control_dir / "gap_hunter").read_text())
+    else:
+        root.write_text(json.dumps(doc))
+    r = world.control("kill_clear", {**CLEAR, "lower_to": 1})
+    assert r.status_code == 409 and r.json()["error"] == "KILL_NOT_LOWER"
+    with world.state.session_factory() as s:
+        assert s.get(StepUpState, 1).last_counter == 0  # type: ignore[union-attr]
+    assert "step_up_used" not in actions(world)
 
 
 def test_kill_clear_is_refused_when_the_code_cannot_be_recorded_as_used(

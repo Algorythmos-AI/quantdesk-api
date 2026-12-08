@@ -412,8 +412,11 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
             raise ApiError(422, "UNKNOWN_ENGINE")
         kf = kill_files(state, req.engine or ROOT_PROBE)
         if req.lower_to is not None:  # what core would refuse is refused here, before the code is spent
-            cur, unreadable = _file_state(kf, req.scope)
-            if cur is None or unreadable or cur <= req.lower_to:  # core reads an unreadable file as state 1
+            # Core's own reading of the file, so that this refuses exactly what `lower` would: a record that breaks
+            # the contract, or sits in the wrong file, is unreadable there (state 1) whatever number it carries.
+            target = kf.root_path if req.scope == "root" else kf.engine_path
+            cur, unreadable = kf._read_one(target)
+            if cur is None or unreadable or cur <= req.lower_to:
                 raise ApiError(409, "KILL_NOT_LOWER")
         # The code is spent, and a chain row says so, in ONE transaction committed BEFORE the kill file is touched:
         # the same code can never clear twice, and nothing is cleared while the chain cannot record it.

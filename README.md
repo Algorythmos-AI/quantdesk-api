@@ -63,7 +63,7 @@ clear) needs the next 30-second code. The step-up answers are the same as for ar
 `STEP_UP_INVALID`, `STEP_UP_REUSED`), 429 `STEP_UP_LOCKED`, 503 `STEP_UP_UNAVAILABLE`. The code is spent, with a `step_up_used`
 row in the audit chain, before the kill file is touched; if that row (or a refusal's row) cannot be written the answer is 503
 `AUDIT_UNAVAILABLE` and nothing is cleared. A request refused for its content before that point (unknown engine; a `lower_to`
-that is not lower, or on a kill file that cannot be read) does not spend the code; a failure while changing the file afterwards
+that is not lower, or on a kill file that cannot be read or is not a valid record for its place) does not spend the code; a failure while changing the file afterwards
 (409 or 500 from the kill folder) does. The step-up state and the chain live in the database, so a kill cannot be cleared while
 the database is down; setting one always can.
 

@@ -10,6 +10,8 @@ revision = "0003"
 down_revision = "0002"
 branch_labels = None
 depends_on = None
+# Read by `python -m quantdesk_api downgrade`: True only when the down step loses no rows (the down step drops an index only).
+down_keeps_data = True
 
 INDEX = "ix_order_events_event_ts"
 

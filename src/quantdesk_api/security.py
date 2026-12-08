@@ -30,7 +30,7 @@ from sqlalchemy.exc import IntegrityError
 from starlette.requests import Request
 
 from quantdesk_api import cfaccess
-from quantdesk_api.config import load_ingest_keys
+from quantdesk_api.config import SECRET_INGEST_KEYS, load_ingest_keys
 from quantdesk_api.errors import ApiError, unauthorized
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import ReplaySeen
@@ -91,17 +91,27 @@ def _reason(headers: dict[str, str], keys: dict[str, str], now: dt.datetime) -> 
 
 
 def load_scopes(state: AppState) -> Scopes:
+    """The scopes file, parsed once per version of the file (`filecache`); unreadable is "no scopes", never the last
+    good copy."""
+    path = state.runtime.scopes_path
     try:
-        return parse_scopes(state.runtime.scopes_path.read_text(encoding="utf-8"))
+        return state.files.get("scopes", path, lambda: parse_scopes(path.read_text(encoding="utf-8")))
     except OSError:
         return parse_scopes(None)
+
+
+def ingest_keys(state: AppState) -> dict[str, str]:
+    """`{key id: secret}`, parsed once per version of the secret file. Raises ConfigError exactly as
+    `load_ingest_keys` does; a removed or changed file takes effect on the next call."""
+    secrets_dir = state.runtime.secrets_dir
+    return state.files.get("ingest_keys", secrets_dir / SECRET_INGEST_KEYS, lambda: load_ingest_keys(secrets_dir))
 
 
 def machine_auth(state: AppState, request: Request, body: bytes) -> Machine:
     now = state.now()
     headers = {k.lower(): v for k, v in request.headers.items()}
     try:
-        keys = load_ingest_keys(state.runtime.secrets_dir)
+        keys = ingest_keys(state)
     except ConfigError as e:
         log_event("auth", outcome="keys_unavailable", code=e.codes[0])
         raise ApiError(503, "KEYS_UNAVAILABLE") from e

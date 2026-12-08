@@ -80,6 +80,13 @@ def verify_owner(token: str | None, access: AccessConfig, now: dt.datetime, jwks
     return claims
 
 
+def cached_jwks(state: AppState) -> dict[str, Any]:
+    """`load_jwks` of the policy file's JWKS path, parsed once per version of the file (`filecache`). A refresh replaces
+    the file, so the next call reads the new one."""
+    path = state.config.access.jwks_path
+    return state.files.get("jwks", path, lambda: load_jwks(path))
+
+
 def fetch_jwks(url: str, proxy: str | None = None) -> bytes:
     """The team's certs over https through the egress proxy (`QD_PROXY_URL`); redirects are refused."""
     with httpx.Client(proxy=proxy, timeout=5.0, follow_redirects=False, trust_env=False) as c:
@@ -129,15 +136,15 @@ def current_jwks(state: AppState, token: str | None) -> dict[str, Any]:
     if age > access.jwks_refresh_s:
         refresh_jwks(state)
     try:
-        keys = load_jwks(path)
+        keys = cached_jwks(state)
     except ApiError:
         if not refresh_jwks(state, force=True):
             raise
-        keys = load_jwks(path)
+        keys = cached_jwks(state)
     try:
         kid = jwt.get_unverified_header(token or "").get("kid")
     except jwt.PyJWTError:
         return keys
     if kid not in keys and refresh_jwks(state):
-        keys = load_jwks(path)
+        keys = cached_jwks(state)
     return keys

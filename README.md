@@ -104,7 +104,7 @@ python -m quantdesk_api [serve|migrate|anchor|digest|jwks]
 ## Deploy
 
 CI publishes `ghcr.io/algorythmos-ai/quantdesk-api` on `integration` and `main` (digest in the job summary); the host pulls it
-by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first. `jobs.yaml` holds the three scheduled
+by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first; an image does not start against a database that is ahead of its own newest revision (Alembic cannot locate it), so going back across a migration means downgrading the schema first (revision `0003`, the `order_events (event, ts)` index, has a downgrade to `0002`). `jobs.yaml` holds the three scheduled
 jobs (compose service `job`, project `qd-platform`): the audit anchor at 16:50 New York, the health digest at 07:00, and `jwks-refresh` (`python -m quantdesk_api jwks`, hourly at :07), which re-fetches the Access JWKS from `access.jwks_url` through `QD_PROXY_URL`, keeps the last good file on any failure and exits non-zero when it could not refresh. The anchor verifies the whole
 chain, records its head, appends it to `/data/audit-anchors.jsonl` (a core hash-chained file the host's anchor job can carry
 off the host) and checks that the previous anchor still holds; a break pages at priority 5 and exits non-zero.

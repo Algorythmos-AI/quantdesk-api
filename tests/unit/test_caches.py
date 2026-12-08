@@ -228,3 +228,30 @@ def test_health_shows_a_broken_chain_once_the_short_verdict_has_aged(world: Worl
     world.clock.advance(health.AUDIT_TTL_S)
     assert chain() == "down"
     assert world.get("/audit/verify", "console").json()["ok"] is False  # the full check never uses the verdict
+
+
+def test_file_cache_stores_nothing_read_while_the_file_was_unsettled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = tmp_path / "f.json"
+    f.write_text("1")
+    m = f.stat().st_mtime_ns
+    cache = FileCache()
+    assert cache.get("a", f, f.read_text) == "1"  # read inside the settle time
+    f.write_text("2")  # same size, and (a coarse filesystem) the same mtime tick
+    os.utime(f, ns=(m, m))
+    later = time.time_ns() + 30 * 10**9
+    monkeypatch.setattr(time, "time_ns", lambda: later)  # the file has now settled
+    assert cache.get("a", f, f.read_text) == "2"
+
+
+def test_file_cache_sees_an_in_place_rewrite_that_restores_the_mtime(tmp_path: Path) -> None:
+    f = tmp_path / "f.json"
+    f.write_text("1")
+    age(f)
+    cache = FileCache()
+    assert cache.get("a", f, f.read_text) == "1"
+    st = f.stat()
+    f.write_text("2")  # same inode and size; the old mtime put back afterwards: only the ctime moved
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert cache.get("a", f, f.read_text) == "2"

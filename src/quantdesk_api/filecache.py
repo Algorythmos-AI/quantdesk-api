@@ -2,12 +2,13 @@
 
 Every call still looks at the file (`lstat` and `stat`); what is saved is reading and parsing it again. An entry is used
 only while the file's identity is unchanged: link inode and mode, target device and inode, size and mtime in
-nanoseconds. Two more rules keep it fail-closed:
+nanoseconds, and the change time (ctime) in nanoseconds, so an in-place rewrite that puts the old mtime back is
+still seen. Two more rules keep it fail-closed:
 
   * a file that cannot be stat'ed has no entry: the loader runs and raises what it always raised, so a removed keys or
     scopes file is refused at once and the last good copy is never served;
-  * a file modified less than `SETTLE_S` ago is read every time, so a second edit inside one mtime tick of a coarse
-    filesystem cannot hide behind the first.
+  * a file modified less than `SETTLE_S` ago is read every time and nothing read then is kept, so a second edit
+    inside one mtime tick of a coarse filesystem cannot hide behind the first.
 
 A loader that raises caches nothing. One cache per app (`AppState.files`), safe across the worker threads.
 """
@@ -22,7 +23,7 @@ from typing import Any, Final
 
 SETTLE_S: Final = 2.0
 
-_Identity = tuple[int, int, int, int, int, int]
+_Identity = tuple[int, int, int, int, int, int, int]
 
 
 def _identity(path: Path) -> tuple[_Identity, bool] | None:
@@ -30,7 +31,15 @@ def _identity(path: Path) -> tuple[_Identity, bool] | None:
         link, target = path.lstat(), path.stat()
     except OSError:
         return None
-    ident = (link.st_ino, link.st_mode, target.st_dev, target.st_ino, target.st_size, target.st_mtime_ns)
+    ident = (
+        link.st_ino,
+        link.st_mode,
+        target.st_dev,
+        target.st_ino,
+        target.st_size,
+        target.st_mtime_ns,
+        target.st_ctime_ns,
+    )
     return ident, time.time_ns() - target.st_mtime_ns > SETTLE_S * 1e9
 
 
@@ -62,5 +71,8 @@ class FileCache:
                 self._entries.pop(key, None)
             raise
         with self._lock:
-            self._entries[key] = (ident, value)
+            if settled:  # a value read while the file may still change is never kept
+                self._entries[key] = (ident, value)
+            else:
+                self._entries.pop(key, None)
         return value

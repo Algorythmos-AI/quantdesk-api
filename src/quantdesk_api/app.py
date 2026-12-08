@@ -30,7 +30,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from quantdesk_api import alerts_relay, audit, control, desk, health, ingest, migrate, reads, sse
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
-from quantdesk_api.security import Owner, machine_auth, owner_auth, read_auth, read_body
+from quantdesk_api.security import Owner, machine_auth, owner_auth, read_auth, read_body, still_authorized
 from quantdesk_api.state import AppState
 
 SMALL_BODY = 16_384
@@ -90,6 +90,8 @@ class _Edge:
 
 def create_app(state: AppState) -> FastAPI:
     app = FastAPI(title="quantdesk-api", docs_url=None, redoc_url=None, openapi_url=None)
+    hub = sse.Hub(state)  # the one poller behind every /sse client of this process
+    app.state.sse_hub = hub
     app.add_middleware(_Edge)
 
     @app.exception_handler(ApiError)
@@ -327,11 +329,12 @@ def create_app(state: AppState) -> FastAPI:
 
     @app.get("/sse")
     async def get_sse(request: Request) -> StreamingResponse:
-        await run_in_threadpool(read_auth, state, request, "sse")
+        who = await run_in_threadpool(read_auth, state, request, "sse")
         start = sse.parse_cursor(request.headers.get("last-event-id"))
+        still = still_authorized(state, request, who, "sse")  # asked again while the stream is open
 
         async def stream() -> AsyncIterator[str]:
-            async for chunk in sse.event_stream(state, start, request.is_disconnected):
+            async for chunk in hub.stream(start, request.is_disconnected, still):
                 yield chunk
 
         return StreamingResponse(

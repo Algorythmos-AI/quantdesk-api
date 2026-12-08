@@ -12,9 +12,10 @@ Effects:
   * kill     a core kill file under the control directory (fsynced), then the audit row. A failed audit never undoes
              a kill: it is logged, paged and spooled to a local chained file, and the response says so.
   * disarm   the audit row; execution sees it in the state.
-  * kill_clear  the step-up code is consumed and committed first, then core removes (or lowers) the kill file, then
-             the audit row. A request that would be refused anyway (unknown engine, a `lower_to` that is not lower)
-             is refused before the code is consumed. Without the database there is no step-up, so nothing is cleared.
+  * kill_clear  the step-up code is consumed together with a `step_up_used` audit row, committed first; then core
+             removes (or lowers) the kill file; then the `kill_clear` audit row. A request that would be refused
+             anyway (unknown engine, a `lower_to` that is not lower, an unreadable file with `lower_to`) is refused
+             before the code is consumed. Without the database or a writable chain nothing is cleared.
 
 Arming is refused above the ceilings in the policy file, for an unknown account or engine, while any kill is in
 force, while an unexpired arming exists (disarm first), and for more than the shortest of the ceiling and 24 hours.
@@ -412,13 +413,27 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
         kf = kill_files(state, req.engine or ROOT_PROBE)
         if req.lower_to is not None:  # what core would refuse is refused here, before the code is spent
             cur, unreadable = _file_state(kf, req.scope)
-            if cur is None or (not unreadable and cur <= req.lower_to):
+            if cur is None or unreadable or cur <= req.lower_to:  # core reads an unreadable file as state 1
                 raise ApiError(409, "KILL_NOT_LOWER")
-        # The code is spent and committed BEFORE the kill file is touched: the same code can never clear twice.
+        # The code is spent, and a chain row says so, in ONE transaction committed BEFORE the kill file is touched:
+        # the same code can never clear twice, and nothing is cleared while the chain cannot record it.
         if not _consume_step_up(s, counter, now):
             s.rollback()
             raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, None)
+        audit.append(
+            s,
+            now=now,
+            actor=owner.actor,
+            action="step_up_used",
+            payload={"for": "kill_clear", "lower_to": req.lower_to},
+            scope=req.scope,
+            engine=req.engine,
+        )
         s.commit()
+    except audit.AuditError as e:  # a refusal or the use could not be recorded: the kill stays, the code is unspent
+        s.rollback()
+        log_event("control", outcome="kill_clear_not_recorded", level=logging.ERROR)
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
     except SQLAlchemyError as e:  # no database, no step-up: the kill stays
         s.rollback()
         log_event("control", outcome="step_up_unavailable", action="kill_clear", level=logging.ERROR)
@@ -430,6 +445,7 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
             cleared, lowered = kf.clear(req.scope, owner.actor, req.reason_code, now), None
     except KillError as e:
         code_ = e.codes[0]
+        log_event("control", outcome="kill_clear_failed", code=code_, level=logging.ERROR)  # the code was spent
         raise ApiError(409 if code_ == "KILL_NOT_LOWER" else (422 if "REASON" in code_ else 500), code_) from e
     entry = _record_kill(state, s, owner, "kill_clear", cleared, now)
     if lowered is not None:

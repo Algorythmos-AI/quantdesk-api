@@ -1,4 +1,4 @@
-"""RFC 6238 one-time codes for the arming step-up (SHA-1, 30 s steps, 6 digits, one step either side).
+"""RFC 6238 one-time codes for the step-up of arming and of clearing a kill (SHA-1, 30 s steps, 6 digits, one step either side).
 
 `match` returns the time step a code belongs to, or None. The caller records that step so a code works once and never
 an older one after it (`control.py`). The secret is the base32 text of the secret file `qd_totp_secret`.

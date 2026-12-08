@@ -310,7 +310,7 @@ def test_kill_clear_needs_a_reason_code_and_is_audited(world: World) -> None:
         .read()
         .entries_allowed
     )
-    assert actions(world) == ["kill", "kill_clear"]
+    assert actions(world) == ["kill", "step_up_used", "kill_clear"]
 
 
 def test_a_kill_takes_effect_even_if_the_audit_chain_is_down(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -383,7 +383,7 @@ def test_kill_clear_can_lower_a_kill_in_one_rename_and_both_records_are_audited(
         )
         == 1
     )
-    assert actions(world)[-3:] == ["kill", "kill_clear", "kill"]
+    assert actions(world)[-4:] == ["kill", "step_up_used", "kill_clear", "kill"]
 
 
 # ---- clearing a kill needs the step-up; setting one and disarming never do -------------------------------------------
@@ -407,6 +407,7 @@ def test_kill_clear_is_refused_without_the_step_up_code_or_with_a_wrong_one(worl
     assert root_state(world) == 2  # the kill stands
     assert actions(world) == ["kill", "step_up_failed", "step_up_failed"]  # each refusal is in the chain
     assert world.control("kill_clear", CLEAR).status_code == 200 and root_state(world) == 0
+    assert actions(world)[-2:] == ["step_up_used", "kill_clear"]  # the use of the code, then the clear
 
 
 def test_kill_clear_step_up_code_is_single_use_and_shared_with_arming(world: World) -> None:
@@ -476,6 +477,68 @@ def test_kill_clear_is_refused_and_the_kill_stands_when_the_step_up_state_cannot
     assert r.status_code == 503 and r.json()["error"] == "STEP_UP_UNAVAILABLE"
     assert root_state(world) == 2
     assert world.control("kill", {"state": 3, "scope": "root"}, code=None).status_code == 200  # the exit still works
+
+
+def test_kill_clear_with_lower_to_on_an_unreadable_kill_file_is_refused_before_the_code_is_spent(world: World) -> None:
+    world.control("kill", {"state": 3, "scope": "root"})
+    (world.runtime.control_dir / "ROOT").write_text("not json")
+    r = world.control("kill_clear", {**CLEAR, "lower_to": 1})
+    assert r.status_code == 409 and r.json()["error"] == "KILL_NOT_LOWER"
+    with world.state.session_factory() as s:
+        assert s.get(StepUpState, 1).last_counter == 0  # type: ignore[union-attr]
+    assert world.control("kill_clear", CLEAR).status_code == 200  # a plain clear removes it, with the same code
+
+
+def test_nothing_is_cleared_and_no_code_is_spent_while_the_audit_chain_cannot_record_it(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.control("kill", {"state": 2, "scope": "root"})
+
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise audit.AuditError("down")
+
+    monkeypatch.setattr(audit, "append", broken)
+    for code in ("000001" if world.code() != "000001" else "000002", world.code()):  # a wrong code, then the right one
+        r = world.control("kill_clear", CLEAR, code=code)
+        assert r.status_code == 503 and r.json()["error"] == "AUDIT_UNAVAILABLE"
+    assert root_state(world) == 2
+    with world.state.session_factory() as s:
+        assert s.get(StepUpState, 1).last_counter == 0  # type: ignore[union-attr]
+    assert world.control("kill", {"state": 3, "scope": "root"}, code=None).status_code == 200  # setting one still works
+    monkeypatch.undo()
+    assert world.control("kill_clear", CLEAR).status_code == 200 and root_state(world) == 0
+    assert actions(world)[-2:] == ["step_up_used", "kill_clear"]
+
+
+def test_kill_clear_is_refused_when_the_code_cannot_be_recorded_as_used(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from quantdesk_api import control
+
+    world.control("kill", {"state": 1, "scope": "root"})
+
+    def down(*_a: Any, **_k: Any) -> Any:
+        raise OperationalError("update", {}, Exception("down"))
+
+    monkeypatch.setattr(control, "_consume_step_up", down)
+    r = world.control("kill_clear", CLEAR)
+    assert r.status_code == 503 and r.json()["error"] == "STEP_UP_UNAVAILABLE" and root_state(world) == 1
+
+
+def test_the_code_that_armed_cannot_clear_a_kill_and_failed_clears_lock_arming_too(world: World) -> None:
+    code = world.code()
+    assert world.arm(code=code).status_code == 200
+    world.control("kill", {"state": 1, "scope": "root"})
+    used = world.control("kill_clear", CLEAR, code=code)
+    assert used.status_code == 403 and used.json()["codes"] == ["STEP_UP_REUSED"] and root_state(world) == 1
+    for _ in range(4):  # with the reuse above: five failures
+        world.control("kill_clear", CLEAR, code=None)
+    world.control("disarm", {"account_ref": "live-main"})
+    world.clock.advance(30)
+    locked = world.arm()
+    assert locked.status_code == 429 and locked.json()["error"] == "STEP_UP_LOCKED"
 
 
 # ---- the fallback journal is never recreated on the way (N7) ---------------------------------------------------------

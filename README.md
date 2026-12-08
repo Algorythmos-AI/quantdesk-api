@@ -59,10 +59,13 @@ emergency exits and need the Access identity only; a kill takes effect even if t
 | `kill`, `disarm`, `close_delivery` | not needed |
 
 **Clearing a kill** uses the same code, counter and lockout as arming: one code does one thing, so after a clear the next arm (or
-clear) needs the next 30-second code. The answers are the same as for arming: 403 `STEP_UP_REFUSED` (`STEP_UP_MISSING`,
-`STEP_UP_INVALID`, `STEP_UP_REUSED`), 429 `STEP_UP_LOCKED`, 503 `STEP_UP_UNAVAILABLE`. The code is spent before the kill file
-is touched; a request that is refused for its content (unknown engine, a `lower_to` that is not lower) does not spend it. The
-step-up state lives in the database, so a kill cannot be cleared while the database is down; setting one always can.
+clear) needs the next 30-second code. The step-up answers are the same as for arming: 403 `STEP_UP_REFUSED` (`STEP_UP_MISSING`,
+`STEP_UP_INVALID`, `STEP_UP_REUSED`), 429 `STEP_UP_LOCKED`, 503 `STEP_UP_UNAVAILABLE`. The code is spent, with a `step_up_used`
+row in the audit chain, before the kill file is touched; if that row (or a refusal's row) cannot be written the answer is 503
+`AUDIT_UNAVAILABLE` and nothing is cleared. A request refused for its content before that point (unknown engine; a `lower_to`
+that is not lower, or on a kill file that cannot be read) does not spend the code; a failure while changing the file afterwards
+(409 or 500 from the kill folder) does. The step-up state and the chain live in the database, so a kill cannot be cleared while
+the database is down; setting one always can.
 
 ## Reading `close_delivery` requests (for execution)
 

@@ -5,6 +5,10 @@ is `down` (NEVER_REPORTED), one whose newest heartbeat was received longer ago t
 (STALE), and one that reports a different contract bundle than this api is `down` (CONTRACT_MISMATCH). Age is measured
 from when the api received the heartbeat, not from the sender's own timestamp. The overall status is the worst of all.
 Codes only, never free text.
+
+Clocks: `now` is this api's clock when it answered. Each service that has reported carries `clock_skew_s`, the time the
+api received its newest heartbeat minus the time the service stamped on it: the transit time plus the difference of the
+two clocks, so a value far from zero either way means a clock is off (negative: the sender's clock is ahead).
 """
 
 from __future__ import annotations
@@ -124,6 +128,7 @@ def aggregate(state: AppState, s: Session) -> dict[str, Any]:
                 "age_s": round(age, 1),
                 "version": b.version,
                 "reported_at": iso_utc(b.ts),
+                "clock_skew_s": round((b.received_at - b.ts).total_seconds(), 3),
                 "checks": [{k: c[k] for k in ("name", "status", "code")} for c in b.doc.get("checks", [])],
             }
         )
@@ -131,6 +136,9 @@ def aggregate(state: AppState, s: Session) -> dict[str, Any]:
     api_status = _worst([c["status"] for c in api])
     return {
         "as_of": iso_utc(now),
+        "now": iso_utc(
+            now
+        ),  # this api's own clock when it answered, to the microsecond: what a reader measures skew against
         "status": _worst([x["status"] for x in services] + [api_status]),
         "api": {"status": api_status, "contracts_sha256": state.contracts_digest, "checks": api},
         "services": services,

@@ -283,6 +283,7 @@ DEFAULT_SCOPES: dict[str, Any] = {
                 "calendar",
                 "deliveries",
                 "decisions",
+                "metrics",
             ]
         },
         "research": {"ingest": ["research"]},

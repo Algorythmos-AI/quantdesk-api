@@ -7,6 +7,9 @@ Auth model, by route:
   owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear} (a machine key on these is refused; arm and
                        kill_clear also need the step-up code in `x-qd-step-up`); and every GET below
   nobody               GET /livez (the container health check; answers up or down and nothing else)
+  machine key only     GET /metrics (scope `metrics`; the owner's token is not accepted)
+
+Every response carries `x-qd-request-id`: the caller's, when it sent a plain token, else one minted here.
 
   reads: /api/focus /api/edition/{date} /control/state /snapshot/{engine} /orders /positions /audit /audit/verify
          /tca /drift /health /sse /readiness /calendar /deliveries /decisions
@@ -29,14 +32,24 @@ from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from quantdesk_api import alerts_relay, audit, control, desk, health, ingest, migrate, reads, sse
-from quantdesk_api.errors import ApiError
-from quantdesk_api.logs import log_event
-from quantdesk_api.security import Owner, machine_auth, owner_auth, read_auth, read_body, still_authorized
+from quantdesk_api import alerts_relay, audit, control, desk, health, ingest, metrics, migrate, reads, sse
+from quantdesk_api.errors import ApiError, unauthorized
+from quantdesk_api.logs import REQUEST_ID_HEADER, log_event, request_id, request_id_from
+from quantdesk_api.metrics import Metrics
+from quantdesk_api.security import (
+    Owner,
+    has_machine_headers,
+    machine_auth,
+    owner_auth,
+    read_auth,
+    read_body,
+    still_authorized,
+)
 from quantdesk_api.state import AppState
 
 SMALL_BODY = 16_384
 NO_STORE = {"cache-control": "no-store", "x-content-type-options": "nosniff"}
+_RID_HEADER = REQUEST_ID_HEADER.encode()
 
 
 class _Req(BaseModel):
@@ -56,38 +69,47 @@ def reply(status: int, body: dict[str, Any]) -> JSONResponse:
 
 
 class _Edge:
-    """A pure ASGI middleware: one JSON log line per request (method, path, status, ms; never the query) and the same
-    no-store headers on every response, streaming ones included."""
+    """A pure ASGI middleware around every request:
 
-    def __init__(self, app: ASGIApp) -> None:
+    * the request id: the caller's `x-qd-request-id` when it is a plain token, else a new one; echoed on the response
+      (errors and streams included) and present on every log line written while the request is served;
+    * one JSON log line per request (method, path, status, ms; never the query);
+    * the same no-store headers on every response, streaming ones included;
+    * the request counted and timed for `/metrics`, under its route's template.
+    """
+
+    def __init__(self, app: ASGIApp, metrics: Metrics) -> None:
         self.app = app
+        self.metrics = metrics
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         started, status = time.monotonic(), 500
+        asked = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k == _RID_HEADER), None)
+        rid = request_id_from(asked)
+        token = request_id.set(rid)
 
         async def wrapped(message: Message) -> None:
             nonlocal status
             if message["type"] == "http.response.start":
                 status = message["status"]
-                headers = list(message.get("headers", []))
+                headers = [(k, v) for k, v in message.get("headers", []) if k.lower() != _RID_HEADER]
                 present = {k.lower() for k, _ in headers}
                 headers += [(k.encode(), v.encode()) for k, v in NO_STORE.items() if k.encode() not in present]
+                headers.append((_RID_HEADER, rid.encode()))
                 message = {**message, "headers": headers}
             await send(message)
 
         try:
             await self.app(scope, receive, wrapped)
         finally:
-            log_event(
-                "request",
-                method=scope["method"],
-                path=scope["path"],
-                status=status,
-                ms=round((time.monotonic() - started) * 1000),
-            )
+            ms = (time.monotonic() - started) * 1000
+            route = getattr(scope.get("route"), "path", None)
+            self.metrics.observe(scope["method"], route if isinstance(route, str) else None, status, ms)
+            log_event("request", method=scope["method"], path=scope["path"], status=status, ms=round(ms))
+            request_id.reset(token)
 
 
 def create_app(state: AppState) -> FastAPI:
@@ -100,7 +122,9 @@ def create_app(state: AppState) -> FastAPI:
 
     app = FastAPI(title="quantdesk-api", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.sse_hub = hub
-    app.add_middleware(_Edge)
+    counters = Metrics()
+    started = state.now()
+    app.add_middleware(_Edge, metrics=counters)
 
     @app.exception_handler(ApiError)
     async def _api_error(_: Request, e: ApiError) -> JSONResponse:
@@ -308,6 +332,19 @@ def create_app(state: AppState) -> FastAPI:
     @app.get("/health")
     def get_health(request: Request) -> JSONResponse:
         return _read(request, "health", lambda s: health.aggregate(state, s))
+
+    @app.get("/metrics")
+    def get_metrics(request: Request) -> JSONResponse:
+        """Machine keys only, with `metrics` in the key's read scope; the owner's token is not an entry here."""
+        if not has_machine_headers(request):
+            raise unauthorized()
+        key = machine_auth(state, request, b"")
+        if "metrics" not in key.scope.read:
+            log_event("auth", outcome="refused", code="KEY_SCOPE", reason="read_not_in_scope", key_id=key.key_id)
+            raise ApiError(403, "KEY_SCOPE")
+        live = {"subscribers": hub.subscribers, "polling": hub.polling, "polls": hub.polls}
+        with state.session_factory() as s:
+            return reply(200, metrics.document(state, s, counters, started, live))
 
     @app.get("/livez")
     def livez() -> JSONResponse:

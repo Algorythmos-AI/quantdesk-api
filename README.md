@@ -22,7 +22,8 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
 | `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. |
 | `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. One database poll a second serves every connected client (none while nobody is connected); a `: keep-alive` comment after 15 s without an event. The caller's authorization is asked again every 30 s while the stream is open: the stream ends when a machine key is removed, its secret replaced or its scope no longer lists `sse`, or when the owner's token has expired; the client reconnects and is answered like any new request. A keep-alive is sent only while the poll is completing: the stream ends when a poll fails or none has completed for 10 s (each read has a 5 s statement timeout on Postgres), and at shutdown. A client resuming from far back is sent at most 100 rows of each kind per second. |
-| `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. |
+| `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. `now` is the api's own clock when it answered (microseconds); each reporting service has `clock_skew_s`, receipt time minus the time the service stamped on its heartbeat (transit plus clock difference; negative when the sender's clock is ahead). |
+| `GET /metrics` | machine key (`metrics`) only | In-process counters as JSON, see "Request ids and metrics". The owner's token is not accepted here. |
 | `GET /snapshot/{engine}` (each engine row also carries `account: {gross_usd, broker_position_count}` from its snapshot, null when not sent), `/orders`, `/positions`, `/audit`, `/audit/verify`, `/tca`, `/drift`, `/attribution`, `/replay`, `/gates`, `/trades?since&engine` | machine key (the same-named read) or owner | `/tca`, `/drift`, `/attribution`, `/replay` (replay_parity) and `/gates` serve stored research reports (quantdesk-research's `report.schema.json`, vendored in `src/quantdesk_api/schemas/`; gates use an api-local schema). `/trades` is derived from order events: an intent's `-e` fills against its `-p/-x/-f` fills, realised dollars and R from the intent's `risk.max_loss_usd`, which the gateway must send as the intent JSON in the `intent_received` event's `raw`; trades without it are counted in `unpriced`, open ones in `open`. Leases are not here: execution's own Postgres table is authoritative. |
 | `GET /readiness` | machine key (`readiness`) or owner | The owner-maintained `/data/config/readiness.json` (`QD_API_READINESS`), checked against core's `readiness@1` and the denylist on every read. Absent: 404 `NO_READINESS`. Unreadable, too big or not fitting the contract: 503 `READINESS_INVALID` (never served in part). The owner edits the file on the host; nothing in the api writes it. |
 | `GET /calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` | machine key (`calendar`) or owner | market-data's `GET /calendar?start&end` relayed over `qd-internal` (`QD_API_CALENDAR_URL`, default `http://market-data:8081/calendar`; plain http, no credential, no proxy), as core's `calendar@1`: every date in the range, a closed day with `open`/`close` null. Defaults: today in New York, 14 days on; at most 400 days. market-data's 503 is passed through with its codes (`CALENDAR_UNAVAILABLE` with `CALENDAR_NO_SOURCE`, `CALENDAR_NOT_COVERED`, ...); no answer or an answer that does not fit is 503 `CALENDAR_UNAVAILABLE`. Nothing is guessed. |
@@ -78,6 +79,37 @@ the database is down; setting one always can.
 `seq` is the audit chain's row number and only grows: remember the highest one acted on and act on each request once. The same record
 is in `/audit` as `payload.record` (`schema: quantdesk-api/close_delivery@1`). This record type is api-local (core's control contract
 has no such variant).
+
+## Request ids and metrics
+
+Every response carries `x-qd-request-id`. A caller may send its own (8 to 64 characters of `A-Z a-z 0-9 . _ -`) and gets it
+back; anything else is replaced by a new 32-hex id. Every log line written while a request is served has the same value in
+`request_id`, so one id follows a call from its sender through this api's logs.
+
+`GET /metrics` (a machine key whose scope lists the read `metrics`) answers `quantdesk-api/metrics@1`:
+
+```json
+{"schema": "quantdesk-api/metrics@1", "now": "...", "started_at": "...", "uptime_s": 0.0,
+ "requests": [{"method": "GET", "route": "/snapshot/{engine}", "status": 200, "count": 3}],
+ "latency_ms": {"buckets": [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+                "routes": [{"method": "GET", "route": "/orders", "count": 3, "sum_ms": 12.4, "counts": [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]}]},
+ "sse": {"subscribers": 0, "polling": false, "polls": 0},
+ "db_pool": {"size": 5, "checked_out": 1, "checked_in": 0, "overflow": -4},
+ "heartbeats": [{"service": "execution", "age_s": 12.5, "received_at": "...", "clock_skew_s": 0.2}],
+ "snapshots": [{"engine": "gap_hunter", "account_ref": "live-main", "age_s": 12.5, "received_at": "..."}]}
+```
+
+- Counters live in memory and start at zero with the process (`started_at`). `route` is the route's template, or `unmatched`;
+  no path, query, key id or header is ever a label.
+- `counts[i]` is the number of requests that took at most `buckets[i]` ms and more than the bucket before; the last entry is
+  those over the top bucket (not cumulative). `/sse` is counted in `requests` and not timed.
+- `db_pool` is SQLAlchemy's pool as it reports itself (`overflow` is negative until the pool has opened `size` connections).
+- `heartbeats` is one row per service that has reported; `snapshots` one row per engine and account in the newest snapshot
+  that listed it. Ages are measured on the api's clock from receipt.
+- Nothing is sent anywhere: no agent, no exporter, no outbound call.
+
+Adding the read to a key: `metrics` is a read name this version introduces. A scopes file that names a read the running api
+does not know is refused whole, so add `metrics` to `scopes.json` only once this version is the one running.
 
 ## Journals
 

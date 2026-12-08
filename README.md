@@ -17,7 +17,8 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
 | `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
 | `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
-| `POST /control/disarm`, `/control/kill`, `/control/kill_clear` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. `kill_clear` needs a reason code. |
+| `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. |
+| `POST /control/kill_clear` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Removes a kill file (or lowers it with `lower_to`), then the audit row. Needs a reason code. |
 | `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
 | `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. |
 | `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. |
@@ -48,6 +49,20 @@ step after a newer one), five failures in ten minutes lock it. The code and the 
 arming is refused when the audit row cannot be written. `issued_at` and `actor` are set by the server. Kill and disarm are the
 emergency exits and need the Access identity only; a kill takes effect even if the audit chain is down (it is then spooled to
 `/data/control-fallback.jsonl` and logged).
+
+**Which owner actions need the step-up code:**
+
+| Action | `x-qd-step-up` |
+|---|---|
+| `arm` | required |
+| `kill_clear` (with or without `lower_to`) | required |
+| `kill`, `disarm`, `close_delivery` | not needed |
+
+**Clearing a kill** uses the same code, counter and lockout as arming: one code does one thing, so after a clear the next arm (or
+clear) needs the next 30-second code. The answers are the same as for arming: 403 `STEP_UP_REFUSED` (`STEP_UP_MISSING`,
+`STEP_UP_INVALID`, `STEP_UP_REUSED`), 429 `STEP_UP_LOCKED`, 503 `STEP_UP_UNAVAILABLE`. The code is spent before the kill file
+is touched; a request that is refused for its content (unknown engine, a `lower_to` that is not lower) does not spend it. The
+step-up state lives in the database, so a kill cannot be cleared while the database is down; setting one always can.
 
 ## Reading `close_delivery` requests (for execution)
 

@@ -370,8 +370,10 @@ def test_kill_clear_can_lower_a_kill_in_one_rename_and_both_records_are_audited(
     assert (
         world.control("kill_clear", {"scope": "root", "reason_code": "AGAIN", "lower_to": 1}).status_code == 409
     )  # not lower
-    world.control("kill_clear", {"scope": "root", "reason_code": "RESET"})
+    world.clock.advance(30)  # each clear needs a new code
+    assert world.control("kill_clear", {"scope": "root", "reason_code": "RESET"}).status_code == 200
     world.control("kill", {"state": 3, "scope": "root"})
+    world.clock.advance(30)
     r = world.control("kill_clear", {"scope": "root", "reason_code": "STEP_DOWN", "lower_to": 1})
     assert r.status_code == 200 and r.json()["lowered_to"]["state"] == 1
     assert (
@@ -382,6 +384,98 @@ def test_kill_clear_can_lower_a_kill_in_one_rename_and_both_records_are_audited(
         == 1
     )
     assert actions(world)[-3:] == ["kill", "kill_clear", "kill"]
+
+
+# ---- clearing a kill needs the step-up; setting one and disarming never do -------------------------------------------
+
+
+def root_state(w: World) -> int:
+    kf = KillFiles(w.runtime.control_dir, "gap_hunter", engines=["gap_hunter", "options_clone"])
+    return int(kf.read().state or 0)
+
+
+CLEAR = {"scope": "root", "reason_code": "CHECKED"}
+
+
+def test_kill_clear_is_refused_without_the_step_up_code_or_with_a_wrong_one(world: World) -> None:
+    world.control("kill", {"state": 2, "scope": "root"})
+    missing = world.control("kill_clear", CLEAR, code=None)
+    assert missing.status_code == 403 and missing.json()["error"] == "STEP_UP_REFUSED"
+    assert missing.json()["codes"] == ["STEP_UP_MISSING"]
+    wrong = world.control("kill_clear", CLEAR, code="000001" if world.code() != "000001" else "000002")
+    assert wrong.status_code == 403 and wrong.json()["codes"] == ["STEP_UP_INVALID"]
+    assert root_state(world) == 2  # the kill stands
+    assert actions(world) == ["kill", "step_up_failed", "step_up_failed"]  # each refusal is in the chain
+    assert world.control("kill_clear", CLEAR).status_code == 200 and root_state(world) == 0
+
+
+def test_kill_clear_step_up_code_is_single_use_and_shared_with_arming(world: World) -> None:
+    world.control("kill", {"state": 1, "scope": "root"})
+    code = world.code()
+    assert world.control("kill_clear", CLEAR, code=code).status_code == 200
+    world.control("kill", {"state": 1, "scope": "root"})
+    again = world.control("kill_clear", CLEAR, code=code)  # the same code, still inside its window
+    assert again.status_code == 403 and again.json()["codes"] == ["STEP_UP_REUSED"]
+    assert root_state(world) == 1
+    world.clock.advance(30)
+    assert world.control("kill_clear", CLEAR).status_code == 200
+    used = world.arm(code=world.code())  # the code that just cleared the kill cannot also arm
+    assert used.status_code == 403 and "STEP_UP_REUSED" in used.json()["codes"]
+    world.clock.advance(30)
+    assert world.arm().status_code == 200
+
+
+def test_a_kill_clear_refused_for_its_request_does_not_burn_the_step_up_code(world: World) -> None:
+    world.control("kill", {"state": 1, "scope": "root"})
+    unknown = world.control("kill_clear", {"scope": "engine", "engine": "nope", "reason_code": "X1"})
+    assert unknown.status_code == 422 and unknown.json()["error"] == "UNKNOWN_ENGINE"
+    not_lower = world.control("kill_clear", {**CLEAR, "lower_to": 1})
+    assert not_lower.status_code == 409 and not_lower.json()["error"] == "KILL_NOT_LOWER"
+    nothing_there = world.control(
+        "kill_clear", {"scope": "engine", "engine": "gap_hunter", "reason_code": "X1", "lower_to": 1}
+    )
+    assert nothing_there.status_code == 409
+    with world.state.session_factory() as s:
+        assert s.get(StepUpState, 1).last_counter == 0  # type: ignore[union-attr]
+    assert world.control("kill_clear", CLEAR).status_code == 200  # the same code still works
+
+
+def test_kill_and_disarm_never_need_the_step_up_even_locked_or_without_its_secret(world: World) -> None:
+    for _ in range(5):
+        assert (
+            world.control("kill_clear", CLEAR, code="000001" if world.code() != "000001" else "000002").status_code
+            == 403
+        )
+    locked = world.control("kill_clear", CLEAR)  # the right code, refused while locked
+    assert locked.status_code == 429 and locked.json()["error"] == "STEP_UP_LOCKED"
+    assert world.control("kill", {"state": 3, "scope": "root"}, code=None).status_code == 200
+    assert world.control("disarm", {"account_ref": "live-main"}, code=None).status_code == 200
+    (world.runtime.secrets_dir / "qd_totp_secret").unlink()
+    world.clock.advance(601)
+    gone = world.control("kill_clear", CLEAR)
+    assert gone.status_code == 503 and gone.json()["error"] == "STEP_UP_UNAVAILABLE"
+    assert world.control("kill", {"state": 3, "scope": "engine", "engine": "gap_hunter"}, code=None).status_code == 200
+    assert world.control("disarm", {"account_ref": "live-main"}, code=None).status_code == 200
+    assert root_state(world) == 3
+
+
+def test_kill_clear_is_refused_and_the_kill_stands_when_the_step_up_state_cannot_be_read(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    from quantdesk_api import control
+
+    world.control("kill", {"state": 2, "scope": "root"})
+
+    def down(*_a: Any, **_k: Any) -> Any:
+        raise OperationalError("select", {}, Exception("down"))
+
+    monkeypatch.setattr(control, "_verify_step_up", down)
+    r = world.control("kill_clear", CLEAR)
+    assert r.status_code == 503 and r.json()["error"] == "STEP_UP_UNAVAILABLE"
+    assert root_state(world) == 2
+    assert world.control("kill", {"state": 3, "scope": "root"}, code=None).status_code == 200  # the exit still works
 
 
 # ---- the fallback journal is never recreated on the way (N7) ---------------------------------------------------------

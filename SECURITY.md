@@ -15,7 +15,7 @@ issue and do not put details in a commit message.
   signature, token, TOTP code or request body is logged or returned.
 - Machine calls are HMAC-signed with a ±300 s window, accepted once, scoped per key, size-capped while streaming; every
   authentication failure is the same 401.
-- Owner routes need a Cloudflare Access JWT of the owner and refuse any machine key; arming also needs a single-use TOTP code.
+- Owner routes need a Cloudflare Access JWT of the owner and refuse any machine key; arming and clearing a kill also need a single-use TOTP code.
 - Every arm, disarm, kill, kill clear and refusal is a row in a hash chain; the daily anchor checks it and a break pages.
 - The api cannot place an order or reach a broker; it has no broker key and its image holds no tests or test doubles.
 - gitleaks runs in pre-commit; CI scans the image with Trivy and writes an SBOM.

@@ -4,7 +4,8 @@ Auth model, by route:
 
   machine key (HMAC)   POST /ingest/{doc}, POST /internal/alerts; and, when the key's scope
                        lists the read, every GET below
-  owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear} (a machine key on these is refused); and every GET below
+  owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear} (a machine key on these is refused; arm and
+                       kill_clear also need the step-up code in `x-qd-step-up`); and every GET below
   nobody               GET /livez (the container health check; answers up or down and nothing else)
 
   reads: /api/focus /api/edition/{date} /control/state /snapshot/{engine} /orders /positions /audit /audit/verify
@@ -175,10 +176,11 @@ def create_app(state: AppState) -> FastAPI:
     @app.post("/control/kill_clear")
     async def control_kill_clear(request: Request) -> JSONResponse:
         owner, req = await _owned(request, control.KillClearRequest)
+        code = request.headers.get("x-qd-step-up")
 
         def act() -> dict[str, Any]:
             with state.session_factory() as s:
-                return control.kill_clear(state, s, owner, req)
+                return control.kill_clear(state, s, owner, req, code)
 
         return reply(200, await run_in_threadpool(act))
 

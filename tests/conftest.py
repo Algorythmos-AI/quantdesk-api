@@ -219,8 +219,12 @@ class World:
         headers["x-qd-step-up"] = self.code() if code is None else code
         return self.client.post("/control/arm", json=self.arm_body(**over), headers=headers)
 
-    def control(self, action: str, body: dict[str, Any]) -> Any:
-        return self.client.post(f"/control/{action}", json=body, headers=self.owner())
+    def control(self, action: str, body: dict[str, Any], code: str | None = "") -> Any:
+        """An owner call. `kill_clear` carries the current step-up code unless `code` says otherwise (None: no header)."""
+        headers = self.owner()
+        if code or (code == "" and action == "kill_clear"):
+            headers["x-qd-step-up"] = code or self.code()
+        return self.client.post(f"/control/{action}", json=body, headers=headers)
 
 
 def api_config(jwks_path: Path) -> dict[str, Any]:

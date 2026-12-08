@@ -17,17 +17,17 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit
-from quantdesk_api.cfaccess import load_jwks
-from quantdesk_api.config import load_ingest_keys
+from quantdesk_api.cfaccess import cached_jwks
 from quantdesk_api.control import ROOT_PROBE, kill_files
 from quantdesk_api.errors import ApiError
 from quantdesk_api.models import HealthBeat
-from quantdesk_api.scopes import parse_scopes
+from quantdesk_api.security import ingest_keys, load_scopes
 from quantdesk_api.state import AppState
 from quantdesk_api.timeutil import iso_utc
 
 RANK: Final = {"ok": 0, "degraded": 1, "down": 2}
 AUDIT_TAIL: Final = 100
+AUDIT_TTL_S: Final = 5.0
 
 
 def _worst(statuses: list[str]) -> str:
@@ -36,6 +36,21 @@ def _worst(statuses: list[str]) -> str:
 
 def _check(name: str, ok: bool, code: str | None, now: dt.datetime) -> dict[str, Any]:
     return {"name": name, "status": "ok" if ok else "down", "code": None if ok else code, "observed_at": iso_utc(now)}
+
+
+def _audit_tail_ok(state: AppState, s: Session, now: dt.datetime) -> bool:
+    """Whether the newest `AUDIT_TAIL` rows of the chain verify. The verdict is reused for `AUDIT_TTL_S` while the
+    chain's head is the same row; a new head, or a clock that went backwards, verifies again at once. The full check is
+    `GET /audit/verify` and the daily anchor, which never use this."""
+    seq, head = audit.head(s)
+    if not seq:
+        return True
+    kept = state.verdicts.get("audit_tail")
+    if kept is not None and kept[0] == (seq, head) and 0 <= (now - kept[1]).total_seconds() < AUDIT_TTL_S:
+        return bool(kept[2])
+    ok = not audit.verify(s, start=max(1, seq - AUDIT_TAIL + 1))
+    state.verdicts["audit_tail"] = ((seq, head), now, ok)
+    return ok
 
 
 def api_checks(state: AppState, s: Session, now: dt.datetime) -> list[dict[str, Any]]:
@@ -47,23 +62,17 @@ def api_checks(state: AppState, s: Session, now: dt.datetime) -> list[dict[str, 
         s.rollback()
         out.append(_check("database", False, "DB_UNREACHABLE", now))
         return out
-    seq, _ = audit.head(s)
-    breaks = audit.verify(s, start=max(1, seq - AUDIT_TAIL + 1)) if seq else []
-    out.append(_check("audit_chain", not breaks, "AUDIT_CHAIN_BROKEN", now))
+    out.append(_check("audit_chain", _audit_tail_ok(state, s, now), "AUDIT_CHAIN_BROKEN", now))
     out.append(_check("contracts", True, None, now))  # the bundle was checked against its lock at startup
+    out.append(_check("scopes", load_scopes(state).ok, "SCOPES_UNAVAILABLE", now))
     try:
-        scopes_ok = parse_scopes(state.runtime.scopes_path.read_text(encoding="utf-8")).ok
-    except OSError:
-        scopes_ok = False
-    out.append(_check("scopes", scopes_ok, "SCOPES_UNAVAILABLE", now))
-    try:
-        load_ingest_keys(state.runtime.secrets_dir)
+        ingest_keys(state)
         keys_ok = True
     except ConfigError:
         keys_ok = False
     out.append(_check("ingest_keys", keys_ok, "KEYS_UNAVAILABLE", now))
     try:
-        load_jwks(state.config.access.jwks_path)
+        cached_jwks(state)
         jwks_ok = True
     except ApiError:
         jwks_ok = False

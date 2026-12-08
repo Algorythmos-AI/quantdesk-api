@@ -148,13 +148,13 @@ make bootstrap   # hash-locked dev set into ../.venv, then quantdesk-core from .
 make ci          # ruff, mypy --strict, pytest (SQLite layer, network blocked), contract lock, no test doubles
 make test-pg     # the same tests on Postgres 16 in a container (needs Docker; CI job test-postgres)
 make docker      # exports core at CORE_SHA into .core/ (git archive) and builds offline with --build-context core=.core
-python -m quantdesk_api [serve|migrate|anchor|digest|jwks]
+python -m quantdesk_api [serve|migrate|anchor|digest|jwks|downgrade <revision>]
 ```
 
 ## Deploy
 
 CI publishes `ghcr.io/algorythmos-ai/quantdesk-api` on `integration` and `main` (digest in the job summary); the host pulls it
-by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first; an image does not start against a database that is ahead of its own newest revision (Alembic cannot locate it), so going back across a migration means downgrading the schema first (revision `0003`, the `order_events (event, ts)` index, has a downgrade to `0002`). `jobs.yaml` holds the three scheduled
+by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first; an image does not start against a database that is ahead of its own newest revision: every command stops with `DB_AHEAD_OF_IMAGE`. Going back across a migration therefore means stepping the schema down first, with the newer image and the api stopped: `python -m quantdesk_api downgrade <revision>` (exit 0 done or already there, 2 refused with the reason on stderr). It refuses an unknown revision, one not behind the database, a database ahead of the image, and any step whose migration does not set `down_keeps_data = True`, so a rollback never drops rows. Every migration must set that flag (a test checks); today only `0003` (the `order_events (event, ts)` index) can be stepped down, to `0002`. The images released before this command cannot step down; the newer image always does it. `jobs.yaml` holds the three scheduled
 jobs (compose service `job`, project `qd-platform`): the audit anchor at 16:50 New York, the health digest at 07:00, and `jwks-refresh` (`python -m quantdesk_api jwks`, hourly at :07), which re-fetches the Access JWKS from `access.jwks_url` through `QD_PROXY_URL`, keeps the last good file on any failure and exits non-zero when it could not refresh. The anchor verifies the whole
 chain, records its head, appends it to `/data/audit-anchors.jsonl` (a core hash-chained file the host's anchor job can carry
 off the host) and checks that the previous anchor still holds; a break pages at priority 5 and exits non-zero.

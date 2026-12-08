@@ -1,8 +1,11 @@
-"""`python -m quantdesk_api [serve|migrate|anchor|digest]`: the image's one entry point (default `serve`)."""
+"""`python -m quantdesk_api [serve|migrate|anchor|digest|jwks|downgrade <rev>]`: the image's one entry point (default `serve`).
+
+`downgrade <rev>` steps the schema back so an older image can start (qd-rollback runs it with the newer image)."""
 
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
 
@@ -20,7 +23,7 @@ from quantdesk_api.jobs import ANCHORS_FILE
 from quantdesk_api.state import AppState
 from quantdesk_api.timeutil import utcnow
 
-COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks")
+COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks", "downgrade")
 
 
 def build_state(environ: Mapping[str, str], runtime: Runtime) -> AppState:
@@ -51,13 +54,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     cmd = args[0] if args else "serve"
     logs.configure()
     init = args == ["serve", "--init"]
-    if cmd not in COMMANDS or (len(args) > 1 and not init):
-        print(f"usage: python -m quantdesk_api [{'|'.join(COMMANDS)}]", file=sys.stderr)
+    down = cmd == "downgrade" and len(args) == 2 and re.fullmatch(r"[0-9A-Za-z_]{1,32}", args[1]) is not None
+    if cmd not in COMMANDS or (len(args) > 1 and not init and not down) or (cmd == "downgrade" and not down):
+        print(f"usage: python -m quantdesk_api [{'|'.join(COMMANDS)}] (downgrade takes one revision)", file=sys.stderr)
         return 2
     runtime = Runtime.from_environ(os.environ)
     try:
         state = build_state(os.environ, runtime)
         engine = state.session_factory.kw["bind"]
+        if cmd == "downgrade":
+            try:
+                undone = migrate.downgrade(engine, args[1])
+            except migrate.DowngradeError as e:
+                logs.log_event("downgrade", outcome="refused", code=e.code, target=args[1])
+                print(e.code, file=sys.stderr)
+                return 2
+            logs.log_event("downgrade", outcome="done", target=args[1], undone=undone)
+            return 0
+        if migrate.ahead_of_image(engine):  # a newer image migrated it: step it down with that image first
+            raise StartupError("DB_AHEAD_OF_IMAGE")
         if cmd in ("serve", "migrate"):
             migrate.upgrade(engine)
         elif not migrate.at_head(engine):

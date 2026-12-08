@@ -203,16 +203,23 @@ def test_livez_is_open_and_says_nothing_else(world: World) -> None:
 
 
 def run_stream(w: World, start: sse.Cursor | None, polls: int = 1, after: Any = None) -> list[str]:
+    """Frames of one client. The stream is asked `polls` + 1 times whether to stop; `after` runs at the second ask.
+    Each ask waits for the shared poller's next poll, so what `after` wrote has been read by the time the stream ends."""
+
     async def go() -> list[str]:
+        hub = sse.Hub(w.state, poll_s=0.005)
         left = {"n": polls}
 
         async def stopped() -> bool:
             if after is not None and left["n"] == polls - 1:
                 after()
             left["n"] -= 1
+            seen = hub.polls
+            while hub.polling and hub.polls < seen + 2:
+                await asyncio.sleep(0.001)
             return left["n"] < 0
 
-        return [f async for f in sse.event_stream(w.state, start, stopped, poll_s=0.0, heartbeat_s=0.0)]
+        return [f async for f in hub.stream(start, stopped, heartbeat_s=0.0)]
 
     return asyncio.run(go())
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Final
 
@@ -185,3 +186,47 @@ def read_auth(state: AppState, request: Request, name: str) -> Principal:
             raise ApiError(403, "KEY_SCOPE")
         return m
     return owner_auth(state, request)
+
+
+def still_authorized(state: AppState, request: Request, who: Principal, name: str) -> Callable[[], bool]:
+    """For a read that stays open (`/sse`): a check, to be called now and then, that the caller `read_auth` admitted
+    would still be admitted. Anything that cannot be confirmed is "no" (fail closed); it never raises.
+
+      * a machine key: the key id is still in the keys file with the secret that made the request's signature (the
+        signature is verified again at its own timestamp, so the ±300 s window is not what ends a stream; a removed or
+        replaced secret is), the scopes file is readable, and the key's scope still lists `name`;
+      * the owner: the Access JWT the request carried still verifies against the JWKS file at the present time, so
+        a stream ends when its token expires. Nothing is fetched here.
+
+    The keys, scopes and JWKS come from the same per-file caches the request path uses, so a check reads a file only
+    when that file has changed.
+    """
+    if isinstance(who, Machine):
+        headers = {h: request.headers.get(h, "") for h in MACHINE_HEADERS}
+        signed, key_id = signed_bytes(request, b""), who.key_id
+        signed_at = float(headers[publish.TS_HEADER]) if headers[publish.TS_HEADER].isdigit() else -1.0
+
+        def machine_ok() -> bool:
+            try:
+                keys = ingest_keys(state)
+                known = {k: SecretStr(v) for k, v in keys.items()}
+                if publish.verify(signed, headers, known, signed_at, REPLAY_WINDOW_S) != key_id:
+                    return False
+                scopes = load_scopes(state)
+                scope = scopes.keys.get(key_id) if scopes.ok else None
+                return scope is not None and name in scope.read
+            except Exception:  # noqa: BLE001 - not confirmed is not authorized
+                return False
+
+        return machine_ok
+    token = request.headers.get(cfaccess.HEADER)
+
+    def owner_ok() -> bool:
+        try:
+            access = state.config.access
+            cfaccess.verify_owner(token, access, state.now(), cfaccess.cached_jwks(state))
+            return True
+        except Exception:  # noqa: BLE001 - not confirmed is not authorized
+            return False
+
+    return owner_ok

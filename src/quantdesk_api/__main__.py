@@ -70,7 +70,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logs.log_event("init", journal=what, created=made)
         if cmd == "serve":
             host = "0.0.0.0"  # noqa: S104 — the container's own network; the compose file publishes nothing
-            uvicorn.run(create_app(state), host=host, port=8000, log_config=None, access_log=False, server_header=False)
+            uvicorn.run(
+                create_app(state),
+                host=host,
+                port=8000,
+                log_config=None,
+                access_log=False,
+                server_header=False,
+                timeout_graceful_shutdown=5,  # open /sse streams do not hold a stop; the app's shutdown then runs
+            )
             return 0
         if cmd == "jwks":
             return jobs.run_jwks(state)

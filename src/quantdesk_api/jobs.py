@@ -74,13 +74,15 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
 def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks | None = None) -> int:
     with state.session_factory() as s:
         report = health.aggregate(state, s)
-    bad = [x["service"] for x in report["services"] if x["status"] != "ok"]
+    # Each service with its fixed code (or its status), as "name CODE": the page then says why. No ")" right after a
+    # name: core's scrubber takes a short lower-case word before ")" for a ticker ("market-data)" -> "market-(sym))").
+    bad = [f"{x['service']} {x.get('code') or x['status']}" for x in report["services"] if x["status"] != "ok"]
     api_bad = [c["name"] for c in report["api"]["checks"] if c["status"] != "ok"]
     day = state.now().astimezone(ET).date().isoformat()
     ok = report["status"] == "ok"
     msg = f"Health digest {day}: {report['status']}; {len(report['services'])} services, {len(bad)} not ok"
     if bad:
-        msg += f" ({', '.join(bad[:8])})"
+        msg += f": {', '.join(bad[:8])}"
     if api_bad:
         msg += f"; api checks failing: {', '.join(api_bad[:8])}"
     log_event("digest", outcome=report["status"], n_not_ok=len(bad), n_api_failing=len(api_bad))

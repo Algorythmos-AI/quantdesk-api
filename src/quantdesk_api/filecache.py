@@ -7,14 +7,16 @@ still seen. Two more rules keep it fail-closed:
 
   * a file that cannot be stat'ed has no entry: the loader runs and raises what it always raised, so a removed keys or
     scopes file is refused at once and the last good copy is never served;
-  * a file modified less than `SETTLE_S` ago is read every time and nothing read then is kept, so a second edit
-    inside one mtime tick of a coarse filesystem cannot hide behind the first.
+  * a file changed less than `SETTLE_S` ago is read every time and nothing read then is kept, so a second edit
+    inside one timestamp tick of a coarse filesystem cannot hide behind the first. "Changed" is the later of the mtime
+    and the ctime: a writer can set the mtime back (`cp -p`, `rsync -t`, `touch -r`), never the ctime.
 
 A loader that raises caches nothing. One cache per app (`AppState.files`), safe across the worker threads.
 """
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable
@@ -40,7 +42,12 @@ def _identity(path: Path) -> tuple[_Identity, bool] | None:
         target.st_mtime_ns,
         target.st_ctime_ns,
     )
-    return ident, time.time_ns() - target.st_mtime_ns > SETTLE_S * 1e9
+    return ident, time.time_ns() - _changed_ns(target) > SETTLE_S * 1e9
+
+
+def _changed_ns(st: os.stat_result) -> int:
+    """When the file last changed: the later of its mtime and its ctime."""
+    return max(st.st_mtime_ns, st.st_ctime_ns)
 
 
 class FileCache:

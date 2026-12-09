@@ -7,8 +7,8 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
-import os
 import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping
 from typing import Any
 
@@ -17,7 +17,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from starlette.requests import Request
 
-from quantdesk_api import cfaccess, security, sse
+from quantdesk_api import cfaccess, filecache, security, sse
 from quantdesk_api.logs import log_event
 from tests.conftest import World, order_event, snapshot
 
@@ -422,10 +422,11 @@ def test_an_owner_stream_is_authorized_only_while_its_token_is(world: World) -> 
 def test_the_check_reads_the_keys_and_jwks_files_once_while_they_do_not_change(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    keys_file, jwks_file = world.runtime.secrets_dir / "qd_ingest_keys", world.state.config.access.jwks_path
-    for path in (keys_file, jwks_file, world.runtime.scopes_path):
-        old = path.stat().st_mtime - 60  # a just-written file is never served from memory
-        os.utime(path, (old, old))
+    keys_file = world.runtime.secrets_dir / "qd_ingest_keys"
+    # A just-written file is never served from memory: let the cache's clock run on past the settle time (setting the
+    # mtime back would not do: the cache also counts the ctime, which that moves to now).
+    later = time.time_ns() + 60 * 10**9
+    monkeypatch.setattr(filecache, "time", type("Clock", (), {"time_ns": staticmethod(lambda: later)}))
     machine = machine_check(world)
     request = request_of(world.owner())
     owner = security.still_authorized(world.state, request, security.read_auth(world.state, request, "sse"), "sse")

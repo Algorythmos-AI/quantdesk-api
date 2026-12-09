@@ -390,10 +390,11 @@ def test_trades_past_the_cap_keep_the_intents_with_the_newest_fills(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(reads, "MAX_TRADES", 1)  # a cap of 4 intents read
-    # The newest fill arrives first and has the smallest intent id: neither id order nor arrival order picks it.
-    intents = [_trade_events(world, k, ts=f"2026-12-01T14:5{7 - k}:00Z") for k in range(1, 7)]
+    # Nine intents; the newest fill is the fifth both in arrival and in intent id, so no id or arrival order (either
+    # way) picks it, only fill time.
+    intents = [_trade_events(world, k, ts=f"2026-12-01T14:{59 if k == 5 else 40 + k}:00Z") for k in range(1, 10)]
     got = world.get("/trades?since=2026-12-01T00:00:00Z&limit=1", "console").json()
-    assert [t["intent_id"] for t in got["trades"]] == [intents[0]]  # the newest close, not an arbitrary one
+    assert [t["intent_id"] for t in got["trades"]] == [intents[4]]  # the newest close, not an arbitrary one
 
 
 def test_trades_need_a_zone_and_the_read_scope(world: World) -> None:

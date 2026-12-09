@@ -21,7 +21,8 @@ statement timeout so that a hung read becomes a failed one. Clients reconnect an
 caller's authorization no longer holds (`authorized`, asked every `recheck_s`), and when the app shuts down (`close`).
 
 A stream that ends because it cannot be served (a failed or stale poll, a poller that is busy or does not start, the
-app shutting down) sends `UNAVAILABLE` last: `retry: 10000` and `event: unavailable`, so a client waits 10 s before it
+hub closed) sends `UNAVAILABLE` last. At a real shutdown uvicorn cancels open streams before the lifespan closes the
+hub, so those end without it. The frame is `retry: 10000` and `event: unavailable`, so a client waits 10 s before it
 reconnects instead of reconnecting at once into the same failure. `retry` stays in force for that connection's later
 reconnects too. An event without `id:` does not change the client's Last-Event-ID, so the resume cursor holds.
 """
@@ -223,8 +224,8 @@ class Hub:
             self._task = loop.create_task(self._run(self._ready), context=contextvars.Context())
         try:
             # The poller's start position is fixed before this client fixes its own. Its first read is bounded like
-            # any other: with the wait above, a client never waits longer than a stale poll would be allowed to last.
-            await asyncio.wait_for(self._ready.wait(), timeout=max(self.stale_s - (loop.time() - waited), 0.0))
+            # any other poll, by `stale_s`; with the wait for a busy poller above, a client waits at most twice that.
+            await asyncio.wait_for(self._ready.wait(), timeout=self.stale_s)
         except TimeoutError:
             self._unsubscribe(sub)
             return None

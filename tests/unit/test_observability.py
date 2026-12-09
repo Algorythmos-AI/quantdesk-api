@@ -195,20 +195,65 @@ def test_health_skew_keeps_the_millisecond_and_reads_a_nine_digit_stamp(world: W
     assert by["market-data"]["clock_skew_s"] == 0.002  # 1.5 ms, to the millisecond
 
 
-def test_health_flags_a_skew_over_half_a_second_either_way_without_changing_a_status(world: World) -> None:
-    world.post("/ingest/health", health_doc("execution", iso(NOW - dt.timedelta(milliseconds=501))))
-    world.post("/ingest/health", health_doc("market-data", iso(NOW + dt.timedelta(milliseconds=600))), "mdata")
+def skews(w: World) -> dict[str, Any]:
+    return {s["service"]: s for s in w.get("/health", "console").json()["services"]}
+
+
+def test_health_answers_both_warning_bounds(world: World) -> None:
     body = world.get("/health", "console").json()
-    assert body["clock_skew_warn_s"] == 0.5
-    by = {s["service"]: s for s in body["services"]}
-    assert by["execution"]["clock_skew_s"] == 0.501 and by["execution"]["clock_skew_warn"] is True
-    assert by["market-data"]["clock_skew_s"] == -0.6 and by["market-data"]["clock_skew_warn"] is True  # sender ahead
+    assert body["clock_skew_warn_s"] == 0.5  # the sender's clock ahead: delay cannot cause it
+    assert body["clock_skew_warn_behind_s"] == 10.0  # the sender's clock behind: delay can, up to the retry waits
+
+
+def test_health_flags_a_sender_ahead_by_over_half_a_second_without_changing_a_status(world: World) -> None:
+    world.post("/ingest/health", health_doc("execution", iso(NOW + dt.timedelta(milliseconds=501))))
+    world.post("/ingest/health", health_doc("market-data", iso(NOW + dt.timedelta(milliseconds=500))), "mdata")
+    by = skews(world)
+    assert by["execution"]["clock_skew_s"] == -0.501 and by["execution"]["clock_skew_warn"] is True
+    assert by["market-data"]["clock_skew_s"] == -0.5 and by["market-data"]["clock_skew_warn"] is False  # on the line
     assert by["execution"]["status"] == by["market-data"]["status"] == "ok"  # a flag, never a status
 
 
-def test_health_does_not_flag_a_skew_of_half_a_second_or_less(world: World) -> None:
-    world.post("/ingest/health", health_doc("execution", iso(NOW - dt.timedelta(milliseconds=500))))
-    world.post("/ingest/health", health_doc("market-data", iso(NOW + dt.timedelta(milliseconds=499))), "mdata")
-    by = {s["service"]: s for s in world.get("/health", "console").json()["services"]}
-    assert by["execution"]["clock_skew_s"] == 0.5 and by["execution"]["clock_skew_warn"] is False
-    assert by["market-data"]["clock_skew_s"] == -0.499 and by["market-data"]["clock_skew_warn"] is False
+def test_health_does_not_flag_a_late_beat_that_delay_or_retries_explain(world: World) -> None:
+    world.post("/ingest/health", health_doc("execution", iso(NOW - dt.timedelta(milliseconds=600))))
+    world.post("/ingest/health", health_doc("market-data", iso(NOW - dt.timedelta(seconds=6))), "mdata")  # 2 s + 4 s
+    by = skews(world)
+    assert by["execution"]["clock_skew_s"] == 0.6 and by["execution"]["clock_skew_warn"] is False
+    assert by["market-data"]["clock_skew_s"] == 6.0 and by["market-data"]["clock_skew_warn"] is False
+
+
+def test_health_flags_a_sender_behind_by_more_than_any_retry_explains(world: World) -> None:
+    world.post("/ingest/health", health_doc("execution", iso(NOW - dt.timedelta(milliseconds=10_001))))
+    world.post("/ingest/health", health_doc("market-data", iso(NOW - dt.timedelta(seconds=10))), "mdata")
+    by = skews(world)
+    assert by["execution"]["clock_skew_s"] == 10.001 and by["execution"]["clock_skew_warn"] is True
+    assert by["market-data"]["clock_skew_s"] == 10.0 and by["market-data"]["clock_skew_warn"] is False  # on the line
+    assert by["execution"]["status"] == "ok"
+
+
+def test_health_a_down_service_never_carries_the_warning_but_keeps_its_skew(world: World) -> None:
+    world.post("/ingest/health", health_doc("execution", iso(NOW + dt.timedelta(seconds=1))))
+    world.post(
+        "/ingest/health", health_doc("market-data", iso(NOW + dt.timedelta(seconds=1)), digest="0" * 64), "mdata"
+    )
+    by = skews(world)
+    assert by["execution"]["clock_skew_warn"] is True  # fresh: the flag stands
+    assert by["market-data"]["code"] == "CONTRACT_MISMATCH" and by["market-data"]["clock_skew_warn"] is False
+    assert by["market-data"]["clock_skew_s"] == -1.0
+    world.clock.advance(61)  # past stale_after_s=60
+    by = skews(world)
+    assert by["execution"]["code"] == "STALE" and by["execution"]["status"] == "down"
+    assert by["execution"]["clock_skew_s"] == -1.0 and by["execution"]["clock_skew_warn"] is False
+
+
+def test_health_a_service_that_says_it_is_down_carries_no_warning(world: World) -> None:
+    world.post("/ingest/health", health_doc("execution", iso(NOW - dt.timedelta(seconds=11)), status="down"))
+    by = skews(world)
+    assert by["execution"]["status"] == "down" and by["execution"]["code"] == "BROKER_DOWN"
+    assert by["execution"]["clock_skew_s"] == 11.0 and by["execution"]["clock_skew_warn"] is False
+
+
+def test_health_a_service_that_never_reported_has_no_skew_keys(world: World) -> None:
+    by = skews(world)
+    assert by["execution"]["code"] == "NEVER_REPORTED"
+    assert "clock_skew_s" not in by["execution"] and "clock_skew_warn" not in by["execution"]

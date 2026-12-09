@@ -182,11 +182,11 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
     q = select(OrderEvent.intent_id).where(OrderEvent.event.in_(FILLS), OrderEvent.ts >= since)
     if engine:
         q = q.where(OrderEvent.engine == engine)
-    # The intents with the newest fills first (the (event, ts) index finds these): past the cap, the oldest are left
-    # out, never an arbitrary set.
+    # The intents whose newest fill is newest (fill time, then arrival): past the cap, those with the oldest fills are
+    # left out, never an arbitrary set, and the list below is sorted by the same time.
     filled = (
         q.group_by(OrderEvent.intent_id)
-        .order_by(func.max(OrderEvent.id).desc())
+        .order_by(func.max(OrderEvent.ts).desc(), func.max(OrderEvent.id).desc())
         .limit(MAX_TRADES * 4)
         .subquery("filled")
     )

@@ -57,6 +57,36 @@ def test_logs_are_one_json_object_per_line_and_never_carry_a_secret(world: World
     assert {"replay", "bad_signature"} <= reasons  # the reason is logged, never returned
 
 
+def _index_names(engine: Engine, table: str) -> set[str]:
+    return {str(i["name"]) for i in inspect(engine).get_indexes(table)}
+
+
+def _alembic(engine: Engine, revision: str, down: bool = False) -> None:
+    """Alembic driven the way `migrate.upgrade` drives it, to a named revision; only tests ever go down."""
+    from alembic import command
+
+    cfg = migrate._config()
+    with engine.begin() as conn:
+        cfg.attributes["connection"] = conn
+        (command.downgrade if down else command.upgrade)(cfg, revision)
+
+
+def test_migration_0003_adds_the_event_ts_index_and_its_downgrade_removes_only_that(engine: Engine) -> None:
+    name = "ix_order_events_event_ts"
+    before = _index_names(engine, "order_events")
+    assert name in before and migrate.at_head(engine)
+    cols = next(i["column_names"] for i in inspect(engine).get_indexes("order_events") if i["name"] == name)
+    assert cols == ["event", "ts"]
+    _alembic(engine, "0002", down=True)
+    assert _index_names(engine, "order_events") == before - {name} and not migrate.at_head(engine)
+    with engine.connect() as conn:
+        assert MigrationContext.configure(conn).get_current_revision() == "0002"
+    _alembic(engine, "0003")
+    assert _index_names(engine, "order_events") == before and migrate.at_head(engine)
+    migrate.upgrade(engine)  # and again at head is a no-op
+    assert _index_names(engine, "order_events") == before
+
+
 def test_migrations_build_exactly_the_models_and_seed_the_step_up_counter(engine: Engine, world: World) -> None:
     assert migrate.at_head(engine)
     with engine.connect() as conn:

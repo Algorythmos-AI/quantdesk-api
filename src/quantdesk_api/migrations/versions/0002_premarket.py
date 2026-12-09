@@ -12,6 +12,8 @@ revision = "0002"
 down_revision = "0001"
 branch_labels = None
 depends_on = None
+# Read by `python -m quantdesk_api downgrade`: True only when the down step loses no rows (no down step: it would drop the pre-market keep).
+down_keeps_data = False
 
 
 def upgrade() -> None:

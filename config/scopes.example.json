@@ -84,7 +84,8 @@
         "readiness",
         "calendar",
         "deliveries",
-        "decisions"
+        "decisions",
+        "metrics"
       ]
     }
   }

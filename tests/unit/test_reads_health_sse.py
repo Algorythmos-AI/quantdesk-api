@@ -7,7 +7,9 @@ import datetime as dt
 import json
 from typing import Any
 
-from quantdesk_api import sse
+import pytest
+
+from quantdesk_api import reads, sse
 from quantdesk_api.timeutil import order_instant
 from tests.conftest import (
     NOW,
@@ -203,16 +205,23 @@ def test_livez_is_open_and_says_nothing_else(world: World) -> None:
 
 
 def run_stream(w: World, start: sse.Cursor | None, polls: int = 1, after: Any = None) -> list[str]:
+    """Frames of one client. The stream is asked `polls` + 1 times whether to stop; `after` runs at the second ask.
+    Each ask waits for the shared poller's next poll, so what `after` wrote has been read by the time the stream ends."""
+
     async def go() -> list[str]:
+        hub = sse.Hub(w.state, poll_s=0.005)
         left = {"n": polls}
 
         async def stopped() -> bool:
             if after is not None and left["n"] == polls - 1:
                 after()
             left["n"] -= 1
+            seen = hub.polls
+            while hub.polling and hub.polls < seen + 2:
+                await asyncio.sleep(0.001)
             return left["n"] < 0
 
-        return [f async for f in sse.event_stream(w.state, start, stopped, poll_s=0.0, heartbeat_s=0.0)]
+        return [f async for f in hub.stream(start, stopped, heartbeat_s=0.0)]
 
     return asyncio.run(go())
 
@@ -253,7 +262,13 @@ def test_sse_route_needs_auth(world: World) -> None:
 
 
 def _trade_events(
-    world: World, n: int, side: str = "buy", entry: float = 10.0, exit_: float = 11.0, closing: str = "x"
+    world: World,
+    n: int,
+    side: str = "buy",
+    entry: float = 10.0,
+    exit_: float = 11.0,
+    closing: str = "x",
+    ts: str | None = None,
 ) -> str:
     intent = f"qd-gap_hunter-20261201-{n:016x}"
     raw = json.dumps(
@@ -266,6 +281,8 @@ def _trade_events(
     ]
     for i, e in enumerate(ev):
         e["seq"] = n * 10 + i
+        if ts is not None:
+            e["ts"] = ts
     assert world.post("/ingest/order_events", ev).status_code == 200
     world.clock.advance(1)
     return intent
@@ -312,6 +329,72 @@ def test_trades_options_use_the_contract_multiplier_and_open_or_unpriced_ones_ar
     opt = next(t for t in got["trades"] if t["intent_id"] == intent)
     assert opt["realised_usd"] == 50.0 and opt["r"] == 1.0
     assert got["unpriced"] == 1 and got["open"] == 1 and len(got["trades"]) == 2
+
+
+def test_trades_read_is_one_statement_on_order_events_however_many_intents(world: World) -> None:
+    from sqlalchemy import event
+
+    seen: list[str] = []
+
+    def record(_conn: Any, _cur: Any, statement: str, *_a: Any) -> None:
+        if "order_events" in statement:
+            seen.append(statement)
+
+    intents = [_trade_events(world, n) for n in range(1, 8)]
+    event.listen(world.engine, "before_cursor_execute", record)
+    try:
+        got = world.get("/trades?since=2026-12-01T00:00:00Z", "console").json()
+    finally:
+        event.remove(world.engine, "before_cursor_execute", record)
+    assert sorted(t["intent_id"] for t in got["trades"]) == sorted(intents)
+    assert len(seen) == 1, seen  # not one per intent
+
+
+def test_trades_take_every_event_of_an_intent_even_those_before_since_and_keep_engines_apart(world: World) -> None:
+    early = "qd-gap_hunter-20261201-00000000000000dd"
+    raw = json.dumps(
+        {"kind": "entry", "side": "buy", "asset_class": "stock", "symbol": "AAA", "risk": {"max_loss_usd": 4}}
+    )
+    before = iso(NOW - dt.timedelta(days=2))
+    world.post(
+        "/ingest/order_events",
+        [
+            order_event(1, early, event="intent_received", raw=raw, client_order_id=None, ts=before),
+            order_event(2, early, event="fill", qty_filled=1, avg_price=10, client_order_id=f"{early}-e0", ts=before),
+            order_event(3, early, event="fill", qty_filled=1, avg_price=12, client_order_id=f"{early}-x0"),
+        ],
+    )
+    world.clock.advance(1)
+    other = "qd-options_clone-20261201-00000000000000ee"
+    world.post(
+        "/ingest/order_events",
+        [
+            order_event(1, other, engine="options_clone", event="intent_received", raw=raw, client_order_id=None),
+            order_event(
+                2, other, engine="options_clone", event="fill", qty_filled=1, avg_price=5, client_order_id=f"{other}-e0"
+            ),
+            order_event(
+                3, other, engine="options_clone", event="fill", qty_filled=1, avg_price=4, client_order_id=f"{other}-f0"
+            ),
+        ],
+    )
+    got = world.get(f"/trades?since={iso(NOW - dt.timedelta(hours=1))}", "console").json()
+    by = {t["intent_id"]: t for t in got["trades"]}
+    assert by[early]["realised_usd"] == 2.0 and by[early]["r"] == 0.5  # the entry fill is older than `since`
+    assert by[other]["realised_usd"] == -1.0 and by[other]["engine"] == "options_clone"
+    one = world.get(f"/trades?since={iso(NOW - dt.timedelta(hours=1))}&engine=options_clone", "console").json()
+    assert [t["intent_id"] for t in one["trades"]] == [other]
+
+
+def test_trades_past_the_cap_keep_the_intents_with_the_newest_fills(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reads, "MAX_TRADES", 1)  # a cap of 4 intents read
+    # Nine intents; the newest fill is the fifth both in arrival and in intent id, so no id or arrival order (either
+    # way) picks it, only fill time.
+    intents = [_trade_events(world, k, ts=f"2026-12-01T14:{59 if k == 5 else 40 + k}:00Z") for k in range(1, 10)]
+    got = world.get("/trades?since=2026-12-01T00:00:00Z&limit=1", "console").json()
+    assert [t["intent_id"] for t in got["trades"]] == [intents[4]]  # the newest close, not an arbitrary one
 
 
 def test_trades_need_a_zone_and_the_read_scope(world: World) -> None:

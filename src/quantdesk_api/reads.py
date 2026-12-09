@@ -9,7 +9,7 @@ import re
 from typing import Any, Final
 
 from quantdesk_core.ids import CLIENT_ORDER_ID_RE
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, desk
@@ -182,11 +182,26 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
     q = select(OrderEvent.intent_id).where(OrderEvent.event.in_(FILLS), OrderEvent.ts >= since)
     if engine:
         q = q.where(OrderEvent.engine == engine)
-    ids = sorted(set(s.execute(q.distinct().limit(MAX_TRADES * 4)).scalars()))
+    # The intents whose newest fill is newest (fill time, then arrival): past the cap, those with the oldest fills are
+    # left out, never an arbitrary set, and the list below is sorted by the same time.
+    filled = (
+        q.group_by(OrderEvent.intent_id)
+        .order_by(func.max(OrderEvent.ts).desc(), func.max(OrderEvent.id).desc())
+        .limit(MAX_TRADES * 4)
+        .subquery("filled")
+    )
+    # One statement for every event of those intents (the intent index joins them), in intent then arrival order.
+    by_intent: dict[str, list[OrderEvent]] = {}
+    for ev in s.execute(
+        select(OrderEvent)
+        .join(filled, OrderEvent.intent_id == filled.c.intent_id)
+        .order_by(OrderEvent.intent_id, OrderEvent.id)
+    ).scalars():
+        by_intent.setdefault(ev.intent_id, []).append(ev)
     out: list[dict[str, Any]] = []
     unpriced = open_ = 0
-    for intent_id in ids:
-        evs = list(s.execute(select(OrderEvent).where(OrderEvent.intent_id == intent_id)).scalars())
+    for intent_id in sorted(by_intent):
+        evs = by_intent[intent_id]
         legs: dict[str, list[OrderEvent]] = {}
         for e in evs:
             m = CLIENT_ORDER_ID_RE.fullmatch(e.client_order_id or "")

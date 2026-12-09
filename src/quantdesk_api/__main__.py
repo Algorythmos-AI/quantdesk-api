@@ -1,15 +1,21 @@
-"""`python -m quantdesk_api [serve|migrate|anchor|digest]`: the image's one entry point (default `serve`)."""
+"""`python -m quantdesk_api [serve|migrate|anchor|digest|jwks|downgrade <rev>]`: the image's one entry point (default `serve`).
+
+`downgrade <rev>` steps the schema back so an older image can start (qd-rollback runs it with the newer image)."""
 
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
 
 import uvicorn
+from alembic.util.exc import CommandError
 from quantdesk_core.alerts import Alerts
 from quantdesk_core.config import ConfigError, read_secret
 from quantdesk_core.hc import HealthChecks
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from quantdesk_api import audit, contracts, jobs, logs, migrate
 from quantdesk_api.app import create_app
@@ -20,7 +26,7 @@ from quantdesk_api.jobs import ANCHORS_FILE
 from quantdesk_api.state import AppState
 from quantdesk_api.timeutil import utcnow
 
-COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks")
+COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks", "downgrade")
 
 
 def build_state(environ: Mapping[str, str], runtime: Runtime) -> AppState:
@@ -46,18 +52,49 @@ def _pagers(runtime: Runtime) -> tuple[Alerts | None, HealthChecks | None]:
     return alerts, hc
 
 
+def downgrade_engine(environ: Mapping[str, str], runtime: Runtime) -> Engine:
+    """The database alone: a step-down must not depend on the policy file or the contracts, which a rollback may be
+    replacing at the same time."""
+    return make_engine(database_url(environ, runtime.secrets_dir))
+
+
+def _downgrade(runtime: Runtime, target: str) -> int:
+    """Exit 0: done or already there. 2: refused, nothing changed. 1: the database could not be reached or the step
+    failed (rolled back with its transaction). Any non-zero exit means: do not swap the image."""
+    try:
+        engine = downgrade_engine(os.environ, runtime)
+        undone = migrate.downgrade(engine, target)
+    except migrate.DowngradeError as e:
+        logs.log_event("downgrade", outcome="refused", code=e.code, target=target)
+        print(e.code, file=sys.stderr)
+        return 2
+    except StartupError as e:
+        return jobs.main_error(e.code)
+    except (SQLAlchemyError, CommandError) as e:
+        logs.log_event("downgrade", outcome="failed", code="DB_ERROR", target=target, error=type(e).__name__)
+        print("DB_ERROR", file=sys.stderr)
+        return 1
+    logs.log_event("downgrade", outcome="done", target=target, undone=undone)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     cmd = args[0] if args else "serve"
     logs.configure()
     init = args == ["serve", "--init"]
-    if cmd not in COMMANDS or (len(args) > 1 and not init):
-        print(f"usage: python -m quantdesk_api [{'|'.join(COMMANDS)}]", file=sys.stderr)
+    down = cmd == "downgrade" and len(args) == 2 and re.fullmatch(r"[0-9A-Za-z_]{1,32}", args[1]) is not None
+    if cmd not in COMMANDS or (len(args) > 1 and not init and not down) or (cmd == "downgrade" and not down):
+        print(f"usage: python -m quantdesk_api [{'|'.join(COMMANDS)}] (downgrade takes one revision)", file=sys.stderr)
         return 2
     runtime = Runtime.from_environ(os.environ)
+    if cmd == "downgrade":
+        return _downgrade(runtime, args[1])
     try:
         state = build_state(os.environ, runtime)
         engine = state.session_factory.kw["bind"]
+        if migrate.ahead_of_image(engine):  # a newer image migrated it: step it down with that image first
+            raise StartupError("DB_AHEAD_OF_IMAGE")
         if cmd in ("serve", "migrate"):
             migrate.upgrade(engine)
         elif not migrate.at_head(engine):
@@ -70,7 +107,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logs.log_event("init", journal=what, created=made)
         if cmd == "serve":
             host = "0.0.0.0"  # noqa: S104 — the container's own network; the compose file publishes nothing
-            uvicorn.run(create_app(state), host=host, port=8000, log_config=None, access_log=False, server_header=False)
+            uvicorn.run(
+                create_app(state),
+                host=host,
+                port=8000,
+                log_config=None,
+                access_log=False,
+                server_header=False,
+                timeout_graceful_shutdown=5,  # open /sse streams do not hold a stop; the app's shutdown then runs
+            )
             return 0
         if cmd == "jwks":
             return jobs.run_jwks(state)

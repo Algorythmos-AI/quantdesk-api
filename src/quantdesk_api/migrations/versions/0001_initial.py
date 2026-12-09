@@ -12,6 +12,8 @@ revision = "0001"
 down_revision = None
 branch_labels = None
 depends_on = None
+# Read by `python -m quantdesk_api downgrade`: True only when the down step loses no rows (no down step: it would drop every table).
+down_keeps_data = False
 
 JSON = sa.JSON().with_variant(postgresql.JSONB(), "postgresql")
 BIGINT = sa.BigInteger().with_variant(sa.Integer(), "sqlite")

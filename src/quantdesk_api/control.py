@@ -1,9 +1,9 @@
 """Owner controls: arm, disarm, kill, kill_clear, and the state they leave.
 
-Who may call: the owner, by Cloudflare Access JWT, and never a machine key (`security.owner_auth`). Arming also needs
-the step-up: a TOTP code in `x-qd-step-up`, checked against the secret file, good once. Kill and disarm are the
-emergency exits and stay one authenticated call. Every outcome is a row in the hash chain (`audit.py`), refusals
-included once the owner's identity is proven.
+Who may call: the owner, by Cloudflare Access JWT, and never a machine key (`security.owner_auth`). Arming and clearing
+a kill also need the step-up: a TOTP code in `x-qd-step-up`, checked against the secret file, good once across both.
+Kill and disarm are the emergency exits and stay one authenticated call. Every outcome is a row in the hash chain
+(`audit.py`), refusals included once the owner's identity is proven.
 
 Effects:
   * arm      the audit row IS the arming (execution reads it through `GET /control/state`); refused when the row cannot
@@ -12,6 +12,10 @@ Effects:
   * kill     a core kill file under the control directory (fsynced), then the audit row. A failed audit never undoes
              a kill: it is logged, paged and spooled to a local chained file, and the response says so.
   * disarm   the audit row; execution sees it in the state.
+  * kill_clear  the step-up code is consumed together with a `step_up_used` audit row, committed first; then core
+             removes (or lowers) the kill file; then the `kill_clear` audit row. A request that would be refused
+             anyway (unknown engine, a `lower_to` that is not lower, an unreadable file with `lower_to`) is refused
+             before the code is consumed. Without the database or a writable chain nothing is cleared.
 
 Arming is refused above the ceilings in the policy file, for an unknown account or engine, while any kill is in
 force, while an unexpired arming exists (disarm first), and for more than the shortest of the ceiling and 24 hours.
@@ -31,6 +35,7 @@ from quantdesk_core.config import ConfigError, read_secret
 from quantdesk_core.kill import KillError, KillFiles, KillState
 from quantdesk_core.safety import ARM_LATEST_ET, ArmingError, ArmingRecord
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, contracts, totp
@@ -200,6 +205,16 @@ def _verify_step_up(
     return counter
 
 
+def _consume_step_up(s: Session, counter: int, now: dt.datetime) -> bool:
+    """Record `counter` as used, inside the caller's transaction. False when it, or a newer one, was used before."""
+    won = s.execute(
+        update(StepUpState)
+        .where(StepUpState.id == 1, StepUpState.last_counter < counter)
+        .values(last_counter=counter, used_at=now)
+    )
+    return bool(won.rowcount == 1)  # type: ignore[attr-defined]
+
+
 def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | None) -> dict[str, Any]:
     now = state.now()
     counter = _verify_step_up(state, s, owner, code, req.account_ref, now)
@@ -268,12 +283,7 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
     if codes:
         raise _refuse(s, now, owner, "arm_refused", sorted(set(codes)), 422, req.account_ref)
     # The code is consumed and the arming recorded in ONE transaction: a failure leaves neither.
-    won = s.execute(
-        update(StepUpState)
-        .where(StepUpState.id == 1, StepUpState.last_counter < counter)
-        .values(last_counter=counter, used_at=now)
-    )
-    if won.rowcount != 1:  # type: ignore[attr-defined]
+    if not _consume_step_up(s, counter, now):
         s.rollback()
         raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, req.account_ref)
     try:
@@ -394,19 +404,52 @@ def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[st
     return {"record": rec, "audit": entry}
 
 
-def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest) -> dict[str, Any]:
+def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest, code: str | None) -> dict[str, Any]:
     now = state.now()
-    if req.engine is not None and req.engine not in state.config.engines:
-        raise ApiError(422, "UNKNOWN_ENGINE")
-    kf = kill_files(state, req.engine or ROOT_PROBE)
+    try:
+        counter = _verify_step_up(state, s, owner, code, None, now)
+        if req.engine is not None and req.engine not in state.config.engines:
+            raise ApiError(422, "UNKNOWN_ENGINE")
+        kf = kill_files(state, req.engine or ROOT_PROBE)
+        if req.lower_to is not None:  # what core would refuse is refused here, before the code is spent
+            # Core's own reading of the file, so that this refuses exactly what `lower` would: a record that breaks
+            # the contract, or sits in the wrong file, is unreadable there (state 1) whatever number it carries.
+            target = kf.root_path if req.scope == "root" else kf.engine_path
+            cur, unreadable = kf._read_one(target)
+            if cur is None or unreadable or cur <= req.lower_to:
+                raise ApiError(409, "KILL_NOT_LOWER")
+        # The code is spent, and a chain row says so, in ONE transaction committed BEFORE the kill file is touched:
+        # the same code can never clear twice, and nothing is cleared while the chain cannot record it.
+        if not _consume_step_up(s, counter, now):
+            s.rollback()
+            raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, None)
+        audit.append(
+            s,
+            now=now,
+            actor=owner.actor,
+            action="step_up_used",
+            payload={"for": "kill_clear", "lower_to": req.lower_to},
+            scope=req.scope,
+            engine=req.engine,
+        )
+        s.commit()
+    except audit.AuditError as e:  # a refusal or the use could not be recorded: the kill stays, the code is unspent
+        s.rollback()
+        log_event("control", outcome="kill_clear_not_recorded", level=logging.ERROR)
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    except SQLAlchemyError as e:  # no database, no step-up: the kill stays
+        s.rollback()
+        log_event("control", outcome="step_up_unavailable", action="kill_clear", level=logging.ERROR)
+        raise ApiError(503, "STEP_UP_UNAVAILABLE") from e
     try:
         if req.lower_to is not None:  # core's `lower`: clear and the lower kill in one rename, both recorded
             cleared, lowered = kf.lower(KillState(req.lower_to), req.scope, owner.actor, req.reason_code, now)
         else:
             cleared, lowered = kf.clear(req.scope, owner.actor, req.reason_code, now), None
     except KillError as e:
-        code = e.codes[0]
-        raise ApiError(409 if code == "KILL_NOT_LOWER" else (422 if "REASON" in code else 500), code) from e
+        code_ = e.codes[0]
+        log_event("control", outcome="kill_clear_failed", code=code_, level=logging.ERROR)  # the code was spent
+        raise ApiError(409 if code_ == "KILL_NOT_LOWER" else (422 if "REASON" in code_ else 500), code_) from e
     entry = _record_kill(state, s, owner, "kill_clear", cleared, now)
     if lowered is not None:
         _record_kill(state, s, owner, "kill", lowered, now)

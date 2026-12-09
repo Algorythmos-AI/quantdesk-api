@@ -17,11 +17,13 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
 | `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
 | `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
-| `POST /control/disarm`, `/control/kill`, `/control/kill_clear` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. `kill_clear` needs a reason code. |
+| `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. |
+| `POST /control/kill_clear` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Removes a kill file (or lowers it with `lower_to`), then the audit row. Needs a reason code. |
 | `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
 | `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. |
-| `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. |
-| `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. |
+| `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. One database poll a second serves every connected client (none while nobody is connected); a `: keep-alive` comment after 15 s without an event. The caller's authorization is asked again every 30 s while the stream is open: the stream ends when a machine key is removed, its secret replaced or its scope no longer lists `sse`, or when the owner's token has expired; the client reconnects and is answered like any new request. A keep-alive is sent only while the poll is completing: the stream ends when a poll fails or none has completed for 10 s (each read has a 5 s statement timeout on Postgres), and at shutdown. A client resuming from far back is sent at most 100 rows of each kind per second. |
+| `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. `now` is the api's own clock when it answered (microseconds); each reporting service has `clock_skew_s`, receipt time minus the time the service stamped on its heartbeat (transit plus clock difference; negative when the sender's clock is ahead). |
+| `GET /metrics` | machine key (`metrics`) only | In-process counters as JSON, see "Request ids and metrics". The owner's token is not accepted here. |
 | `GET /snapshot/{engine}` (each engine row also carries `account: {gross_usd, broker_position_count}` from its snapshot, null when not sent), `/orders`, `/positions`, `/audit`, `/audit/verify`, `/tca`, `/drift`, `/attribution`, `/replay`, `/gates`, `/trades?since&engine` | machine key (the same-named read) or owner | `/tca`, `/drift`, `/attribution`, `/replay` (replay_parity) and `/gates` serve stored research reports (quantdesk-research's `report.schema.json`, vendored in `src/quantdesk_api/schemas/`; gates use an api-local schema). `/trades` is derived from order events: an intent's `-e` fills against its `-p/-x/-f` fills, realised dollars and R from the intent's `risk.max_loss_usd`, which the gateway must send as the intent JSON in the `intent_received` event's `raw`; trades without it are counted in `unpriced`, open ones in `open`. Leases are not here: execution's own Postgres table is authoritative. |
 | `GET /readiness` | machine key (`readiness`) or owner | The owner-maintained `/data/config/readiness.json` (`QD_API_READINESS`), checked against core's `readiness@1` and the denylist on every read. Absent: 404 `NO_READINESS`. Unreadable, too big or not fitting the contract: 503 `READINESS_INVALID` (never served in part). The owner edits the file on the host; nothing in the api writes it. |
 | `GET /calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` | machine key (`calendar`) or owner | market-data's `GET /calendar?start&end` relayed over `qd-internal` (`QD_API_CALENDAR_URL`, default `http://market-data:8081/calendar`; plain http, no credential, no proxy), as core's `calendar@1`: every date in the range, a closed day with `open`/`close` null. Defaults: today in New York, 14 days on; at most 400 days. market-data's 503 is passed through with its codes (`CALENDAR_UNAVAILABLE` with `CALENDAR_NO_SOURCE`, `CALENDAR_NOT_COVERED`, ...); no answer or an answer that does not fit is 503 `CALENDAR_UNAVAILABLE`. Nothing is guessed. |
@@ -49,6 +51,23 @@ arming is refused when the audit row cannot be written. `issued_at` and `actor` 
 emergency exits and need the Access identity only; a kill takes effect even if the audit chain is down (it is then spooled to
 `/data/control-fallback.jsonl` and logged).
 
+**Which owner actions need the step-up code:**
+
+| Action | `x-qd-step-up` |
+|---|---|
+| `arm` | required |
+| `kill_clear` (with or without `lower_to`) | required |
+| `kill`, `disarm`, `close_delivery` | not needed |
+
+**Clearing a kill** uses the same code, counter and lockout as arming: one code does one thing, so after a clear the next arm (or
+clear) needs the next 30-second code. The step-up answers are the same as for arming: 403 `STEP_UP_REFUSED` (`STEP_UP_MISSING`,
+`STEP_UP_INVALID`, `STEP_UP_REUSED`), 429 `STEP_UP_LOCKED`, 503 `STEP_UP_UNAVAILABLE`. The code is spent, with a `step_up_used`
+row in the audit chain, before the kill file is touched; if that row (or a refusal's row) cannot be written the answer is 503
+`AUDIT_UNAVAILABLE` and nothing is cleared. A request refused for its content before that point (unknown engine; a `lower_to`
+that is not lower, or on a kill file that cannot be read or is not a valid record for its place) does not spend the code; a failure while changing the file afterwards
+(409 or 500 from the kill folder) does. The step-up state and the chain live in the database, so a kill cannot be cleared while
+the database is down; setting one always can.
+
 ## Reading `close_delivery` requests (for execution)
 
 `GET /control/state` carries `close_deliveries`: the owner's requests of the last 24 hours (newest 50), oldest first:
@@ -60,6 +79,37 @@ emergency exits and need the Access identity only; a kill takes effect even if t
 `seq` is the audit chain's row number and only grows: remember the highest one acted on and act on each request once. The same record
 is in `/audit` as `payload.record` (`schema: quantdesk-api/close_delivery@1`). This record type is api-local (core's control contract
 has no such variant).
+
+## Request ids and metrics
+
+Every response carries `x-qd-request-id`. A caller may send its own (8 to 64 characters of `A-Z a-z 0-9 . _ -`) and gets it
+back; anything else is replaced by a new 32-hex id. Every log line written while a request is served has the same value in
+`request_id`, so one id follows a call from its sender through this api's logs.
+
+`GET /metrics` (a machine key whose scope lists the read `metrics`) answers `quantdesk-api/metrics@1`:
+
+```json
+{"schema": "quantdesk-api/metrics@1", "now": "...", "started_at": "...", "uptime_s": 0.0,
+ "requests": [{"method": "GET", "route": "/snapshot/{engine}", "status": 200, "count": 3}],
+ "latency_ms": {"buckets": [5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000],
+                "routes": [{"method": "GET", "route": "/orders", "count": 3, "sum_ms": 12.4, "counts": [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]}]},
+ "sse": {"subscribers": 0, "polling": false, "polls": 0},
+ "db_pool": {"size": 5, "checked_out": 1, "checked_in": 0, "overflow": -4},
+ "heartbeats": [{"service": "execution", "age_s": 12.5, "received_at": "...", "clock_skew_s": 0.2}],
+ "snapshots": [{"engine": "gap_hunter", "account_ref": "live-main", "age_s": 12.5, "received_at": "..."}]}
+```
+
+- Counters live in memory and start at zero with the process (`started_at`). `route` is the route's template, or `unmatched`;
+  no path, query, key id or header is ever a label.
+- `counts[i]` is the number of requests that took at most `buckets[i]` ms and more than the bucket before; the last entry is
+  those over the top bucket (not cumulative). `/sse` is counted in `requests` and not timed.
+- `db_pool` is SQLAlchemy's pool as it reports itself (`overflow` is negative until the pool has opened `size` connections).
+- `heartbeats` is one row per service that has reported; `snapshots` one row per engine and account in the newest snapshot
+  that listed it. Ages are measured on the api's clock from receipt.
+- Nothing is sent anywhere: no agent, no exporter, no outbound call.
+
+Adding the read to a key: `metrics` is a read name this version introduces. A scopes file that names a read the running api
+does not know is refused whole, so add `metrics` to `scopes.json` only once this version is the one running.
 
 ## Journals
 
@@ -98,13 +148,13 @@ make bootstrap   # hash-locked dev set into ../.venv, then quantdesk-core from .
 make ci          # ruff, mypy --strict, pytest (SQLite layer, network blocked), contract lock, no test doubles
 make test-pg     # the same tests on Postgres 16 in a container (needs Docker; CI job test-postgres)
 make docker      # exports core at CORE_SHA into .core/ (git archive) and builds offline with --build-context core=.core
-python -m quantdesk_api [serve|migrate|anchor|digest|jwks]
+python -m quantdesk_api [serve|migrate|anchor|digest|jwks|downgrade <revision>]
 ```
 
 ## Deploy
 
 CI publishes `ghcr.io/algorythmos-ai/quantdesk-api` on `integration` and `main` (digest in the job summary); the host pulls it
-by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first. `jobs.yaml` holds the three scheduled
+by digest through `qd-deploy api <digest>`. `serve` runs the migrations to head first; an image does not start against a database that is ahead of its own newest revision: every command stops with `DB_AHEAD_OF_IMAGE`. Going back across a migration therefore means stepping the schema down first, with the newer image and the api stopped: `python -m quantdesk_api downgrade <revision>`. It reads only the database settings and its password secret, not the policy file or the contracts. Exit 0: done, or already there. Exit 2: refused, with the reason on stderr, and nothing changed. Exit 1: the database could not be reached or the step failed (`DB_ERROR`, `DB_NOT_CONFIGURED`, `DB_PASSWORD_MISSING`), rolled back with its transaction; on Postgres the step waits at most 10 s for its table lock. Any non-zero exit means: do not swap the image. It refuses an unknown revision, one not behind the database, a database ahead of the image, and any step whose migration does not set `down_keeps_data = True`, so a rollback never drops rows. Every migration must set that flag (a test checks); today only `0003` (the `order_events (event, ts)` index) can be stepped down, to `0002`. The images released before this command cannot step down; the newer image always does it. `jobs.yaml` holds the three scheduled
 jobs (compose service `job`, project `qd-platform`): the audit anchor at 16:50 New York, the health digest at 07:00, and `jwks-refresh` (`python -m quantdesk_api jwks`, hourly at :07), which re-fetches the Access JWKS from `access.jwks_url` through `QD_PROXY_URL`, keeps the last good file on any failure and exits non-zero when it could not refresh. The anchor verifies the whole
 chain, records its head, appends it to `/data/audit-anchors.jsonl` (a core hash-chained file the host's anchor job can carry
 off the host) and checks that the previous anchor still holds; a break pages at priority 5 and exits non-zero.
@@ -113,9 +163,10 @@ off the host) and checks that the previous anchor still holds; a break pages at 
 
 `integration` is the default branch: branch from `origin/integration`, open the PR into `integration`, let the `ci` checks
 (`test`, `test-postgres`, `image`) pass, squash-merge. `main` is the release branch: it takes only a release PR from
-`integration`, merged by the owner with a merge commit, never squashed. No release has been cut yet (`main` holds the initial
-commit). The host deploys by image digest from the integration `ci` run, so `main` does not change what runs; the first release
-waits on the `qd-deploy-notify` decision in quantdesk-infra (it compares the host against the `:main` tag).
+`integration`, merged by the owner with a merge commit, never squashed. The first release PR (#7, 2026-12-06) was merged as `97e2175`,
+and the host has run its image since 2026-12-06 (quantdesk-infra `docs/runbooks/p2-record.md`, step 3e). The host
+deploys by image digest, so `main` does not change what runs until the owner runs `qd-deploy`; quantdesk-infra's
+`qd-deploy-notify` (weekdays 17:15 New York) pages when `main`'s image was built after the one the host runs.
 
 ## What it never does
 

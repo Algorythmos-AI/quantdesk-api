@@ -202,7 +202,7 @@ def test_a_failed_poll_ends_every_stream_and_the_next_client_starts_a_new_poller
         return outs, again
 
     outs, again = asyncio.run(go())
-    assert all(o == [HELLO.format("o0;s0")] for o in outs) and ids(again) == ["o1;s0"]
+    assert all(o == [HELLO.format("o0;s0"), sse.UNAVAILABLE] for o in outs) and ids(again) == ["o1;s0"]
 
 
 def test_a_poll_that_hangs_ends_the_streams_instead_of_leaving_them_on_keep_alives(
@@ -239,8 +239,36 @@ def test_a_poll_that_hangs_ends_the_streams_instead_of_leaving_them_on_keep_aliv
             release.set()
 
     outs, late = asyncio.run(go())
-    assert all(o[0] == HELLO.format("o0;s0") and not events(o) for o in outs)
-    assert late == []
+    # Each ends with the outage frame: the browser waits 10 s instead of reconnecting into the same hung read.
+    assert all(o[0] == HELLO.format("o0;s0") and not events(o) and o[-1] == sse.UNAVAILABLE for o in outs)
+    assert late == [sse.UNAVAILABLE]
+
+
+def test_a_first_read_that_hangs_ends_the_waiting_client_at_the_stale_limit(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The poller's first read fixes where every client starts; a client waits for it no longer than `stale_s`."""
+    real = sse._head
+    release = threading.Event()
+
+    def stuck(state: Any) -> Any:
+        release.wait(10)
+        return real(state)
+
+    monkeypatch.setattr(sse, "_head", stuck)
+
+    async def go() -> tuple[list[str], int]:
+        hub = sse.Hub(world.state, poll_s=0.005)
+        hub.stale_s = 0.1
+        got: list[str] = []
+        try:
+            await asyncio.wait_for(collect(hub.stream(None, until(hub, lambda: False)), got), timeout=2.0)
+            return got, hub.subscribers
+        finally:
+            release.set()
+
+    got, subs = asyncio.run(go())
+    assert got == [sse.UNAVAILABLE] and subs == 0
 
 
 def test_reads_are_bounded_by_a_statement_timeout_on_postgres(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -277,7 +305,7 @@ def test_streams_end_on_a_failed_poll_even_when_its_log_line_cannot_be_written(
         assert hub.subscribers == 0 and not hub.polling
         return outs
 
-    assert all(o == [HELLO.format("o0;s0")] for o in asyncio.run(go()))
+    assert all(o == [HELLO.format("o0;s0"), sse.UNAVAILABLE] for o in asyncio.run(go()))
 
 
 def test_a_client_far_behind_catches_up_at_the_pollers_pace(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -317,7 +345,7 @@ def test_closing_the_hub_stops_the_poller_and_ends_every_stream(world: World) ->
         assert hub.subscribers == 0 and not hub.polling
         return outs
 
-    assert all(o == [HELLO.format("o0;s0")] for o in asyncio.run(go()))
+    assert all(o == [HELLO.format("o0;s0"), sse.UNAVAILABLE] for o in asyncio.run(go()))
 
 
 def test_app_shutdown_closes_the_hub(world: World) -> None:
@@ -334,7 +362,7 @@ def test_app_shutdown_closes_the_hub(world: World) -> None:
         assert hub.subscribers == 0 and not hub.polling
         return out
 
-    assert asyncio.run(go()) == [HELLO.format("o0;s0")]
+    assert asyncio.run(go()) == [HELLO.format("o0;s0"), sse.UNAVAILABLE]
 
 
 def test_a_stream_ends_when_its_caller_is_no_longer_authorized(world: World) -> None:

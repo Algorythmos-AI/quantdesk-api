@@ -9,7 +9,7 @@ import re
 from typing import Any, Final
 
 from quantdesk_core.ids import CLIENT_ORDER_ID_RE
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, desk
@@ -182,7 +182,14 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
     q = select(OrderEvent.intent_id).where(OrderEvent.event.in_(FILLS), OrderEvent.ts >= since)
     if engine:
         q = q.where(OrderEvent.engine == engine)
-    filled = q.distinct().limit(MAX_TRADES * 4).subquery("filled")  # the (event, ts) index finds these
+    # The intents whose newest fill is newest (fill time, then arrival): past the cap, those with the oldest fills are
+    # left out, never an arbitrary set, and the list below is sorted by the same time.
+    filled = (
+        q.group_by(OrderEvent.intent_id)
+        .order_by(func.max(OrderEvent.ts).desc(), func.max(OrderEvent.id).desc())
+        .limit(MAX_TRADES * 4)
+        .subquery("filled")
+    )
     # One statement for every event of those intents (the intent index joins them), in intent then arrival order.
     by_intent: dict[str, list[OrderEvent]] = {}
     for ev in s.execute(

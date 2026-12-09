@@ -19,6 +19,12 @@ A keep-alive means "the poller is reading and there is nothing new", never less.
 so does a poll that has not completed for `stale_s` (a read that hangs), and on Postgres each read is bounded by a
 statement timeout so that a hung read becomes a failed one. Clients reconnect and resume. A stream also ends when its
 caller's authorization no longer holds (`authorized`, asked every `recheck_s`), and when the app shuts down (`close`).
+
+A stream that ends because it cannot be served (a failed or stale poll, a poller that is busy or does not start, the
+hub closed) sends `UNAVAILABLE` last. At a real shutdown uvicorn cancels open streams before the lifespan closes the
+hub, so those end without it. The frame is `retry: 10000` and `event: unavailable`, so a client waits 10 s before it
+reconnects instead of reconnecting at once into the same failure. `retry` stays in force for that connection's later
+reconnects too. An event without `id:` does not change the client's Last-Event-ID, so the resume cursor holds.
 """
 
 from __future__ import annotations
@@ -47,6 +53,10 @@ PER_POLL: Final = 100
 QUEUE_BATCHES: Final = 64  # batches a client may have waiting before it reads the database itself instead
 STALE_S: Final = 10.0  # no completed poll for this long: the streams end instead of sending keep-alives
 READ_TIMEOUT_MS = 5000  # Postgres statement timeout of every read made here (under STALE_S, so it is what ends a hang)
+# Sent last on a stream that ends because it cannot be served (module docstring). The same bytes as the console's own
+# outage reply (quantdesk-console src/app/api/stream/route.ts). The console relays only the event types it knows
+# (src/lib/stream-relay.ts), so it sends its own copy of this frame when it reads it; the api's text is never relayed.
+UNAVAILABLE: Final = "retry: 10000\nevent: unavailable\ndata: {}\n\n"
 
 Row = tuple[str, int, dict[str, Any]]  # (kind, row id, document)
 
@@ -213,7 +223,12 @@ class Hub:
             # A context of its own: the poller outlives the request that happened to start it.
             self._task = loop.create_task(self._run(self._ready), context=contextvars.Context())
         try:
-            await self._ready.wait()  # the poller's start position is fixed before this client fixes its own
+            # The poller's start position is fixed before this client fixes its own. Its first read is bounded like
+            # any other poll, by `stale_s`; with the wait for a busy poller above, a client waits at most twice that.
+            await asyncio.wait_for(self._ready.wait(), timeout=self.stale_s)
+        except TimeoutError:
+            self._unsubscribe(sub)
+            return None
         except BaseException:
             self._unsubscribe(sub)
             raise
@@ -240,6 +255,7 @@ class Hub:
         sub = await self._subscribe()
         if sub is None:
             log_event("sse", outcome="poller_busy", level=logging.ERROR)
+            yield UNAVAILABLE
             return
         try:
             cur: Cursor = start if start is not None else await to_thread.run_sync(_head, self.state)
@@ -255,10 +271,12 @@ class Hub:
                         log_event("sse", outcome="authorization_ended")
                         return
                 if sub.closed:
+                    yield UNAVAILABLE  # the poll failed (or the app is stopping): reconnect later, not at once
                     return
                 if loop.time() - self._polled_at > self.stale_s:
                     log_event("sse", outcome="poll_stale", level=logging.ERROR)
-                    return  # a keep-alive now would say "nothing new" with nothing behind it
+                    yield UNAVAILABLE  # a keep-alive now would say "nothing new" with nothing behind it
+                    return
                 rows: list[Row] = []
                 if behind or sub.lagged:
                     if full:

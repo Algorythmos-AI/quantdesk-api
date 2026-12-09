@@ -62,3 +62,27 @@ def test_the_digest_exits_zero_and_pings_success_so_a_degraded_desk_pages_once(
     assert hc.pings == [(jobs.SLUG_DIGEST, "", alerts.sent[0][1])], "a /fail ping would page a third time"
     if status != "ok":
         assert "execution" in alerts.sent[0][1]
+
+
+def test_the_digest_names_each_service_and_its_code_and_survives_the_page_scrubber(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """12-09: the page read "2 not ok (execution, market-(sym))". The scrubber takes a short lower-case word before
+    ")" for a ticker, so "data)" became "(sym))"; and the page did not say why each service was not ok."""
+    from quantdesk_core.sanitise import scrub
+
+    report = {
+        "status": "down",
+        "services": [
+            {"service": "execution", "status": "down", "code": "NEVER_REPORTED"},
+            {"service": "market-data", "status": "degraded", "code": "TAPE_ROWS_DROPPED"},
+            {"service": "gap-hunter", "status": "degraded", "code": None},
+        ],
+        "api": {"checks": [{"name": "database", "status": "ok"}]},
+    }
+    monkeypatch.setattr(health, "aggregate", lambda _state, _s: report)
+    alerts = _Alerts()
+    jobs.run_digest(_State(), alerts, None)  # type: ignore[arg-type]
+    body = alerts.sent[0][1]
+    assert "execution NEVER_REPORTED, market-data TAPE_ROWS_DROPPED, gap-hunter degraded" in body
+    assert scrub(body) == body, "the page must read the same after core's scrubber"

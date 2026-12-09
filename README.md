@@ -22,7 +22,7 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
 | `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. |
 | `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. One database poll a second serves every connected client (none while nobody is connected); a `: keep-alive` comment after 15 s without an event. The caller's authorization is asked again every 30 s while the stream is open: the stream ends when a machine key is removed, its secret replaced or its scope no longer lists `sse`, or when the owner's token has expired; the client reconnects and is answered like any new request. A keep-alive is sent only while the poll is completing: the stream ends when a poll fails or none has completed for 10 s (each read has a 5 s statement timeout on Postgres), and at shutdown. A client resuming from far back is sent at most 100 rows of each kind per second. |
-| `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. `now` is the api's own clock when it answered (microseconds); each reporting service has `clock_skew_s`, receipt time minus the time the service stamped on its heartbeat (transit plus clock difference; negative when the sender's clock is ahead), and `clock_skew_warn`, true when that is over `clock_skew_warn_s` (0.5) either way; see "Clock skew". |
+| `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. `now` is the api's own clock when it answered (microseconds); each reporting service has `clock_skew_s`, receipt time minus the time the service stamped on its heartbeat (transit plus clock difference; negative when the sender's clock is ahead), and `clock_skew_warn`, true when the sender is ahead by over `clock_skew_warn_s` (0.5) or behind by over `clock_skew_warn_behind_s` (10), never on a `down` service; both keys are absent for a service that never reported; see "Clock skew". |
 | `GET /metrics` | machine key (`metrics`) only | In-process counters as JSON, see "Request ids and metrics". The owner's token is not accepted here. |
 | `GET /snapshot/{engine}` (each engine row also carries `account: {gross_usd, broker_position_count}` from its snapshot, null when not sent), `/orders`, `/positions`, `/audit`, `/audit/verify`, `/tca`, `/drift`, `/attribution`, `/replay`, `/gates`, `/trades?since&engine` | machine key (the same-named read) or owner | `/tca`, `/drift`, `/attribution`, `/replay` (replay_parity) and `/gates` serve stored research reports (quantdesk-research's `report.schema.json`, vendored in `src/quantdesk_api/schemas/`; gates use an api-local schema). `/trades` is derived from order events: an intent's `-e` fills against its `-p/-x/-f` fills, realised dollars and R from the intent's `risk.max_loss_usd`, which the gateway must send as the intent JSON in the `intent_received` event's `raw`; trades without it are counted in `unpriced`, open ones in `open`. Leases are not here: execution's own Postgres table is authoritative. |
 | `GET /readiness` | machine key (`readiness`) or owner | The owner-maintained `/data/config/readiness.json` (`QD_API_READINESS`), checked against core's `readiness@1` and the denylist on every read. Absent: 404 `NO_READINESS`. Unreadable, too big or not fitting the contract: 503 `READINESS_INVALID` (never served in part). The owner edits the file on the host; nothing in the api writes it. |
@@ -113,9 +113,10 @@ does not know is refused whole, so add `metrics` to `scopes.json` only once this
 
 ## Clock skew
 
-`GET /health` answers `now` (this api's clock, to the microsecond), `clock_skew_warn_s` (0.5) and, per service that has
-reported, `clock_skew_s` and `clock_skew_warn`. The skew is the api's receipt time of the newest heartbeat (taken after the
-signature, JSON and contract checks) minus the `ts` the service stamped when it built that heartbeat, rounded to the
+`GET /health` answers `now` (this api's clock, to the microsecond), `clock_skew_warn_s` (0.5), `clock_skew_warn_behind_s`
+(10) and, per service that has reported, `clock_skew_s` and `clock_skew_warn`. Both per-service keys are optional: a service
+that never reported (`NEVER_REPORTED`) has neither. The skew is the api's receipt time of the newest heartbeat (taken after
+the signature, JSON and contract checks) minus the `ts` the service stamped when it built that heartbeat, rounded to the
 millisecond. Nothing is subtracted or averaged, so it measures the clock difference plus a delay d >= 0: the rest of
 the sender's tick, its retries (core's publisher waits 2 s, then 4 s), the network and the api's checks.
 
@@ -124,8 +125,19 @@ the sender's tick, its retries (core's publisher waits 2 s, then 4 s), the netwo
   prove the clocks agree to better than d.
 - It is the newest stored heartbeat's value, as old as `age_s`.
 - A sender more than 60 s ahead is refused at ingest (#723) and goes `STALE`, so no skew below -60 s is shown.
-- `clock_skew_warn` is a flag for the console and never changes a status. One slow or retried send can raise it for a
-  beat; a clock that is off raises it on every beat. The same `clock_skew_s` is in `/metrics` `heartbeats`.
+- `clock_skew_warn` is a flag for the console and never changes a status. The api keeps only the newest heartbeat per
+  service, so there is no window of beats to take a minimum over; the bounds are asymmetric instead, because d only adds:
+  - ahead: true when `clock_skew_s` is below `-clock_skew_warn_s` (-0.5 s). No delay makes a reading negative, so the
+    sender's clock is ahead by at least that much. Exactly -0.5 is not flagged.
+  - behind: true when `clock_skew_s` is over `clock_skew_warn_behind_s` (10 s). Retries are invisible to the api (a re-send
+    carries the same `ts`; the signed `x-qd-timestamp` of each try would show them, at the cost of a stored column), so the bound sits over core's 2 s + 4 s retry waits plus a few seconds of transit and the
+    sender's tick (execution posts its snapshot first, on a 3 s timeout). Exactly 10 s is not flagged. The trade-off: a
+    sender behind by 0.5 s to 10 s is not flagged, and a send whose attempts each hang to a timeout before retrying can
+    still raise it for one beat. A clock that is off raises it on every beat.
+  - false whenever the service's `status` is `down` (`STALE`, `CONTRACT_MISMATCH`, or a heartbeat that says it is down):
+    the beat is no longer current, or the service is already shown as down. `clock_skew_s` is still shown, like
+    `version` and `checks`.
+- The same `clock_skew_s` is in `/metrics` `heartbeats`.
 
 ## Journals
 

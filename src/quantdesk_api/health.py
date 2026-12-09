@@ -20,9 +20,23 @@ a sender whose clock is behind reads high by d, one whose clock is ahead reads c
 millisecond, and it is the newest stored heartbeat's, so it is as old as `age_s`. A sender more than `SERVICE_AHEAD`
 (60 s) ahead is refused at ingest and goes STALE instead of showing a skew.
 
-`clock_skew_warn` is true when `|clock_skew_s|` is over `CLOCK_SKEW_WARN_S` (0.5 s, the answer's `clock_skew_warn_s`). It
-is a flag for a reader to show and never changes a status: one slow or retried send can raise it for a beat; a clock
-that is off raises it beat after beat.
+`clock_skew_warn` is a flag for a reader to show and never changes a status. The api keeps only the newest heartbeat of a
+service (`health_beats` is keyed on the service and ingest overwrites the row), so there is no window of beats to take a
+minimum over, and the bounds are asymmetric instead, because d only ever adds:
+
+- ahead: `clock_skew_s < -CLOCK_SKEW_WARN_S` (0.5 s, the answer's `clock_skew_warn_s`). A negative reading means the
+  sender stamped a time later than the api's, which no delay can cause; the sender's clock is ahead by at least
+  `-clock_skew_s`. This side is tight.
+- behind: `clock_skew_s > CLOCK_SKEW_BEHIND_WARN_S` (10 s, the answer's `clock_skew_warn_behind_s`). Retries are invisible
+  here: the heartbeat's `ts` is fixed when the document is built and a re-send carries the same document. The bound
+  covers core's publisher's 2 s + 4 s backoff after fast failures and a few seconds of transit and the sender's tick
+  (execution posts its snapshot first, on a 3 s client timeout). The trade-off: a sender whose clock is behind by
+  0.5 s to 10 s is not flagged, and a send whose attempts each hang to a timeout before retrying can still raise the flag
+  for one beat. A clock that is off raises it beat after beat.
+
+The flag is false whenever the service's status is `down` (STALE, CONTRACT_MISMATCH, or a heartbeat that says so): the
+skew of a beat that is no longer current, or of a service already shown as down, is not a live warning. `clock_skew_s`
+itself is still shown, like `version` and `checks`. A service that never reported has neither key.
 """
 
 from __future__ import annotations
@@ -46,7 +60,13 @@ from quantdesk_api.timeutil import iso_utc
 RANK: Final = {"ok": 0, "degraded": 1, "down": 2}
 AUDIT_TAIL: Final = 100
 AUDIT_TTL_S: Final = 5.0
-CLOCK_SKEW_WARN_S: Final = 0.5  # the console's warning line; a flag only, never a status
+CLOCK_SKEW_WARN_S: Final = 0.5  # the sender's clock ahead by more than this: a flag only, never a status
+CLOCK_SKEW_BEHIND_WARN_S: Final = 10.0  # behind by more than this: over core's 2 s + 4 s retry waits and transit
+
+
+def _skew_warn(skew: float, status: str) -> bool:
+    """Ahead past 0.5 s, or behind past what delay and retries explain; never on a service shown as down."""
+    return status != "down" and (skew < -CLOCK_SKEW_WARN_S or skew > CLOCK_SKEW_BEHIND_WARN_S)
 
 
 def _worst(statuses: list[str]) -> str:
@@ -145,7 +165,7 @@ def aggregate(state: AppState, s: Session) -> dict[str, Any]:
                 "version": b.version,
                 "reported_at": iso_utc(b.ts),
                 "clock_skew_s": skew,
-                "clock_skew_warn": abs(skew) > CLOCK_SKEW_WARN_S,
+                "clock_skew_warn": _skew_warn(skew, status),
                 "checks": [{k: c[k] for k in ("name", "status", "code")} for c in b.doc.get("checks", [])],
             }
         )
@@ -157,6 +177,7 @@ def aggregate(state: AppState, s: Session) -> dict[str, Any]:
             now
         ),  # this api's own clock when it answered, to the microsecond: what a reader measures skew against
         "clock_skew_warn_s": CLOCK_SKEW_WARN_S,
+        "clock_skew_warn_behind_s": CLOCK_SKEW_BEHIND_WARN_S,
         "status": _worst([x["status"] for x in services] + [api_status]),
         "api": {"status": api_status, "contracts_sha256": state.contracts_digest, "checks": api},
         "services": services,

@@ -47,6 +47,10 @@ PER_POLL: Final = 100
 QUEUE_BATCHES: Final = 64  # batches a client may have waiting before it reads the database itself instead
 STALE_S: Final = 10.0  # no completed poll for this long: the streams end instead of sending keep-alives
 READ_TIMEOUT_MS = 5000  # Postgres statement timeout of every read made here (under STALE_S, so it is what ends a hang)
+# Sent before a stream ends because it cannot be served (the poller is busy, starting or stale): the console's own
+# outage frame (quantdesk-console src/app/api/stream/route.ts), so the browser shows "paused" and waits 10 s, instead
+# of reconnecting at once into the same hung read.
+UNAVAILABLE: Final = "retry: 10000\nevent: unavailable\ndata: {}\n\n"
 
 Row = tuple[str, int, dict[str, Any]]  # (kind, row id, document)
 
@@ -213,7 +217,12 @@ class Hub:
             # A context of its own: the poller outlives the request that happened to start it.
             self._task = loop.create_task(self._run(self._ready), context=contextvars.Context())
         try:
-            await self._ready.wait()  # the poller's start position is fixed before this client fixes its own
+            # The poller's start position is fixed before this client fixes its own. Its first read is bounded like
+            # any other: a client never waits longer than a stale poll would be allowed to last.
+            await asyncio.wait_for(self._ready.wait(), timeout=self.stale_s)
+        except TimeoutError:
+            self._unsubscribe(sub)
+            return None
         except BaseException:
             self._unsubscribe(sub)
             raise
@@ -240,6 +249,7 @@ class Hub:
         sub = await self._subscribe()
         if sub is None:
             log_event("sse", outcome="poller_busy", level=logging.ERROR)
+            yield UNAVAILABLE
             return
         try:
             cur: Cursor = start if start is not None else await to_thread.run_sync(_head, self.state)
@@ -258,7 +268,8 @@ class Hub:
                     return
                 if loop.time() - self._polled_at > self.stale_s:
                     log_event("sse", outcome="poll_stale", level=logging.ERROR)
-                    return  # a keep-alive now would say "nothing new" with nothing behind it
+                    yield UNAVAILABLE  # a keep-alive now would say "nothing new" with nothing behind it
+                    return
                 rows: list[Row] = []
                 if behind or sub.lagged:
                     if full:

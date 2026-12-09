@@ -7,7 +7,9 @@ import datetime as dt
 import json
 from typing import Any
 
-from quantdesk_api import sse
+import pytest
+
+from quantdesk_api import reads, sse
 from quantdesk_api.timeutil import order_instant
 from tests.conftest import (
     NOW,
@@ -260,7 +262,13 @@ def test_sse_route_needs_auth(world: World) -> None:
 
 
 def _trade_events(
-    world: World, n: int, side: str = "buy", entry: float = 10.0, exit_: float = 11.0, closing: str = "x"
+    world: World,
+    n: int,
+    side: str = "buy",
+    entry: float = 10.0,
+    exit_: float = 11.0,
+    closing: str = "x",
+    ts: str | None = None,
 ) -> str:
     intent = f"qd-gap_hunter-20261201-{n:016x}"
     raw = json.dumps(
@@ -273,6 +281,8 @@ def _trade_events(
     ]
     for i, e in enumerate(ev):
         e["seq"] = n * 10 + i
+        if ts is not None:
+            e["ts"] = ts
     assert world.post("/ingest/order_events", ev).status_code == 200
     world.clock.advance(1)
     return intent
@@ -374,6 +384,17 @@ def test_trades_take_every_event_of_an_intent_even_those_before_since_and_keep_e
     assert by[other]["realised_usd"] == -1.0 and by[other]["engine"] == "options_clone"
     one = world.get(f"/trades?since={iso(NOW - dt.timedelta(hours=1))}&engine=options_clone", "console").json()
     assert [t["intent_id"] for t in one["trades"]] == [other]
+
+
+def test_trades_past_the_cap_keep_the_intents_with_the_newest_fills(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(reads, "MAX_TRADES", 1)  # a cap of 4 intents read
+    # Oldest first, each a minute later, and the newest with the smallest id: neither id order nor insertion order
+    # passes for newest-fill order.
+    intents = [_trade_events(world, 7 - k, ts=f"2026-12-01T14:5{k}:00Z") for k in range(1, 7)]
+    got = world.get("/trades?since=2026-12-01T00:00:00Z&limit=1", "console").json()
+    assert [t["intent_id"] for t in got["trades"]] == [intents[-1]]  # the newest close, not an arbitrary one
 
 
 def test_trades_need_a_zone_and_the_read_scope(world: World) -> None:

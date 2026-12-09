@@ -239,8 +239,36 @@ def test_a_poll_that_hangs_ends_the_streams_instead_of_leaving_them_on_keep_aliv
             release.set()
 
     outs, late = asyncio.run(go())
-    assert all(o[0] == HELLO.format("o0;s0") and not events(o) for o in outs)
-    assert late == []
+    # Each ends with the outage frame: the browser waits 10 s instead of reconnecting into the same hung read.
+    assert all(o[0] == HELLO.format("o0;s0") and not events(o) and o[-1] == sse.UNAVAILABLE for o in outs)
+    assert late == [sse.UNAVAILABLE]
+
+
+def test_a_first_read_that_hangs_ends_the_waiting_client_at_the_stale_limit(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The poller's first read fixes where every client starts; a client waits for it no longer than `stale_s`."""
+    real = sse._head
+    release = threading.Event()
+
+    def stuck(state: Any) -> Any:
+        release.wait(10)
+        return real(state)
+
+    monkeypatch.setattr(sse, "_head", stuck)
+
+    async def go() -> tuple[list[str], int]:
+        hub = sse.Hub(world.state, poll_s=0.005)
+        hub.stale_s = 0.1
+        got: list[str] = []
+        try:
+            await asyncio.wait_for(collect(hub.stream(None, until(hub, lambda: False)), got), timeout=2.0)
+            return got, hub.subscribers
+        finally:
+            release.set()
+
+    got, subs = asyncio.run(go())
+    assert got == [sse.UNAVAILABLE] and subs == 0
 
 
 def test_reads_are_bounded_by_a_statement_timeout_on_postgres(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

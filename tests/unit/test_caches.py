@@ -11,15 +11,31 @@ from typing import Any
 
 import pytest
 
-from quantdesk_api import audit, cfaccess, health, security
+from quantdesk_api import audit, cfaccess, filecache, health, security
 from quantdesk_api.filecache import FileCache
 from tests.conftest import World, options_edition
 
+_AGED: set[tuple[int, int]] = set()  # (inode, ctime) of files `age` set back and nothing changed since
+
 
 def age(path: Path, seconds: float = 60.0) -> None:
-    """Make `path` look last written `seconds` ago: a just-written file is deliberately never served from memory."""
+    """Make `path` look last written `seconds` ago: a just-written file is deliberately never served from memory.
+    `os.utime` sets the ctime to now, which the cache rightly counts as a change; the fixture below reads such a file's
+    change time as its mtime until it is written again (a write moves the ctime)."""
     t = time.time() - seconds
     os.utime(path, (t, t))
+    st = path.stat()
+    _AGED.add((st.st_ino, st.st_ctime_ns))
+
+
+@pytest.fixture(autouse=True)
+def _aged_files_count_as_settled(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = filecache._changed_ns
+
+    def changed(st: os.stat_result) -> int:
+        return st.st_mtime_ns if (st.st_ino, st.st_ctime_ns) in _AGED else real(st)
+
+    monkeypatch.setattr(filecache, "_changed_ns", changed)
 
 
 def count_calls(monkeypatch: pytest.MonkeyPatch, module: Any, name: str) -> list[int]:
@@ -228,3 +244,55 @@ def test_health_shows_a_broken_chain_once_the_short_verdict_has_aged(world: Worl
     world.clock.advance(health.AUDIT_TTL_S)
     assert chain() == "down"
     assert world.get("/audit/verify", "console").json()["ok"] is False  # the full check never uses the verdict
+
+
+def test_file_cache_stores_nothing_read_while_the_file_was_unsettled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A coarse filesystem: the second write lands in the same mtime and ctime tick, so the identity cannot tell the two
+    # versions apart. Only the rule that a read made while the file was settling is never kept stops the stale copy.
+    f = tmp_path / "f.json"
+    f.write_text("1")
+    real_identity = filecache._identity
+
+    def coarse(path: Path) -> Any:
+        seen = real_identity(path)
+        return None if seen is None else ((*seen[0][:5], 0, 0), seen[1])
+
+    monkeypatch.setattr(filecache, "_identity", coarse)
+    cache = FileCache()
+    assert cache.get("a", f, f.read_text) == "1"  # read inside the settle time
+    f.write_text("2")  # same size, the same tick
+    later = time.time_ns() + 30 * 10**9
+    monkeypatch.setattr(filecache, "time", type("Clock", (), {"time_ns": staticmethod(lambda: later)}))
+    assert cache.get("a", f, f.read_text) == "2"
+
+
+def test_file_cache_counts_a_change_by_its_ctime_even_with_the_mtime_set_back(tmp_path: Path) -> None:
+    f = tmp_path / "f.json"
+    f.write_text("1")
+    old = time.time() - 60
+    os.utime(f, (old, old))  # `cp -p` / `touch -r`: an old mtime on a file changed just now
+    cache, loads = FileCache(), []
+
+    def load() -> str:
+        loads.append(1)
+        return f.read_text()
+
+    assert [cache.get("a", f, load) for _ in range(3)] == ["1"] * 3 and len(loads) == 3  # never kept while settling
+
+
+def test_file_cache_sees_an_in_place_rewrite_that_restores_the_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    f = tmp_path / "f.json"
+    f.write_text("1")
+    age(f)
+    cache = FileCache()
+    assert cache.get("a", f, f.read_text) == "1"
+    st = f.stat()
+    f.write_text("2")  # same inode and size; the old mtime put back afterwards: only the ctime moved
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    later = time.time_ns() + 30 * 10**9  # read once the rewrite has settled: only the identity can catch it now
+    monkeypatch.setattr(filecache, "time", type("Clock", (), {"time_ns": staticmethod(lambda: later)}))
+    assert cache.get("a", f, f.read_text) == "2"

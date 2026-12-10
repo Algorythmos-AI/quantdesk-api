@@ -16,7 +16,7 @@ import contextlib
 import sys
 from typing import Final
 
-from quantdesk_core import ledger
+from quantdesk_core import ledger, sanitise
 from quantdesk_core.alerts import Alerts, PageLostError
 from quantdesk_core.clock import ET
 from quantdesk_core.hc import HealthChecks
@@ -74,9 +74,15 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
 def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks | None = None) -> int:
     with state.session_factory() as s:
         report = health.aggregate(state, s)
-    # Each service with its fixed code (or its status), as "name CODE": the page then says why. No ")" right after a
+    # Each service with its fixed code (or its status), as "name code": the page then says why. No ")" right after a
     # name: core's scrubber takes a short lower-case word before ")" for a ticker ("market-data)" -> "market-(sym))").
-    bad = [f"{x['service']} {x.get('code') or x['status']}" for x in report["services"] if x["status"] != "ok"]
+    # Codes in core's page form (lower case): the scrubber takes a whole upper-case word of up to six letters for a
+    # ticker ("STALE" -> "(sym)").
+    bad = [
+        f"{x['service']} {sanitise.code(x['code']) if x.get('code') else x['status']}"
+        for x in report["services"]
+        if x["status"] != "ok"
+    ]
     api_bad = [c["name"] for c in report["api"]["checks"] if c["status"] != "ok"]
     day = state.now().astimezone(ET).date().isoformat()
     ok = report["status"] == "ok"

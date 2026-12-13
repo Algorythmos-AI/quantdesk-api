@@ -6,6 +6,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+from datetime import datetime
 from typing import Any, Final
 
 from quantdesk_core.ids import CLIENT_ORDER_ID_RE
@@ -64,6 +65,12 @@ def edition(s: Session, day: str, kind: str) -> dict[str, Any]:
     return {"kind": kind, "session": day, "edition": body}
 
 
+def _age_s(now: datetime, r: SnapshotEngine) -> float:
+    """As old as the older of when the state was true and when it arrived: a late snapshot (a backlog flush, a retry
+    after an outage) is never shown as current, and neither is one whose as_of runs ahead of our clock."""
+    return (now - min(r.as_of, r.received_at)).total_seconds()
+
+
 def snapshot_of(state: AppState, s: Session, engine: str) -> dict[str, Any]:
     now = state.now()
     rows = list(s.execute(select(SnapshotEngine).where(SnapshotEngine.engine == engine)).scalars())
@@ -71,7 +78,7 @@ def snapshot_of(state: AppState, s: Session, engine: str) -> dict[str, Any]:
         raise ApiError(404, "NO_SNAPSHOT")
     out = []
     for r in rows:
-        age = (now - r.received_at).total_seconds()
+        age = _age_s(now, r)
         out.append(
             {
                 "account_ref": r.account_ref,
@@ -110,7 +117,7 @@ def positions(state: AppState, s: Session) -> dict[str, Any]:
     now = state.now()
     out = []
     for r in s.execute(select(SnapshotEngine)).scalars():
-        age = (now - r.received_at).total_seconds()
+        age = _age_s(now, r)
         for p in r.state.get("positions", []):
             out.append(
                 {

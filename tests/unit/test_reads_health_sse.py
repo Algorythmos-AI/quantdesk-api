@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -105,6 +106,15 @@ def test_snapshots_keep_the_latest_per_engine_and_a_history(world: World) -> Non
 
     with world.state.session_factory() as s:
         assert s.execute(select(func.count()).select_from(Snapshot)).scalar_one() == 2
+
+
+def test_a_snapshot_that_arrives_late_is_as_old_as_its_as_of_not_its_arrival(world: World) -> None:
+    # a backlog flush or a retry after an outage: the state is as old as when it was true, so it is stale at once
+    world.clock.advance(300)
+    late = snapshot(iso(world.clock.t - timedelta(seconds=120)), [engine_state("options_clone")])
+    assert world.post("/ingest/snapshot", late).status_code == 200
+    b = world.get("/snapshot/options_clone", "console").json()["snapshots"][0]
+    assert b["age_s"] == 120.0 and b["stale"] is True
 
 
 def test_snapshot_with_an_engine_listed_twice_is_refused(world: World) -> None:

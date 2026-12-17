@@ -17,8 +17,8 @@ Effects:
              anyway (unknown engine, a `lower_to` that is not lower, an unreadable file with `lower_to`) is refused
              before the code is consumed. Without the database or a writable chain nothing is cleared.
 
-Arming is refused above the ceilings in the policy file, for a dollar limit or listed budget of 0 or fewer than one
-position (`ARM_ZERO_LIMIT`), for an unknown account or engine, while any kill is in force, while an unexpired arming
+Arming is refused above the ceilings in the policy file, for a dollar limit or listed budget of zero or below $1, or
+fewer than one position (`ARM_ZERO_LIMIT`), for an unknown account or engine, while any kill is in force, while an unexpired arming
 exists (disarm first), and for more than the shortest of the ceiling and 24 hours.
 """
 
@@ -53,6 +53,7 @@ LOCKOUT_FAILS: Final = 5
 LOCKOUT_WINDOW: Final = dt.timedelta(minutes=10)
 FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
+MIN_LIMIT_USD: Final = Decimal(1)  # the smallest option contract: a 0.01 premium x 100
 
 
 class _Req(BaseModel):
@@ -243,11 +244,12 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
             codes.append(name)
     if req.max_positions > ceil.max_positions:
         codes.append("POSITIONS_ABOVE_CEILING")
-    # A zero is never a real limit: execution's latches trip on `today <= -per_day`, so a day or week loss of 0 latches
-    # at once, and a listed budget of 0 arms an engine that cannot enter. An engine the owner leaves empty is not sent
-    # (core's `budget_for` gives it 0: no entries), so it is never refused here.
+    # A zero, or anything below $1, is never a real limit: execution's latches trip on `today <= -per_day`, so a day
+    # or week loss of 0 latches at once, and a listed budget under $1 arms an engine that cannot enter (the smallest
+    # option contract costs $1: a 0.01 premium x 100). An engine the owner leaves empty is not sent (core's
+    # `budget_for` gives it 0: no entries), so it is never refused here.
     if any(
-        dec(str(v)) <= 0
+        dec(str(v)) < MIN_LIMIT_USD
         for v in (
             *(b.usd for b in req.budgets),
             req.per_trade_max_loss_usd,

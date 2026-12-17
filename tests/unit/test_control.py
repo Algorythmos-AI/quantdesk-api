@@ -167,6 +167,35 @@ def test_arm_refuses_anything_above_the_ceilings(world: World) -> None:
     assert ok.status_code == 200, ok.text
 
 
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"budgets": [{"engine": "gap_hunter", "usd": 0}, {"engine": "options_clone", "usd": 50}]},
+        {"budgets": [{"engine": "options_clone", "usd": 0}]},
+        {"per_trade_max_loss_usd": 0},
+        {"per_trade_max_loss_usd": 0, "per_day_max_loss_usd": 0},  # core's order rule holds; the day latch would trip
+        {"per_trade_max_loss_usd": 0, "per_day_max_loss_usd": 0, "per_week_max_loss_usd": 0},
+        {"max_gross_usd": 0},
+        {"max_gross_usd": -0.0},
+        {"max_positions": 0},
+    ],
+)
+def test_arm_refuses_a_zero_dollar_limit_or_no_positions(world: World, over: dict[str, Any]) -> None:
+    # Execution's latches trip on `today <= -per_day`: a limit of 0 would latch the day and the week at once.
+    r = world.arm(**over)
+    assert r.status_code == 422, r.text
+    assert r.json()["error"] == "ARM_REFUSED" and r.json()["codes"] == ["ARM_ZERO_LIMIT"]
+    assert "arm" not in actions(world) and actions(world)[-1] == "arm_refused"
+
+
+def test_arm_with_an_engine_left_out_is_not_a_zero_limit(world: World) -> None:
+    # The console sends only the engines the owner gave a budget; an empty field is left out, never sent as 0.
+    r = world.arm(budgets=[{"engine": "options_clone", "usd": 50}])
+    assert r.status_code == 200, r.text
+    core = ArmingRecord.from_dict(r.json()["record"])
+    assert core.budget_for("gap_hunter") == 0 and core.budget_for("options_clone") == 50
+
+
 def test_arm_refuses_a_bad_window_unknown_names_and_core_rule_violations(world: World) -> None:
     long = world.arm(expires_at=(NOW + dt.timedelta(hours=9)).isoformat())
     assert long.status_code == 422 and "ARM_TOO_LONG" in long.json()["codes"]

@@ -17,8 +17,9 @@ Effects:
              anyway (unknown engine, a `lower_to` that is not lower, an unreadable file with `lower_to`) is refused
              before the code is consumed. Without the database or a writable chain nothing is cleared.
 
-Arming is refused above the ceilings in the policy file, for an unknown account or engine, while any kill is in
-force, while an unexpired arming exists (disarm first), and for more than the shortest of the ceiling and 24 hours.
+Arming is refused above the ceilings in the policy file, for a dollar limit or listed budget of 0 or fewer than one
+position (`ARM_ZERO_LIMIT`), for an unknown account or engine, while any kill is in force, while an unexpired arming
+exists (disarm first), and for more than the shortest of the ceiling and 24 hours.
 """
 
 from __future__ import annotations
@@ -242,6 +243,22 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
             codes.append(name)
     if req.max_positions > ceil.max_positions:
         codes.append("POSITIONS_ABOVE_CEILING")
+    # A zero is never a real limit: execution's latches trip on `today <= -per_day`, so a day or week loss of 0 latches
+    # at once, and a listed budget of 0 arms an engine that cannot enter. An engine the owner leaves empty is not sent
+    # (core's `budget_for` gives it 0: no entries), so it is never refused here.
+    if any(
+        dec(str(v)) <= 0
+        for v in (
+            *(b.usd for b in req.budgets),
+            req.per_trade_max_loss_usd,
+            req.per_day_max_loss_usd,
+            req.per_week_max_loss_usd,
+            req.max_gross_usd,
+        )
+    ):
+        codes.append("ARM_ZERO_LIMIT")
+    if req.max_positions < 1:
+        codes.append("ARM_ZERO_LIMIT")
     issued = now.replace(microsecond=0)
     if req.expires_at <= now:
         codes.append("EXPIRES_IN_PAST")

@@ -18,8 +18,8 @@ Effects:
              before the code is consumed. Without the database or a writable chain nothing is cleared.
 
 Arming is refused above the ceilings in the policy file, for a dollar limit or listed budget of zero or below $1, or
-fewer than one position (`ARM_ZERO_LIMIT`), for an unknown account or engine, while any kill is in force, while an unexpired arming
-exists (disarm first), and for more than the shortest of the ceiling and 24 hours.
+fewer than one position (`ARM_ZERO_LIMIT`), for an unknown account or engine, while any kill is in force, while an
+unexpired arming exists (disarm first), and for more than the shortest of the ceiling and 24 hours.
 """
 
 from __future__ import annotations

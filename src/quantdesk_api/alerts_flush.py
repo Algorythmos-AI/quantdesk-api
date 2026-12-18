@@ -6,11 +6,15 @@ so a page spooled while Telegram or Pushover was down could wait for hours. This
 is back, and a priority-5 page sent on no channel within 60 s is found within a tick of its deadline.
 
   * A loss (`PageLostError`) is logged as the fixed word `page_lost` at ERROR, with no page text, and never raised: the
-    thread outlives it. The engine that raised a relayed priority-5 page was already answered 503 `PAGE_LOST`.
+    thread outlives it. Core raises each lost page once (it claims the page's 60 s marker on disk), so the loss of a
+    relayed page whose engine was already answered 503 is logged here, normally, and not answered to a later caller.
   * Any other fault in a tick is logged with its class only and the next tick runs. A pager that cannot be built (a
-    bad Telegram pair) logs `pager_unavailable`; the relay answers 503 for the same reason.
-  * One flusher per data folder, by an advisory file lock (`alerts-flush.lock`), the desk watch's shape: a second
-    process on the same `/data` (an overlapping deploy) would otherwise post the same spool file twice.
+    bad Telegram pair) logs `pager_unavailable` when it starts and `pager_available` when it ends; the relay answers
+    503 for the same reason.
+  * One flusher thread per data folder, by an advisory file lock held for the thread's life (`alerts-flush.lock`), the
+    desk watch's shape. Each round also takes the pager lock (`pager_lock`, `alerts-pager.lock`) that the relay and
+    the jobs take around their sends, so a spooled page is not posted by two of them at once; that lock is waited for
+    at most 3 s, after which the caller goes on and a duplicate is possible.
   * Started by `serve` alone, from the app's startup to its shutdown; `stop` is a bounded join.
 """
 
@@ -27,6 +31,7 @@ from typing import Final
 
 from quantdesk_core.alerts import Alerts, PageLostError
 
+from quantdesk_api import pager_lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.state import AppState
@@ -50,18 +55,26 @@ class AlertsFlush:
         self._thread: threading.Thread | None = None
         self._lock_fd: int | None = None
         self._lock_logged = False
+        self._pager_ok: bool | None = None
 
     # -- one round
 
     def tick(self) -> str:
-        """Flush once. Returns the outcome word it logged: `ok`, `page_lost`, `pager_unavailable` or `error`."""
+        """Flush once, under the pager lock. Returns `ok`, `page_lost` or `pager_unavailable`. A pager that cannot be
+        built is logged when that starts (ERROR) and when it ends, not every round."""
         try:
             alerts = self.alerts()
         except ApiError:
-            log_event("alerts_flush", level=logging.ERROR, outcome="pager_unavailable")
+            if self._pager_ok is not False:
+                log_event("alerts_flush", level=logging.ERROR, outcome="pager_unavailable")
+            self._pager_ok = False
             return "pager_unavailable"
+        if self._pager_ok is False:
+            log_event("alerts_flush", outcome="pager_available")
+        self._pager_ok = True
         try:
-            alerts.flush_and_check()
+            with pager_lock.held(self.state.runtime.data_dir, "flush"):
+                alerts.flush_and_check()
         except PageLostError:
             log_event("alerts_flush", level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
             return "page_lost"

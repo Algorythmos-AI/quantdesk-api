@@ -78,6 +78,23 @@ class Wire:
         object.__setattr__(w.state, "alerts_factory", lambda: alerts)
         return alerts
 
+    def install_fresh(self, w: World, root: Path, *, clock: Clock | None = None) -> Callable[[], Alerts]:
+        """A new `Alerts` on the same folder for every request, as production builds one per call."""
+        tick = clock or Clock()
+
+        def build() -> Alerts:
+            return Alerts(
+                root,
+                TARGET,
+                transport=httpx.MockTransport(self._tg),
+                pushover_target=PO,
+                pushover_transport=httpx.MockTransport(self._po),
+                clock=tick,
+            )
+
+        object.__setattr__(w.state, "alerts_factory", build)
+        return build
+
 
 def page(w: World, **over: Any) -> Any:
     body = {"key": "protect-failed", "priority": 5, "title": "Engine", "message": "protect failed", "at": iso(NOW)}
@@ -194,6 +211,7 @@ def test_relay_an_earlier_priority_5_page_unsent_after_60_s_is_a_503(world: Worl
     clock.t += 61
     r = page(world, priority=3, key="later")
     assert r.status_code == 503 and r.json()["error"] == "PAGE_LOST"
+    assert r.json()["codes"] == ["PAGE_LOST", "EARLIER_PAGE_LOST"]  # not this page's: it was spooled
 
 
 def test_relay_priority_3_goes_to_telegram_only_and_a_repeat_is_suppressed(world: World, tmp_path: Path) -> None:
@@ -240,3 +258,186 @@ def test_relay_a_priority_4_page_every_channel_refused_keeps_200_and_says_failed
     assert r.status_code == 200, r.text
     assert r.json() == {"status": "suppressed", "channels": {"pushover": "failed", "telegram": "failed"}}
     assert spooled(root, "pushover") == 0 and spooled(root, "telegram") == 0
+
+
+# ---- review of #31: priority, engine and the real key in the dedupe; a 2xx only for a page that went out ------------
+
+
+def texts(reqs: list[httpx.Request]) -> list[str]:
+    return [r.content.decode() for r in reqs]
+
+
+def test_relay_p5_after_a_spooled_p4_on_the_same_key_with_telegram_refusing_is_503(
+    world: World, tmp_path: Path
+) -> None:
+    """Both down: the key at priority 4 is `200 spooled` and latched `via=spooled` on both channels. Then Telegram
+    refuses and Pushover is still down: the key at priority 5 went out nowhere, so it is the 503, never 200."""
+    root, clock = tmp_path / "alerts", Clock()
+    wire = Wire(tg=down, po=down)
+    wire.install(world, root, clock=clock)
+    assert page(world, priority=4, key="k").json()["status"] == "spooled"
+    wire.tg_handler = refused
+    r = page(world, priority=5, key="k", message="protect failed")
+    assert r.status_code == 503 and r.json()["error"] == "PAGE_LOST", r.text
+
+
+def test_relay_p5_after_a_spooled_p4_mirror_pushover_refusing_telegram_down_is_503(
+    world: World, tmp_path: Path
+) -> None:
+    root, clock = tmp_path / "alerts", Clock()
+    wire = Wire(tg=down, po=down)
+    wire.install(world, root, clock=clock)
+    assert page(world, priority=4, key="k").json()["status"] == "spooled"
+    wire.po_handler = refused
+    clock.t += 6
+    r = page(world, priority=5, key="k", message="protect failed")
+    assert r.status_code == 503 and r.json()["error"] == "PAGE_LOST", r.text
+
+
+def test_relay_p5_after_the_same_key_sent_at_p3_is_sent_not_suppressed(world: World, tmp_path: Path) -> None:
+    wire = Wire()
+    wire.install(world, tmp_path / "alerts", pushover=False)
+    assert page(world, priority=3, key="k", message="minor note").json()["status"] == "sent"
+    r = page(world, priority=5, key="k", message="protect failed")
+    assert r.status_code == 200 and r.json()["status"] == "sent", r.text
+    assert len(wire.tg) == 2 and "protect failed" in texts(wire.tg)[1]
+
+
+def test_relay_p5_after_the_same_key_sent_at_p3_with_telegram_down_is_503(world: World, tmp_path: Path) -> None:
+    wire = Wire()
+    wire.install(world, tmp_path / "alerts", pushover=False)
+    assert page(world, priority=3, key="k", message="minor note").json()["status"] == "sent"
+    wire.tg_handler = down
+    r = page(world, priority=5, key="k", message="protect failed")
+    assert r.status_code == 503 and r.json()["error"] == "PAGE_LOST", r.text
+
+
+def test_relay_p5_with_pushover_absent_and_telegram_refusing_is_503(world: World, tmp_path: Path) -> None:
+    Wire(tg=refused).install(world, tmp_path / "alerts", pushover=False)
+    r = page(world, priority=5)
+    assert r.status_code == 503 and r.json()["codes"] == ["PAGE_LOST", "PAGE_NOT_SPOOLED"]
+
+
+def test_relay_two_engines_with_the_same_key_each_page(world: World, tmp_path: Path) -> None:
+    from quantdesk_api.alerts_relay import AlertIn, relay
+
+    wire = Wire()
+    wire.install(world, tmp_path / "alerts", pushover=False)
+    body = {"key": "protect-failed", "priority": 3, "title": "Engine", "message": "protect failed", "at": NOW}
+    assert relay(world.state, AlertIn.model_validate(body), "engine-a")["status"] == "sent"
+    assert relay(world.state, AlertIn.model_validate(body), "engine-b")["status"] == "sent"
+    assert relay(world.state, AlertIn.model_validate(body), "engine-a")["status"] == "suppressed"
+    assert len(wire.tg) == 2
+
+
+def test_relay_keys_that_scrub_alike_each_page(world: World, tmp_path: Path) -> None:
+    """`AAPL-stop` and `MSFT-stop` both scrub to the same key; the latch tells them apart by a digest of the raw key."""
+    wire = Wire()
+    wire.install(world, tmp_path / "alerts", pushover=False)
+    assert page(world, priority=5, key="AAPL-stop").json()["status"] == "sent"
+    assert page(world, priority=5, key="MSFT-stop").json()["status"] == "sent"
+    assert len(wire.tg) == 2
+
+
+def test_relay_the_key_digest_is_in_the_latch_only(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    events: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(alerts_relay, "log_event", lambda event, level=0, **f: events.append((event, f)))
+    root = tmp_path / "alerts"
+    wire = Wire(po=down)
+    wire.install(world, root)
+    digest = hashlib.sha256(b"AAPL-stop").hexdigest()[:12]
+    r = page(world, priority=5, key="AAPL-stop")
+    assert r.status_code == 200
+    assert digest in (root / "state.json").read_text()  # the latch holds it
+    seen = r.text + json.dumps([f for _e, f in events]) + "".join(texts(wire.tg) + texts(wire.po))
+    for f in (root / "spool").rglob("*.json"):  # a spooled page: its key, title and message carry no digest
+        doc = json.loads(f.read_text())
+        seen += json.dumps({k: doc.get(k) for k in ("key", "title", "message")})
+    assert digest not in seen and "AAPL" not in seen
+
+
+def test_relay_priority_5_pages_again_in_the_next_30_minute_window(world: World, tmp_path: Path) -> None:
+    """Core's own re-page rule (`REPAGE_S`) for priority 4-5: a key still firing pages again every 30 minutes."""
+    wire = Wire()
+    wire.install(world, tmp_path / "alerts", pushover=False)
+    assert page(world, priority=5).json()["status"] == "sent"
+    assert page(world, priority=5).json()["status"] == "suppressed"
+    world.clock.advance(1800)
+    assert page(world, priority=5).json()["status"] == "sent"
+    assert len(wire.tg) == 2
+
+
+def test_relay_priority_3_stays_once_per_new_york_day(world: World, tmp_path: Path) -> None:
+    wire = Wire()
+    wire.install(world, tmp_path / "alerts", pushover=False)
+    assert page(world, priority=3).json()["status"] == "sent"
+    world.clock.advance(1800)
+    assert page(world, priority=3).json()["status"] == "suppressed"
+    assert len(wire.tg) == 1
+
+
+def test_relay_with_a_new_alerts_per_request_spools_then_answers_503_for_p5(world: World, tmp_path: Path) -> None:
+    root = tmp_path / "alerts"
+    wire = Wire(tg=down, po=down)
+    wire.install_fresh(world, root)
+    assert page(world, priority=4, key="a").json() == {
+        "status": "spooled",
+        "channels": {"pushover": "spooled", "telegram": "spooled"},
+    }
+    assert page(world, priority=5, key="b").status_code == 503
+    wire.tg_handler, wire.po_handler = ok_tg, ok_po
+    r = page(world, priority=5, key="c")
+    assert r.json()["status"] == "sent"
+    assert spooled(root, "telegram") == 0  # the earlier copies went out on the way
+
+
+def test_relay_and_the_flush_thread_do_not_post_one_spooled_page_twice(world: World, tmp_path: Path) -> None:
+    import threading
+    import time
+
+    from quantdesk_api.alerts_flush import AlertsFlush
+
+    root = tmp_path / "alerts"
+    wire = Wire(tg=down)
+    alerts = wire.install(world, root, pushover=False)
+    assert page(world, priority=3, key="first", message="alpha note").json()["status"] == "spooled"
+
+    def slow_ok(req: httpx.Request) -> httpx.Response:
+        time.sleep(0.5)
+        return httpx.Response(200, json={"ok": True})
+
+    wire.tg_handler = slow_ok
+    n0 = len(wire.tg)
+    t = threading.Thread(target=AlertsFlush(world.state, lambda: alerts).tick)
+    t.start()
+    time.sleep(0.1)
+    page(world, priority=3, key="second", message="beta note")
+    t.join()
+    assert len([r for r in wire.tg[n0:] if b"alpha" in r.content]) == 1
+
+
+def test_relay_goes_on_when_the_pager_lock_is_held_past_its_wait(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A duplicate is acceptable, a delay or a loss is not: past the bounded wait the relay pages without the lock."""
+    import fcntl
+    import os
+
+    from quantdesk_api import pager_lock
+
+    events: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(pager_lock, "log_event", lambda event, level=0, **f: events.append((event, f)))
+    monkeypatch.setattr(pager_lock, "WAIT_S", 0.2)
+    Wire().install(world, tmp_path / "alerts", pushover=False)
+    fd = os.open(world.runtime.data_dir / pager_lock.LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)  # another process holds it
+    try:
+        assert page(world, priority=3).json()["status"] == "sent"
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+    assert ("pager_lock", {"outcome": "timeout", "caller": "relay"}) in events

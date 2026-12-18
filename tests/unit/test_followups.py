@@ -287,7 +287,7 @@ def test_alerts_a_lost_priority_5_page_is_a_503_so_the_engine_fails_closed(world
     from quantdesk_core.alerts import PageLostError
 
     class Lost(Alerts):
-        def once_per_day(self, *a: Any, **k: Any) -> bool:
+        def _fire(self, *a: Any, **k: Any) -> bool:  # what the relay calls (core's once_per_day and fire do too)
             raise PageLostError
 
     alerts = Lost(tmp_path / "alerts", TARGET)

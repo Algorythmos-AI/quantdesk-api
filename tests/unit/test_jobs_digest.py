@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import tempfile
+import types
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -28,6 +31,8 @@ class _HC:
 
 
 class _State:
+    runtime = types.SimpleNamespace(data_dir=Path(tempfile.mkdtemp(prefix="qd-digest-")))  # the pager lock's folder
+
     @contextlib.contextmanager
     def session_factory(self) -> Any:
         yield object()

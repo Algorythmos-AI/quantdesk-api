@@ -97,3 +97,102 @@ def test_flush_one_flusher_per_data_folder(world: World) -> None:
 
 def test_stop_without_start_is_true(world: World) -> None:
     assert AlertsFlush(world.state, lambda: None).stop()  # type: ignore[arg-type,return-value]
+
+
+def test_flush_a_pager_that_cannot_be_built_is_logged_once_per_change_of_state(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(alerts_flush, "log_event", lambda event, level=20, **f: events.append((event, f)))
+    alerts = Wire().install(world, tmp_path / "alerts")
+    broken = [True]
+
+    def factory() -> Alerts:
+        if broken[0]:
+            raise ApiError(503, "PAGER_UNAVAILABLE")
+        return alerts
+
+    flush = AlertsFlush(world.state, factory)
+    assert [flush.tick() for _ in range(3)] == ["pager_unavailable"] * 3
+    broken[0] = False
+    assert flush.tick() == "ok"
+    broken[0] = True
+    assert flush.tick() == "pager_unavailable"
+    words = [f["outcome"] for e, f in events if e == "alerts_flush"]
+    assert words == ["pager_unavailable", "pager_available", "pager_unavailable"]
+
+
+def test_flush_with_a_new_alerts_per_round_retries_and_finds_the_loss_once(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, clock = tmp_path / "alerts", Clock()
+    wire = Wire(tg=down, po=down)
+    build = wire.install_fresh(world, root, clock=clock)
+    assert page(world, priority=5).status_code == 503
+    clock.t += 61
+    flush = AlertsFlush(world.state, build)
+    assert flush.tick() == "page_lost"
+    assert flush.tick() == "ok"  # a new Alerts does not find it again: core's marker was claimed on disk
+    wire.tg_handler, wire.po_handler = ok_tg, ok_po
+    clock.t += 6
+    assert flush.tick() == "ok"
+    assert spooled(root, "telegram") == 0 and spooled(root, "pushover") == 0
+
+
+def test_flush_a_long_round_does_not_cause_a_burst_of_catch_up_rounds(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(alerts_flush, "_monotonic", lambda: clock[0])
+    rounds: list[int] = []
+    done = threading.Event()
+
+    def factory() -> Any:
+        rounds.append(1)
+        if len(rounds) == 1:
+            clock[0] += 3600.0  # the first round took an hour
+        if len(rounds) == 3:
+            done.set()
+        raise ApiError(503, "PAGER_UNAVAILABLE")
+
+    flush = AlertsFlush(world.state, factory, tick_s=0.05)
+    flush.start()
+    try:
+        assert done.wait(10)
+        done.clear()
+        assert not done.wait(0.02), "rounds keep their spacing after a long one"
+    finally:
+        assert flush.stop()
+    assert len(rounds) <= 4, len(rounds)
+
+
+def test_serve_starts_the_alerts_flush(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    from quantdesk_api import __main__ as entry
+
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(entry, "build_state", lambda _env, _rt: world.state)
+    monkeypatch.setattr("quantdesk_api.migrate.ahead_of_image", lambda _e: False)
+    monkeypatch.setattr("quantdesk_api.migrate.upgrade", lambda _e: None)
+    monkeypatch.setattr("uvicorn.run", lambda app, **kw: captured.update(app=app))
+    assert entry.main(["serve"]) == 0
+    assert isinstance(captured["app"].state.alerts_flush, AlertsFlush)
+
+
+def test_the_jobs_page_under_the_pager_lock(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    from quantdesk_api import health, jobs, pager_lock
+
+    callers: list[str] = []
+    real = pager_lock.held
+
+    def spy(data_dir: Path, caller: str) -> Any:
+        callers.append(caller)
+        return real(data_dir, caller)
+
+    monkeypatch.setattr(pager_lock, "held", spy)
+
+    class _A:
+        def notify(self, *a: Any) -> None: ...
+
+    monkeypatch.setattr(health, "aggregate", lambda _state, _s: {"status": "ok", "services": [], "api": {"checks": []}})
+    jobs.run_digest(world.state, _A(), None)  # type: ignore[arg-type]
+    assert callers == ["digest"]

@@ -1,39 +1,53 @@
 """`POST /internal/alerts`: the engines have no internet, so they page through the api.
 
 Body `{key, priority, title, message, at}` (core's relay client). Title and message go through core's sanitiser again
-(an engine's own scrub is not trusted); the key is scrubbed too, then core's once-per-key-per-New-York-day rule, then
-the channels core routes the priority to: Pushover and Telegram for 4 and 5, Telegram alone for 1-3 (core 0.3.0,
-decision D-031). A channel that cannot be reached spools the page in its own folder (`spool/<channel>/`) and the next
-page flushes it. Only a machine key with the `alerts` scope may call it.
+(an engine's own scrub is not trusted) and the key is scrubbed too; then the channels core routes the priority to:
+Pushover and Telegram for 4 and 5, Telegram alone for 1-3 (core 0.3.0, decision D-031). A channel that cannot be
+reached spools the page in its own folder (`spool/<channel>/`); the next page and the 30 s flush (`alerts_flush`) retry
+it. Only a machine key with the `alerts` scope may call it.
 
-The answer is `{status, channels}`. `status` keeps its meaning for every reader: `sent` when some channel delivered the
-page, `spooled` when none did and it waits in a spool, `suppressed` when the key already paged today. `channels` names
-each channel the priority goes to, with `sent`, `spooled`, `suppressed` (it took this key earlier today), `failed` (it
-refused the page or could not spool it) or `not_configured` (no usable Pushover pair). A priority-5 page that no channel
-sent, or any call that finds an earlier priority-5 page unsent after 60 s, is the 503 `PAGE_LOST` core's relay client
-reads as a loss: `PAGE_NOT_SPOOLED` when no channel could spool it either, `PAGE_NOT_SENT` when it waits in a spool
-(the api keeps that copy and retries it; core's client counts any 2xx as sent, so `200 spooled` would hide the loss).
-Priorities 1-4 keep `200 spooled`. The periodic flush (`alerts_flush`) retries the spools every 30 s.
+Dedupe (core's latches, one per channel). The latch names the engine (the signing key id), the priority and a short
+digest of the engine's raw key, so two engines, two priorities or two keys that scrub alike never hold back each
+other's page. The digest lives in the latch only (core's `state.json` and the spool files on this host): never in a
+page, a log line or an answer. Priorities 4 and 5 repage every 30 minutes, core's own rule for a key that keeps firing
+(`REPAGE_S`, as `Alerts.fire` and `Pager.fire`); 1-3 page once per New York day.
+
+The answer is `{status, channels}`. `status`: `sent` when some channel delivered the page, `spooled` when none did and
+it waits in a spool, `suppressed` when the same latch already paged. `channels` names each channel the priority goes
+to: `sent`, `spooled`, `suppressed` (it took this latch earlier), `failed` (it refused the page or could not spool it)
+or `not_configured` (no usable Pushover pair). Core's relay client counts any 2xx as sent, so a priority-5 page is 2xx
+only when a channel delivered this page, or delivered the same latch (a priority-5 page of the same key and engine in
+the same 30 minutes). Otherwise it is the 503 `PAGE_LOST` the client reads as a loss: codes `PAGE_NOT_SENT` (it waits in
+a spool; the api keeps that copy and retries it) or `PAGE_NOT_SPOOLED`. A call that finds an earlier priority-5 page
+unsent after 60 s (core raises it to the next caller) is also 503 `PAGE_LOST`, with `EARLIER_PAGE_LOST`. Priorities 1-4
+keep `200 spooled`.
+
+The whole send runs under the pager lock (`pager_lock`), shared with the flush thread and the jobs.
 """
 
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
+import hashlib
 import json
 import logging
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from quantdesk_core import pushover
-from quantdesk_core.alerts import Alerts, PageLostError
+from quantdesk_core.alerts import REPAGE_S, Alerts, PageLostError
 from quantdesk_core.clock import ET
 from quantdesk_core.config import ConfigError
 from quantdesk_core.sanitise import scrub
 
+from quantdesk_api import pager_lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.state import AppState
+
+REPAGE_FROM: Final = 4  # priorities 4 and 5 page again every 30 minutes (core's REPAGE_S); 1-3 once per day
 
 
 class AlertIn(BaseModel):
@@ -87,6 +101,18 @@ def _waits(spool: Path, latch: str) -> bool:
     return False
 
 
+def latch_of(key_id: str, raw_key: str, priority: int, now: dt.datetime) -> str:
+    """Core's latch for an engine page: engine, priority, a digest of the raw key, and the re-page window. Every latch
+    ends in `@<30-minute bucket>` (the day's first bucket below priority 4), so core prunes it after two days."""
+    digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()[:12]
+    base = f"engine:{key_id}:p{priority}:{digest}"
+    if priority >= REPAGE_FROM:
+        return f"{base}@{int(now.timestamp() // REPAGE_S)}"
+    day = now.astimezone(ET).date()
+    midnight = dt.datetime.combine(day, dt.time(0), ET)
+    return f"{base}:{day.isoformat()}@{int(midnight.timestamp() // REPAGE_S)}"
+
+
 def _channels(alerts: Alerts, priority: int, latch: str, before: dict[str, str]) -> dict[str, str]:
     """Per channel the priority goes to: who took the page. Read from core's per-channel latches and spool folders,
     because core answers a page with one boolean."""
@@ -106,44 +132,50 @@ def _channels(alerts: Alerts, priority: int, latch: str, before: dict[str, str])
     return out
 
 
+def _delivered(channels: dict[str, str], before: dict[str, str]) -> bool:
+    """This page went out on some channel, or that channel delivered the same latch earlier (`via` sent). A latch a
+    channel holds only because it spooled a copy is not a delivery."""
+    return any(o == "sent" or (o == "suppressed" and before.get(ch) == "sent") for ch, o in channels.items())
+
+
 def relay(state: AppState, req: AlertIn, key_id: str) -> dict[str, Any]:
-    alerts = alerts_for(state)
     key = "engine:" + (scrub(req.key)[:64] or "page")  # sanitised again here: an engine's own scrub is not trusted
-    day = state.now().astimezone(ET).date()
-    latch = f"{key}:{day.isoformat()}"  # core's once-per-day latch for this key
-    before = _latches(alerts, latch)
-    try:
-        fired = alerts.once_per_day(key, req.title or "QuantDesk engine page", req.message, req.priority, day=day)
-    except PageLostError as e:  # sent on no channel and spooled on none, or an earlier one unsent after 60 s
-        log_event("alert", outcome="lost", key_id=key_id, page_key=key, level=logging.ERROR)
-        raise ApiError(503, "PAGE_LOST", "PAGE_LOST", "PAGE_NOT_SPOOLED") from e
-    channels = _channels(alerts, req.priority, latch, before)
+    latch = latch_of(key_id, req.key, req.priority, state.now())
+    title = req.title or "QuantDesk engine page"
+    lost: PageLostError | None = None
+    with pager_lock.held(state.runtime.data_dir, "relay"):
+        alerts = alerts_for(state)
+        before = _latches(alerts, latch)
+        fired = False
+        try:
+            # core's `_fire` (what `fire` and `once_per_day` call) takes the latch apart from the page's key, so the
+            # digest stays in the latch and the page carries the scrubbed key only
+            fired = alerts._fire(latch, key, title, req.message, req.priority)
+        except PageLostError as e:  # this page sent and spooled nowhere, or an earlier one unsent after 60 s
+            lost = e
+        channels = _channels(alerts, req.priority, latch, before)
+        spool_total = alerts.spool_count()
     took = channels.values()
-    if req.priority >= 5 and not any(o in ("sent", "suppressed") for o in took):
-        # W4: core's relay client counts any 2xx as sent, so a priority-5 page sent on no channel (spooled, or held
+    delivered = _delivered(channels, before)
+    fields: dict[str, Any] = {"key_id": key_id, "page_key": key, "priority": req.priority, "spooled_total": spool_total}
+    if lost is not None:
+        codes: tuple[str, ...]
+        if req.priority >= 5 and not delivered and "spooled" not in took:
+            codes, outcome = ("PAGE_LOST", "PAGE_NOT_SPOOLED"), "lost"
+        elif req.priority >= 5 and not delivered:
+            codes, outcome = ("PAGE_LOST", "PAGE_NOT_SENT", "EARLIER_PAGE_LOST"), "earlier_lost"
+        else:
+            codes, outcome = ("PAGE_LOST", "EARLIER_PAGE_LOST"), "earlier_lost"
+        log_event("alert", level=logging.ERROR, outcome=outcome, **fields, **channels)
+        raise ApiError(503, "PAGE_LOST", *codes) from lost
+    if req.priority >= 5 and not delivered:
+        # W4: core's relay client counts any 2xx as sent, so a priority-5 page delivered nowhere (spooled, or held
         # behind an earlier copy) is a loss for the engine. The spooled copies stay: the api keeps retrying them.
-        # A priority-5 latch is only ever a channel that sent the page, so `suppressed` here means delivered.
-        log_event(
-            "alert",
-            level=logging.ERROR,
-            outcome="lost_spooled",
-            key_id=key_id,
-            page_key=key,
-            priority=req.priority,
-            spooled_total=alerts.spool_count(),
-            **channels,
-        )
+        log_event("alert", level=logging.ERROR, outcome="lost_spooled", **fields, **channels)
         raise ApiError(503, "PAGE_LOST", "PAGE_LOST", "PAGE_NOT_SENT")
     status = "suppressed" if not fired else ("sent" if "sent" in took else "spooled")
     outcome = status if fired or any(o in ("sent", "spooled", "suppressed") for o in took) else "not_taken"
     log_event(
-        "alert",
-        level=logging.ERROR if outcome == "not_taken" else logging.INFO,
-        outcome=outcome,
-        key_id=key_id,
-        page_key=key,
-        priority=req.priority,
-        spooled_total=alerts.spool_count(),
-        **channels,
+        "alert", level=logging.ERROR if outcome == "not_taken" else logging.INFO, outcome=outcome, **fields, **channels
     )
     return {"status": status, "channels": channels}

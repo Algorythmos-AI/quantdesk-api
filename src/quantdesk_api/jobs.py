@@ -12,7 +12,7 @@ Both exit non-zero on failure, so the host's unit shows it and `OnFailure` pages
 Paging (core 0.3.1). Both page under their own role, `ROLE` (`api-jobs`, the `owner` of their `Alerts`), apart from the
 api's `api` role (the relay's requests and the flush thread) on the same `<data>/alerts`. A job's `Alerts` claims a
 priority-5 marker another instance raised only 120 s after that page was raised, so it never takes a relayed page's
-marker inside the grace the flush thread has. Each job ends, in a `finally`, with `exit_check`: core's
+marker inside the grace: the api's own instance (the flush thread or a request) claims it first, at 60 s. Each job ends, in a `finally`, with `exit_check`: core's
 `flush_and_check(exiting=True)` under the pager lock. A priority-5 page the job raised that is still unsent then counts
 as lost at once (no later sweep of this process will see it; its marker stays, so another process raises it again
 after the grace), and so does any other page found lost past its deadline. Either way the job logs `page_lost` and

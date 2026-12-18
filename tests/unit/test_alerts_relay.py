@@ -81,7 +81,7 @@ class Wire:
         return alerts
 
     def install_fresh(self, w: World, root: Path, *, clock: Clock | None = None) -> Callable[[], Alerts]:
-        """A new `Alerts` on the same folder for every request, as production builds one per call."""
+        """A new `Alerts` on the same folder for every request (core 0.3.0's shape; production now keeps one)."""
         tick = clock or Clock()
 
         def build() -> Alerts:
@@ -206,8 +206,8 @@ def test_relay_an_earlier_priority_5_page_unsent_after_60_s_is_a_503(world: Worl
     """Core raises an earlier loss to the next caller: a priority-5 page spooled on every channel and sent on none in
     time. Core has no call to settle that page's marker after the relay answered its own 503, so with no flush thread
     in between the next caller is answered 503 `PAGE_LOST` too (fail closed), never 200. Here both requests share one
-    `Alerts` (the raising instance: 60 s); with a new one per request, as in production, it is 120 s
-    (`test_alerts_roles.py`). In `serve` the 30 s flush thread is normally the caller that finds it."""
+    `Alerts` (the raising instance: 60 s), as production does (`test_alerts_roles.py`); a new one per request would
+    make it 120 s. In `serve` the 30 s flush thread is normally the caller that finds it."""
     root = tmp_path / "alerts"
     clock = Clock()
     Wire(tg=down, po=down).install(world, root, clock=clock)

@@ -70,9 +70,9 @@ def build_watch(state: AppState) -> DeskWatch | None:
 
 
 def build_flush(state: AppState) -> AlertsFlush:
-    """The periodic flush of the pager spools for `serve`. It builds the api's `Alerts` (role `api`) each round as the
-    relay does, so a pager that cannot be built is logged each round, not a reason to stop serving (kill and disarm
-    must work)."""
+    """The periodic flush of the pager spools for `serve`, on the api's one `Alerts` (role `api`), shared with the relay
+    (`alerts_relay.alerts_for`). A pager that cannot be built is logged and tried again each round, not a reason to
+    stop serving (kill and disarm must work)."""
     return AlertsFlush(state, lambda: alerts_relay.alerts_for(state))
 
 

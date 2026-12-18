@@ -13,6 +13,7 @@ Both exit non-zero on failure, so the host's unit shows it and `OnFailure` pages
 from __future__ import annotations
 
 import contextlib
+import logging
 import sys
 from typing import Final
 
@@ -22,7 +23,7 @@ from quantdesk_core.clock import ET
 from quantdesk_core.hc import HealthChecks
 from sqlalchemy import select
 
-from quantdesk_api import audit, health
+from quantdesk_api import audit, health, pager_lock
 from quantdesk_api.cfaccess import refresh_jwks
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditAnchor, AuditRow
@@ -56,7 +57,10 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
     log_event("anchor", outcome="broken" if breaks else "ok", seq=seq, n_breaks=len(breaks))
     if breaks:
         if alerts is not None:
-            with contextlib.suppress(PageLostError):  # the exit code below is still the loud signal
+            with (
+                contextlib.suppress(PageLostError),  # the exit code below is still the loud signal
+                pager_lock.held(state.runtime.data_dir, "anchor"),
+            ):
                 alerts.fire(
                     "audit-chain",
                     "Audit chain broken",
@@ -96,11 +100,21 @@ def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
     # and pings success: a non-zero exit would make systemd's OnFailure page again through qd-alert@, and a /fail ping
     # would make healthchecks.io page a third time. The healthchecks check says "the digest ran", nothing more; a
     # digest that cannot be built still fails the job (the exception path above this line).
+    # Core 0.3.0 raises a priority-5 page sent on no channel within 60 s (a relayed engine page, the anchor's) once, to
+    # whichever caller on the shared folder finds it first. In `serve` that is normally the 30 s flush thread, which
+    # logs it; the digest finds one only when it runs first. Its own page went out before the raise; the job then
+    # exits 1 so the host's `OnFailure` pages through its own channels.
+    lost = False
     if alerts is not None:
-        alerts.notify("QuantDesk health digest", msg, 2 if ok else 4)
+        try:
+            with pager_lock.held(state.runtime.data_dir, "digest"):
+                alerts.notify("QuantDesk health digest", msg, 2 if ok else 4)
+        except PageLostError:
+            lost = True
+            log_event("digest", level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
     if hc is not None:
         hc.ping(SLUG_DIGEST, "", msg)
-    return 0
+    return 1 if lost else 0
 
 
 def main_error(code: str) -> int:

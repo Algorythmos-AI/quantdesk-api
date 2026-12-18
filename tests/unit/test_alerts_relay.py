@@ -1,6 +1,7 @@
-"""`POST /internal/alerts` on core 0.3.0: Telegram and Pushover, a spool per channel, and an answer per channel.
+"""`POST /internal/alerts` on core 0.3.1: Telegram and Pushover, a spool per channel, and an answer per channel.
 
-Every page here goes through a real core `Alerts` whose two channels answer from in-memory transports (no network).
+Every page here goes through a real core `Alerts` under the relay's role (`api`) whose two channels answer from
+in-memory transports (no network).
 """
 
 from __future__ import annotations
@@ -74,6 +75,7 @@ class Wire:
             pushover_target=PO if pushover else None,
             pushover_transport=httpx.MockTransport(self._po),
             clock=clock or Clock(),
+            owner="api",
         )
         object.__setattr__(w.state, "alerts_factory", lambda: alerts)
         return alerts
@@ -90,6 +92,7 @@ class Wire:
                 pushover_target=PO,
                 pushover_transport=httpx.MockTransport(self._po),
                 clock=tick,
+                owner="api",
             )
 
         object.__setattr__(w.state, "alerts_factory", build)
@@ -200,10 +203,11 @@ def test_relay_503_page_lost_is_a_loss_not_a_spool(world: World, tmp_path: Path)
 
 
 def test_relay_an_earlier_priority_5_page_unsent_after_60_s_is_a_503(world: World, tmp_path: Path) -> None:
-    """Core 0.3.0 raises an earlier loss to the next caller: a priority-5 page spooled on every channel and sent on
-    none within 60 s. Core has no call to settle that page's 60 s marker after the relay answered its own 503, so
-    with no flush thread in between the next caller is answered 503 `PAGE_LOST` too (fail closed), never 200. In
-    `serve` the 30 s flush thread is normally the caller that finds it (`test_alerts_flush.py`)."""
+    """Core raises an earlier loss to the next caller: a priority-5 page spooled on every channel and sent on none in
+    time. Core has no call to settle that page's marker after the relay answered its own 503, so with no flush thread
+    in between the next caller is answered 503 `PAGE_LOST` too (fail closed), never 200. Here both requests share one
+    `Alerts` (the raising instance: 60 s); with a new one per request, as in production, it is 120 s
+    (`test_alerts_roles.py`). In `serve` the 30 s flush thread is normally the caller that finds it."""
     root = tmp_path / "alerts"
     clock = Clock()
     Wire(tg=down, po=down).install(world, root, clock=clock)

@@ -37,7 +37,7 @@ def with_pager(w: World, tmp_path: Path, fail: bool = False) -> list[httpx.Reque
             raise httpx.ConnectError("down")
         return httpx.Response(200, json={"ok": True})
 
-    alerts = Alerts(tmp_path / "alerts", TARGET, transport=httpx.MockTransport(handler))
+    alerts = Alerts(tmp_path / "alerts", TARGET, transport=httpx.MockTransport(handler), owner="api")
     object.__setattr__(w.state, "alerts_factory", lambda: alerts)
     return seen
 

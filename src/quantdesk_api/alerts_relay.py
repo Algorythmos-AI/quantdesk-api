@@ -19,8 +19,22 @@ or `not_configured` (no usable Pushover pair). Core's relay client counts any 2x
 only when a channel delivered this page, or delivered the same latch (a priority-5 page of the same key and engine in
 the same 30 minutes). Otherwise it is the 503 `PAGE_LOST` the client reads as a loss: codes `PAGE_NOT_SENT` (it waits in
 a spool; the api keeps that copy and retries it) or `PAGE_NOT_SPOOLED`. A call that finds an earlier priority-5 page
-unsent after 60 s (core raises it to the next caller) is also 503 `PAGE_LOST`, with `EARLIER_PAGE_LOST`. Priorities 1-4
-keep `200 spooled`.
+unsent past its deadline (core raises it to the next caller) is also 503 `PAGE_LOST`, with `EARLIER_PAGE_LOST`.
+Priorities 1-4 keep `200 spooled`.
+
+Roles (core 0.3.1 `owner`). Every `Alerts` on `<data>/alerts` names its role: `ROLE` (`api`) for each request here and
+for each round of the flush thread, `jobs.ROLE` (`api-jobs`) for the anchor and digest jobs. Core writes the role and a
+random id of the raising `Alerts` into a priority-5 page's 60 s marker; the raising instance claims it at 60 s, any
+other instance only at 120 s (`P5_SEND_WITHIN_S + P5_FALLBACK_GRACE_S`). Each request builds its own `Alerts` and ends
+in milliseconds, so the 60 s first claim never happens for a relayed page: its marker is claimed at 120 s, normally by
+the flush thread (which logs `page_lost`), or by a request or a job that runs first (`EARLIER_PAGE_LOST`, a job's exit
+1). That delay hides no loss from the engine: a priority-5 page no channel sent is answered 503 `PAGE_LOST` at request
+time, so the engine has already failed closed. A request never calls `flush_and_check(exiting=True)`: that would count
+its spooled copy lost at once, which the 503 already says, while the copy and its marker stay for the flush thread. A
+repeat of a priority-5 page whose earlier copy still waits is not held behind that copy (core holds a repeat only
+behind a copy its own instance raised, or once another channel sent the alert): each request spools its own copy under
+its own marker and is answered 503, so each is accounted for. Without an owner core claims every marker at 60 s
+(0.3.0's rule), so a job would take a relayed page's marker before the grace; every construction site passes its role.
 
 The whole send runs under the pager lock (`pager_lock`), shared with the flush thread and the jobs.
 """
@@ -48,6 +62,7 @@ from quantdesk_api.logs import log_event
 from quantdesk_api.state import AppState
 
 REPAGE_FROM: Final = 4  # priorities 4 and 5 page again every 30 minutes (core's REPAGE_S); 1-3 once per day
+ROLE: Final = "api"  # core 0.3.1 `owner` of the relay's requests and the flush thread (`jobs.ROLE` for the jobs)
 
 
 class AlertIn(BaseModel):
@@ -62,13 +77,14 @@ class AlertIn(BaseModel):
 
 
 def alerts_for(state: AppState) -> Alerts:
-    """The api's `Alerts` (direct mode, from the secret files), or the one a test injects."""
+    """The api's `Alerts` under the `api` role (direct mode, from the secret files), or the one a test injects. A new
+    one per call, so a rotated secret is picked up: the relay's requests and the flush thread's rounds."""
     if state.alerts_factory is not None:
         built: Alerts = state.alerts_factory()
         return built
     try:
         return Alerts.from_secrets(
-            state.runtime.data_dir / "alerts", state.runtime.secrets_dir, proxy=state.runtime.proxy_url
+            state.runtime.data_dir / "alerts", state.runtime.secrets_dir, proxy=state.runtime.proxy_url, owner=ROLE
         )
     except ConfigError as e:
         raise ApiError(503, "PAGER_UNAVAILABLE") from e
@@ -151,7 +167,7 @@ def relay(state: AppState, req: AlertIn, key_id: str) -> dict[str, Any]:
             # core's `_fire` (what `fire` and `once_per_day` call) takes the latch apart from the page's key, so the
             # digest stays in the latch and the page carries the scrubbed key only
             fired = alerts._fire(latch, key, title, req.message, req.priority)
-        except PageLostError as e:  # this page sent and spooled nowhere, or an earlier one unsent after 60 s
+        except PageLostError as e:  # this page sent and spooled nowhere, or an earlier one unsent past its deadline
             lost = e
         channels = _channels(alerts, req.priority, latch, before)
         spool_total = alerts.spool_count()

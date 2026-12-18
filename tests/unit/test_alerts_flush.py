@@ -34,7 +34,9 @@ def test_flush_finds_a_loss_logs_it_once_and_never_raises(
     world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A priority-5 page spooled everywhere: the relay answers its own 503; 60 s on, the flush's round finds the same
-    page unsent, logs one fixed word with no page text and claims core's marker, so no later caller gets that loss."""
+    page unsent, logs one fixed word with no page text and claims core's marker, so no later caller gets that loss.
+    Here the request and the round share one `Alerts`, the raising instance, so core's 60 s first claim applies; in
+    production each is its own instance and the round finds it after the grace (`test_alerts_roles.py`)."""
     events: list[tuple[str, int, dict[str, object]]] = []
     monkeypatch.setattr(alerts_flush, "log_event", lambda event, level=20, **f: events.append((event, level, f)))
     root, clock = tmp_path / "alerts", Clock()
@@ -131,6 +133,8 @@ def test_flush_with_a_new_alerts_per_round_retries_and_finds_the_loss_once(
     assert page(world, priority=5).status_code == 503
     clock.t += 61
     flush = AlertsFlush(world.state, build)
+    assert flush.tick() == "ok"  # core 0.3.1: a round is another instance; it claims the request's marker at 120 s
+    clock.t += 60
     assert flush.tick() == "page_lost"
     assert flush.tick() == "ok"  # a new Alerts does not find it again: core's marker was claimed on disk
     wire.tg_handler, wire.po_handler = ok_tg, ok_po
@@ -193,6 +197,8 @@ def test_the_jobs_page_under_the_pager_lock(world: World, monkeypatch: pytest.Mo
     class _A:
         def notify(self, *a: Any) -> None: ...
 
+        def flush_and_check(self, *, exiting: bool = False) -> None: ...
+
     monkeypatch.setattr(health, "aggregate", lambda _state, _s: {"status": "ok", "services": [], "api": {"checks": []}})
     jobs.run_digest(world.state, _A(), None)  # type: ignore[arg-type]
-    assert callers == ["digest"]
+    assert callers == ["digest", "digest"]  # its page, then its exit check (which flushes the spools)

@@ -3,11 +3,16 @@
 Core retries a spooled page only when the next page is sent. The api pages rarely (relayed engine pages, its two jobs),
 so a page spooled while Telegram or Pushover was down could wait for hours. This thread calls core's
 `Alerts.flush_and_check()` every `TICK_S` (30 s), off the event loop: spooled pages are retried as soon as their channel
-is back, and a priority-5 page sent on no channel within 60 s is found within a tick of its deadline.
+is back, and a priority-5 page sent on no channel in time is found within a tick of its deadline.
 
+  * Each round builds a new `Alerts` under the `api` role (`alerts_relay.ROLE`, core 0.3.1 `owner`), so every marker on
+    the folder is another instance's: a relayed page's (its request ended long ago) or a job's (`api-jobs`). Core lets
+    another instance claim a marker only 120 s after the page was raised (60 s, then `P5_FALLBACK_GRACE_S`), so the
+    thread logs such a loss 120-150 s after the page, not 60-90 s. The engine was answered 503 at request time.
   * A loss (`PageLostError`) is logged as the fixed word `page_lost` at ERROR, with no page text, and never raised: the
-    thread outlives it. Core raises each lost page once (it claims the page's 60 s marker on disk), so the loss of a
-    relayed page whose engine was already answered 503 is logged here, normally, and not answered to a later caller.
+    thread outlives it. Core raises each lost page once (it claims the page's marker on disk, leaving a tombstone for
+    the raising instance), so the loss of a relayed page whose engine was already answered 503 is logged here,
+    normally, and not answered to a later caller. The round never passes `exiting=True`: it raises no page of its own.
   * Any other fault in a tick is logged with its class only and the next tick runs. A pager that cannot be built (a
     bad Telegram pair) logs `pager_unavailable` when it starts and `pager_available` when it ends; the relay answers
     503 for the same reason.
@@ -47,7 +52,8 @@ _monotonic: Callable[[], float] = time.monotonic  # the tick schedule's clock (t
 
 class AlertsFlush:
     """Flushes every `tick_s` in its own thread. `tick()` is one round, for tests and the thread. `alerts` builds the
-    `Alerts` for a round (a new one each time, as the relay does, so a rotated secret is picked up)."""
+    `Alerts` for a round (a new one each time, under the `api` role, as the relay does, so a rotated secret is picked
+    up)."""
 
     def __init__(self, state: AppState, alerts: Callable[[], Alerts], tick_s: float = TICK_S) -> None:
         self.state, self.alerts, self.tick_s = state, alerts, tick_s

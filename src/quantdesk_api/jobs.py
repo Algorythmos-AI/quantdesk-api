@@ -8,6 +8,15 @@ digest   one page: the overall status and the names of services that are stale, 
          or account number: names of services and counts only.
 
 Both exit non-zero on failure, so the host's unit shows it and `OnFailure` pages.
+
+Paging (core 0.3.1). Both page under their own role, `ROLE` (`api-jobs`, the `owner` of their `Alerts`), apart from the
+api's `api` role (the relay's requests and the flush thread) on the same `<data>/alerts`. A job's `Alerts` claims a
+priority-5 marker another instance raised only 120 s after that page was raised, so it never takes a relayed page's
+marker inside the grace the flush thread has. Each job ends, in a `finally`, with `exit_check`: core's
+`flush_and_check(exiting=True)` under the pager lock. A priority-5 page the job raised that is still unsent then counts
+as lost at once (no later sweep of this process will see it; its marker stays, so another process raises it again
+after the grace), and so does any other page found lost past its deadline. Either way the job logs `page_lost` and
+exits 1, so `OnFailure` pages through the host's own channels: the rule the digest already had for a lost page.
 """
 
 from __future__ import annotations
@@ -32,9 +41,35 @@ from quantdesk_api.state import AppState
 ANCHORS_FILE: Final = "audit-anchors.jsonl"
 SLUG_ANCHOR: Final = "qd-api-audit-anchor"
 SLUG_DIGEST: Final = "qd-api-health-digest"
+ROLE: Final = "api-jobs"  # core 0.3.1 `owner` of the jobs' `Alerts` (`alerts_relay.ROLE` is the api's)
+
+
+def exit_check(state: AppState, alerts: Alerts | None, caller: str) -> bool:
+    """A job's last pager call: core's `flush_and_check(exiting=True)` under the pager lock (it flushes the spools).
+    True, logged as `page_lost` at ERROR with no page text, when a priority-5 page was lost: this job's own page still
+    unsent, or any page found lost past its deadline. Core raises each page once, so a page this job already reported
+    is not counted again."""
+    if alerts is None:
+        return False
+    try:
+        with pager_lock.held(state.runtime.data_dir, caller):
+            alerts.flush_and_check(exiting=True)
+    except PageLostError:
+        log_event(caller, level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
+        return True
+    return False
 
 
 def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks | None = None) -> int:
+    code = 1
+    try:
+        code = _anchor(state, alerts, hc)
+    finally:
+        lost = exit_check(state, alerts, "anchor")
+    return 1 if lost else code
+
+
+def _anchor(state: AppState, alerts: Alerts | None, hc: HealthChecks | None) -> int:
     now = state.now()
     with state.session_factory() as s:
         seq, head = audit.head(s)
@@ -58,7 +93,7 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
     if breaks:
         if alerts is not None:
             with (
-                contextlib.suppress(PageLostError),  # the exit code below is still the loud signal
+                contextlib.suppress(PageLostError),  # the exit code below is still the loud signal (and exit_check's)
                 pager_lock.held(state.runtime.data_dir, "anchor"),
             ):
                 alerts.fire(
@@ -76,6 +111,15 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
 
 
 def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks | None = None) -> int:
+    code = 1
+    try:
+        code = _digest(state, alerts, hc)
+    finally:
+        lost = exit_check(state, alerts, "digest")
+    return 1 if lost else code
+
+
+def _digest(state: AppState, alerts: Alerts | None, hc: HealthChecks | None) -> int:
     with state.session_factory() as s:
         report = health.aggregate(state, s)
     # Each service with its fixed code (or its status), as "name code": the page then says why. No ")" right after a
@@ -100,10 +144,11 @@ def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
     # and pings success: a non-zero exit would make systemd's OnFailure page again through qd-alert@, and a /fail ping
     # would make healthchecks.io page a third time. The healthchecks check says "the digest ran", nothing more; a
     # digest that cannot be built still fails the job (the exception path above this line).
-    # Core 0.3.0 raises a priority-5 page sent on no channel within 60 s (a relayed engine page, the anchor's) once, to
-    # whichever caller on the shared folder finds it first. In `serve` that is normally the 30 s flush thread, which
-    # logs it; the digest finds one only when it runs first. Its own page went out before the raise; the job then
-    # exits 1 so the host's `OnFailure` pages through its own channels.
+    # Core raises a priority-5 page sent on no channel in time (a relayed engine page, the anchor's) once, to whichever
+    # caller on the shared folder finds it first: another role's page only 120 s after it was raised (core 0.3.1). In
+    # `serve` that is normally the 30 s flush thread, which logs it; the digest finds one only when it runs first,
+    # here or in `exit_check`. Its own page went out before the raise; the job then exits 1 so the host's `OnFailure`
+    # pages through its own channels.
     lost = False
     if alerts is not None:
         try:

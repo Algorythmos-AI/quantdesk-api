@@ -3,9 +3,14 @@
     qd-api-desk-watch        the desk is watched while any account is armed by the api's own record (the audit chain,
                              as `GET /control/state` serves it to execution) or its newest snapshot holds a position.
                              While watched it fails `SNAPSHOT_STALE` when the account's newest snapshot is older than
-                             120 s (or there is none), and `POSITION_UNPROTECTED` when a position has shown
-                             `protected_at_broker: false` in at least two snapshots in a row, the first of them more
-                             than 60 s ago, up to the newest. Not watched (disarmed and flat, a weekend): success.
+                             120 s (or there is none), at any hour. Inside the regular session only (open to close by
+                             the calendar; Mon-Fri 09:30-16:00 New York when it cannot say) it also fails
+                             `POSITION_UNPROTECTED` when a position an engine lists has shown `protected_at_broker`
+                             other than true in at least two snapshots in a row, from more than 60 s ago (or from the
+                             open, whichever is later) up to the newest. Option stops are day orders and lapse at the
+                             close, so a hold after the close needs only freshness; execution pages that hold itself.
+                             A broker position no engine lists is not checked here: execution's reconcile owns it
+                             (`UNKNOWN_POSITION`). Not watched (disarmed and flat): success.
     qd-api-clone-heartbeat   on a session day from 09:25 New York to the close, while options_clone is armed (it has
                              a budget in an unexpired arm record) or holds a position: fails `HEARTBEAT_STALE` when
                              the clone's `slo.heartbeat_age_s` in the newest snapshot is null or over 30 s, when the
@@ -14,7 +19,8 @@
 A database the watcher cannot read is `DB_UNREADABLE` on both checks. A check fails when 2 of its last 3 ticks were
 bad; a bad tick that has not reached that sends no ping at all, never a success, so a slow query does not page and an
 outage is never reported as healthy (healthchecks.io's grace covers the skipped ping). An exception inside a tick is
-logged with its class only, sends nothing, and the next tick runs.
+logged with its class only, sends nothing, and the next tick runs; an exception judging one check leaves the other
+check's ping alone.
 
 It runs in its own thread (core's `HealthChecks` is synchronous and the event loop also serves the alert relay), only
 reads, and is started by `serve` alone: one per process, and one per data folder by an advisory file lock. Ping bodies
@@ -61,15 +67,24 @@ UNPROTECTED_MAX_S: Final = 60.0
 HEARTBEAT_MAX_S: Final = 30.0
 CLONE_ENGINE: Final = "options_clone"
 CLONE_FROM: Final = dt.time(9, 25)
-REGULAR_CLOSE: Final = dt.time(16, 0)  # the close assumed when the calendar cannot say (fail toward paging)
+REGULAR_OPEN: Final = dt.time(9, 30)  # the hours assumed on a weekday when the calendar cannot say (fail toward paging)
+REGULAR_CLOSE: Final = dt.time(16, 0)
 HISTORY: Final = dt.timedelta(minutes=10)  # snapshots read back for the unprotected rule (well over 60 s)
 HISTORY_ROWS: Final = 300  # rows per account per tick: 5 min at execution's fastest publish (1 s, EVENT_PUBLISH_MIN_S)
 READ_TIMEOUT_MS: Final = 5000  # Postgres statement timeout of every read here: a hung query becomes DB_UNREADABLE
 WINDOW: Final = 3  # ticks remembered per check
 FAIL_AT: Final = 2  # bad ticks among them that fail the check
-JOIN_S: Final = 15.0  # a tick is at most a 5 s read, a 3 s calendar call and two 5 s pings
+# Best effort, not a bound on a tick: a tick is a few statements of up to 5 s each, up to two 3 s calendar calls and
+# two 5 s pings. Shutdown waits this long and goes on; the thread is a daemon and ends with the process.
+JOIN_S: Final = 15.0
 LOCK_FILE: Final = "desk-watch.lock"
 THREAD_NAME: Final = "qd-desk-watch"
+_monotonic: Callable[[], float] = time.monotonic  # the tick schedule's clock (tests move it)
+
+
+Hours = tuple[dt.datetime, dt.datetime]
+# A New York date's (open, close); False when it is not a session; None when the calendar cannot say.
+SessionLookup = Callable[[dt.date], Hours | bool | None]
 
 
 class Pinger(Protocol):
@@ -84,6 +99,7 @@ class Verdict:
     clone: str | None
     desk_watching: bool = False
     clone_due: bool = False
+    raised: frozenset[str] = frozenset()  # slugs whose judge raised: they send nothing this tick
 
 
 @dataclass(frozen=True)
@@ -117,9 +133,15 @@ def _bound(s: Session) -> None:
         s.execute(text(f"SET LOCAL statement_timeout = {int(READ_TIMEOUT_MS)}"))
 
 
+def _seen_at(row: _Snap) -> dt.datetime:
+    """The older of its as_of and its arrival (#26): a late flush is not current, and a sender's clock that runs ahead
+    neither keeps a snapshot fresh nor delays a run measured from it."""
+    return min(row.as_of, row.received_at)
+
+
 def _age_s(now: dt.datetime, row: _Snap) -> float:
-    """As `reads._age_s`: as old as the older of its as_of and its arrival (#26), so a late flush is never current."""
-    return (now - min(row.as_of, row.received_at)).total_seconds()
+    """As `reads._age_s`."""
+    return (now - _seen_at(row)).total_seconds()
 
 
 def _clone_budgeted(record: dict[str, Any] | None) -> bool:
@@ -145,7 +167,7 @@ def _read(state: AppState, now: dt.datetime) -> list[_Account]:
                 ).scalars()
             ]
             newest = rows[0] if rows else None
-            history = [r for r in rows if r.as_of >= now - HISTORY]
+            history = [r for r in rows if _seen_at(r) >= now - HISTORY]
             truncated = len(rows) == HISTORY_ROWS and len(history) == len(rows)
             armed = bool(arm["armed"])
             out.append(_Account(ref, armed, armed and _clone_budgeted(arm["record"]), newest, history, truncated))
@@ -168,7 +190,9 @@ def _holds(row: _Snap | None) -> bool:
 
 
 def _unprotected(row: _Snap) -> set[tuple[str, ...]]:
-    """The positions shown unprotected, keyed in memory only (the key is never logged or sent)."""
+    """The positions engines list as unprotected (a missing or null flag counts), keyed in memory only (the key is
+    never logged or sent). `broker_position_count` without an engine's position is execution's reconcile's
+    (`UNKNOWN_POSITION`), not checked here."""
     keys = set()
     for e in _engines(row):
         for p in e.get("positions") or []:
@@ -177,10 +201,14 @@ def _unprotected(row: _Snap) -> set[tuple[str, ...]]:
     return keys
 
 
-def _unprotected_too_long(now: dt.datetime, history: list[_Snap], truncated: bool = False) -> bool:
-    """A position unprotected in the newest snapshot and every one before it back to one more than 60 s ago, across
-    at least two snapshots. `history` is newest first. A run that reaches the last row read when the row bound cut
-    the list may be longer than it shows: it counts as too long (fail toward paging)."""
+def _unprotected_too_long(
+    now: dt.datetime, history: list[_Snap], truncated: bool = False, opened: dt.datetime | None = None
+) -> bool:
+    """A position unprotected in the newest snapshot and every one before it, across at least two snapshots, for more
+    than 60 s: measured from the run's first snapshot or from `opened` (the session's open), whichever is later, so a
+    run carried over the night gets 60 s after the open for execution to place the day's stops again. `history` is
+    newest first. A run that reaches the last row read when the row bound cut the list may be longer than it shows:
+    it counts as too long (fail toward paging)."""
     if len(history) < 2:
         return False
     for key in _unprotected(history[0]):
@@ -189,22 +217,34 @@ def _unprotected_too_long(now: dt.datetime, history: list[_Snap], truncated: boo
             if key not in _unprotected(row):
                 break
             first, seen = row, seen + 1
-        if seen >= 2 and (
-            (now - first.as_of).total_seconds() > UNPROTECTED_MAX_S or (truncated and seen == len(history))
-        ):
+        start = _seen_at(first) if opened is None else max(_seen_at(first), opened)
+        cut = (
+            truncated
+            and seen == len(history)
+            and (opened is None or (now - opened).total_seconds() > UNPROTECTED_MAX_S)
+        )
+        if seen >= 2 and ((now - start).total_seconds() > UNPROTECTED_MAX_S or cut):
             return True
     return False
 
 
-def judge_desk(now: dt.datetime, accounts: list[_Account]) -> tuple[str | None, bool]:
+def judge_desk(now: dt.datetime, accounts: list[_Account], session: SessionLookup) -> tuple[str | None, bool]:
     watching, stale, unprotected = False, False, False
+    hours: Hours | bool | None = False  # False: not asked yet (the calendar is asked only when it matters)
     for a in accounts:
         if not (a.armed or _holds(a.newest)):
             continue
         watching = True
         if a.newest is None or _age_s(now, a.newest) > SNAPSHOT_MAX_AGE_S:
             stale = True
-        elif _unprotected_too_long(now, a.history, a.truncated):
+            continue
+        if not (a.history and _unprotected(a.history[0])):
+            continue
+        if hours is False:
+            hours = session_hours(now, session)
+        if not isinstance(hours, tuple) or not hours[0] <= now < hours[1]:
+            continue  # outside the session a hold needs only freshness: day stops have lapsed
+        if _unprotected_too_long(now, a.history, a.truncated, hours[0]):
             unprotected = True
     return (SNAPSHOT_STALE if stale else POSITION_UNPROTECTED if unprotected else None), watching
 
@@ -229,22 +269,23 @@ def _clone_heartbeat_stale(now: dt.datetime, a: _Account) -> bool:
 # ---- the calendar -------------------------------------------------------------------------------------------------
 
 
-SessionLookup = Callable[[dt.date], "tuple[bool, dt.datetime | None] | None"]
-
-
 def calendar_lookup(state: AppState) -> SessionLookup:
-    """`(is a session, its close)` for a New York date from market-data's calendar, kept per date once known; None when
-    the calendar cannot say (no answer, not covered, a shape that does not fit)."""
-    known: dict[dt.date, tuple[bool, dt.datetime | None]] = {}
+    """market-data's calendar for one New York date, kept per date once known; None when it cannot say (no answer, not
+    covered, a shape that does not fit)."""
+    known: dict[dt.date, Hours | bool] = {}
 
-    def lookup(day: dt.date) -> tuple[bool, dt.datetime | None] | None:
+    def lookup(day: dt.date) -> Hours | bool | None:
         if day in known:
             return known[day]
         try:
             days = desk.calendar(state, day.isoformat(), day.isoformat())["days"]
             row = next(d for d in days if d["date"] == day.isoformat())
-            close = row.get("close")
-            answer = (False, None) if close is None else (True, dt.datetime.fromisoformat(str(close)))
+            opens, close = row.get("open"), row.get("close")
+            answer: Hours | bool = (
+                False
+                if opens is None or close is None
+                else (dt.datetime.fromisoformat(str(opens)), dt.datetime.fromisoformat(str(close)))
+            )
         except (ApiError, StopIteration, KeyError, TypeError, ValueError):
             return None
         if len(known) > 8:
@@ -253,6 +294,18 @@ def calendar_lookup(state: AppState) -> SessionLookup:
         return answer
 
     return lookup
+
+
+def session_hours(now: dt.datetime, session: SessionLookup) -> Hours | None:
+    """Today's (open, close) in New York, or None when today is not a session. When the calendar cannot say, a weekday
+    is a regular session (fail toward paging) and Saturday and Sunday are not."""
+    day = now.astimezone(ET).date()
+    answer = session(day)
+    if answer is None:
+        if day.weekday() >= 5:
+            return None
+        return (dt.datetime.combine(day, REGULAR_OPEN, tzinfo=ET), dt.datetime.combine(day, REGULAR_CLOSE, tzinfo=ET))
+    return answer if isinstance(answer, tuple) else None
 
 
 def _clone_holds(row: _Snap | None) -> bool:
@@ -267,14 +320,8 @@ def judge_clone(now: dt.datetime, accounts: list[_Account], session: SessionLook
     ny = now.astimezone(ET)
     if ny.time() < CLONE_FROM:
         return None, False
-    answer = session(ny.date())
-    if answer is None:  # cannot tell while armed or holding: a session, to the regular close
-        close = dt.datetime.combine(ny.date(), REGULAR_CLOSE, tzinfo=ET)
-    elif not answer[0] or answer[1] is None:
-        return None, False
-    else:
-        close = answer[1]
-    if now >= close:
+    hours = session_hours(now, session)
+    if hours is None or now >= hours[1]:
         return None, False
     return (HEARTBEAT_STALE if any(_clone_heartbeat_stale(now, a) for a in due) else None), True
 
@@ -311,9 +358,21 @@ class DeskWatch:
             accounts = _read(self.state, now)
         except SQLAlchemyError:
             return Verdict(DB_UNREADABLE, DB_UNREADABLE)
-        desk_reason, watching = judge_desk(now, accounts)
-        clone_reason, due = judge_clone(now, accounts, self.session)
-        return Verdict(desk_reason, clone_reason, watching, due)
+        raised: set[str] = set()
+        desk_reason: str | None = None
+        clone_reason: str | None = None
+        watching = due = False
+        try:
+            desk_reason, watching = judge_desk(now, accounts, self.session)
+        except Exception as e:  # noqa: BLE001 — one check's fault must not silence the other
+            raised.add(SLUG_DESK)
+            log_event("desk_watch_error", level=logging.ERROR, check=SLUG_DESK, error=type(e).__name__)
+        try:
+            clone_reason, due = judge_clone(now, accounts, self.session)
+        except Exception as e:  # noqa: BLE001
+            raised.add(SLUG_CLONE)
+            log_event("desk_watch_error", level=logging.ERROR, check=SLUG_CLONE, error=type(e).__name__)
+        return Verdict(desk_reason, clone_reason, watching, due, frozenset(raised))
 
     def tick(self) -> dict[str, tuple[str, str]]:
         """Judge once and ping. Returns what was sent per slug as `(signal, body)`; a slug left out sent nothing."""
@@ -323,6 +382,8 @@ class DeskWatch:
             (SLUG_DESK, v.desk, "watching" if v.desk_watching else "quiet"),
             (SLUG_CLONE, v.clone, "watching" if v.clone_due else "not_due"),
         ):
+            if slug in v.raised:
+                continue  # its judge raised: nothing is sent, and healthchecks.io's grace pages if it keeps raising
             window = self.ticks[slug]
             window.append(reason)
             bad = [r for r in window if r is not None]
@@ -372,7 +433,7 @@ class DeskWatch:
             self._lock_fd = None
 
     def _run(self) -> None:
-        due = time.monotonic()
+        due = _monotonic()
         while not self._stop.is_set():
             try:
                 if self._own_lock():
@@ -380,8 +441,8 @@ class DeskWatch:
             except Exception as e:  # noqa: BLE001 — the thread must outlive any one tick
                 log_event("desk_watch_error", level=logging.ERROR, error=type(e).__name__)
             due += self.tick_s
-            due = max(due, time.monotonic())  # a long tick does not cause a burst of catch-up ticks
-            self._stop.wait(max(due - time.monotonic(), 0.0))
+            due = max(due, _monotonic())  # a long tick does not cause a burst of catch-up ticks
+            self._stop.wait(max(due - _monotonic(), 0.0))
         self._release_lock()
 
     def alive(self) -> bool:

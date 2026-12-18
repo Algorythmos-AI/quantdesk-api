@@ -29,6 +29,7 @@ from quantdesk_api.db import make_sessionmaker
 from quantdesk_api.desk_watch import (
     DB_UNREADABLE,
     HEARTBEAT_STALE,
+    HISTORY,
     POSITION_UNPROTECTED,
     SLUG_CLONE,
     SLUG_DESK,
@@ -67,14 +68,26 @@ class _HC:
 
 
 def _session(close_ny: dt.time | None = dt.time(16, 0)) -> Any:
-    """A calendar that says every day is a session closing at `close_ny` (None: every day closed)."""
+    """A calendar that says every day is a session from 09:30 to `close_ny` (None: every day closed)."""
 
-    def lookup(day: dt.date) -> tuple[bool, dt.datetime | None]:
+    def lookup(day: dt.date) -> tuple[dt.datetime, dt.datetime] | bool:
         if close_ny is None:
-            return (False, None)
-        return (True, dt.datetime.combine(day, close_ny, tzinfo=ET))
+            return False
+        return (dt.datetime.combine(day, dt.time(9, 30), tzinfo=ET), dt.datetime.combine(day, close_ny, tzinfo=ET))
 
     return lookup
+
+
+def _weekdays(day: dt.date) -> tuple[dt.datetime, dt.datetime] | bool:
+    """A calendar with a regular session every weekday and none at the weekend."""
+    if day.weekday() >= 5:
+        return False
+    return (dt.datetime.combine(day, dt.time(9, 30), tzinfo=ET), dt.datetime.combine(day, dt.time(16, 0), tzinfo=ET))
+
+
+def _unknown(_day: dt.date) -> None:
+    """A calendar that cannot say."""
+    return None
 
 
 def _watch(world: World, hc: _HC | None = None, **kw: Any) -> DeskWatch:
@@ -534,3 +547,184 @@ def test_the_watcher_only_reports(world: World, statements: list[str]) -> None:
     with world.state.session_factory() as s:
         assert audit.head(s) == head
     assert sorted(p.name for p in world.runtime.control_dir.iterdir()) == control
+
+
+# ---- review fixes: the session gate, the sender's clock, the guards --------------------------------------------------
+
+
+def _hold_through(world: World, w: DeskWatch, until: dt.datetime, step_s: int = 300) -> None:
+    """Post a fresh, unprotected snapshot every `step_s` and tick 30 s after each, up to `until`: every tick must ping
+    the desk check's success."""
+    n = 0
+    while world.clock.t < until:
+        _post(world, [engine_state(positions=[_pos(protected=False)])], armed=False)
+        world.clock.advance(30)
+        assert w.tick().get(SLUG_DESK) == ("", "watching"), world.clock.t.astimezone(ET).isoformat()
+        world.clock.advance(step_s - 30)
+        n += 1
+    assert n > 100
+
+
+def test_overnight_hold_does_not_fail(world: World) -> None:
+    _at_ny(world, dt.date(2026, 12, 1), dt.time(16, 0))  # Tuesday's close: the day stops have lapsed
+    _hold_through(world, _watch(world, session=_weekdays), dt.datetime(2026, 12, 2, 9, 29, tzinfo=ET))
+
+
+def test_weekend_hold_does_not_fail(world: World) -> None:
+    _at_ny(world, dt.date(2026, 12, 4), dt.time(15, 59))  # Friday, one minute before the close
+    w = _watch(world, session=_unknown)  # and the calendar cannot say: weekday hours, no weekend session
+    _hold_through(world, w, dt.datetime(2026, 12, 7, 9, 29, tzinfo=ET))
+
+
+def test_an_overnight_unprotected_run_does_not_page_at_the_open(world: World) -> None:
+    day = dt.date(2026, 12, 2)
+    _at_ny(world, day, dt.time(9, 25))
+    _post(world, [engine_state(positions=[_pos(protected=False)])], armed=False)  # unprotected since before the open
+    w = _watch(world, session=_weekdays)
+    assert w.evaluate().desk is None, "before the open a hold needs only freshness"
+    seen = []
+    for at in (dt.time(9, 30, 30), dt.time(9, 31), dt.time(9, 31, 1)):
+        _at_ny(world, day, at)
+        world.clock.advance(-1)
+        _post(world, [engine_state(positions=[_pos(protected=False)])], armed=False)
+        world.clock.advance(1)
+        seen.append(w.evaluate().desk)
+    assert seen == [None, None, POSITION_UNPROTECTED], "60 s from the open for execution to place the day's stops"
+
+
+def test_unknown_calendar_on_a_saturday_is_not_due(world: World) -> None:
+    _at_ny(world, dt.date(2026, 12, 5), dt.time(10, 0))  # Saturday
+    _post(world, [_clone(hb=None, positions=[_pos()])], armed=False)
+    v = _watch(world, session=_unknown).evaluate()
+    assert (v.clone, v.clone_due) == (None, False)
+    _at_ny(world, dt.date(2026, 12, 7), dt.time(10, 0))  # Monday: a weekday fails toward paging
+    _post(world, [_clone(hb=None, positions=[_pos()])], armed=False)
+    v = _watch(world, session=_unknown).evaluate()
+    assert (v.clone, v.clone_due) == (HEARTBEAT_STALE, True)
+
+
+def test_a_sender_clock_ahead_does_not_delay_the_unprotected_page(world: World) -> None:
+    for _ in range(2):
+        ahead = snapshot(
+            as_of=iso(world.clock.t + dt.timedelta(seconds=50)), engines=[engine_state(positions=[_pos(False)])]
+        )
+        assert world.post("/ingest/snapshot", ahead).status_code == 200
+        world.clock.advance(31)
+    # 62 s since the first arrived, 12 s after its as_of
+    assert _watch(world).evaluate().desk == POSITION_UNPROTECTED
+
+
+def test_a_late_backlog_flush_reads_as_old_as_its_as_of(world: World) -> None:
+    _arm(world)
+    as_of = world.clock.t
+    world.clock.advance(100)
+    assert world.post("/ingest/snapshot", snapshot(as_of=iso(as_of), engines=_flat())).status_code == 200
+    world.clock.advance(21)  # 21 s after it arrived, 121 s after its as_of
+    assert _watch(world).evaluate().desk == SNAPSHOT_STALE
+
+
+def _snap(doc: dict[str, Any], at: dt.datetime) -> desk_watch._Snap:
+    return desk_watch._Snap(at, at, doc)
+
+
+@pytest.mark.parametrize("flag", ["missing", None, "yes"])
+def test_a_protection_flag_that_is_not_true_counts_as_unprotected(flag: Any) -> None:
+    p = _pos(protected=True)
+    if flag == "missing":
+        del p["protected_at_broker"]
+    else:
+        p["protected_at_broker"] = flag
+    assert desk_watch._unprotected(_snap({"engines": [engine_state(positions=[p])]}, NOW_))
+
+
+NOW_ = dt.datetime(2026, 12, 1, 15, 0, tzinfo=dt.UTC)
+
+
+def test_a_boolean_heartbeat_age_is_not_an_age() -> None:
+    doc = {"engines": [_clone(hb=None)]}
+    doc["engines"][0]["slo"]["heartbeat_age_s"] = True  # bool is an int in Python; never a number of seconds here
+    a = desk_watch._Account("live-main", True, True, _snap(doc, NOW_), [])
+    assert desk_watch._clone_heartbeat_stale(NOW_, a)
+
+
+def test_an_arm_record_without_a_readable_budget_list_counts_the_clone_armed() -> None:
+    assert desk_watch._clone_budgeted({"budgets": "x"}) and desk_watch._clone_budgeted(None)
+    assert desk_watch._clone_budgeted({"budgets": [{"engine": "options_clone", "usd": 1}]})
+    assert not desk_watch._clone_budgeted({"budgets": [{"engine": "gap_hunter", "usd": 1}]})
+
+
+def test_the_history_read_is_bounded_by_rows_and_by_time(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(desk_watch, "HISTORY_ROWS", 3)
+    for _ in range(5):
+        _post(world, _flat())
+        world.clock.advance(60)
+    (a,) = desk_watch._read(world.state, world.clock.t)
+    assert len(a.history) == 3 and a.truncated
+    world.clock.advance(HISTORY.total_seconds() - 3 * 60 + 1)  # the oldest of the three falls out of the window
+    (a,) = desk_watch._read(world.state, world.clock.t)
+    assert len(a.history) == 2 and not a.truncated and a.newest is not None
+
+
+def test_a_long_tick_does_not_cause_a_burst_of_catch_up_ticks(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(desk_watch, "_monotonic", lambda: clock[0])
+    w = _watch(world, tick_s=0.05)
+    ticks: list[int] = []
+    done = threading.Event()
+
+    def evaluate() -> Verdict:
+        ticks.append(1)
+        if len(ticks) == 1:
+            clock[0] += 3600.0  # the first tick took an hour
+        if len(ticks) == 3:
+            done.set()
+        return Verdict(None, None)
+
+    monkeypatch.setattr(w, "evaluate", evaluate)
+    w.start()
+    try:
+        assert done.wait(10)
+        done.clear()
+        assert not done.wait(0.02), "ticks keep their spacing after a long one"
+    finally:
+        assert w.stop()
+    assert len(ticks) <= 4, len(ticks)
+
+
+@pytest.mark.postgres
+def test_a_slow_statement_ends_in_db_unreadable(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    if world.engine.dialect.name != "postgresql":
+        pytest.skip("the statement timeout is set on Postgres only")
+    from sqlalchemy import text
+
+    from quantdesk_api import control
+
+    real = control.arm_state
+    monkeypatch.setattr(desk_watch, "READ_TIMEOUT_MS", 100)
+
+    def slow(s: Any, ref: str, now: dt.datetime) -> dict[str, Any]:
+        s.execute(text("SELECT pg_sleep(2)"))
+        out: dict[str, Any] = real(s, ref, now)
+        return out
+
+    monkeypatch.setattr("quantdesk_api.control.arm_state", slow)
+    assert _watch(world).evaluate() == Verdict(DB_UNREADABLE, DB_UNREADABLE)
+
+
+def test_an_exception_in_one_check_does_not_silence_the_other(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    logged: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(desk_watch, "log_event", lambda ev, **kw: logged.append((ev, kw)))
+
+    def boom(*_a: Any) -> Any:
+        raise KeyError("AAA")
+
+    monkeypatch.setattr(desk_watch, "judge_clone", boom)
+    w = _watch(world)
+    assert w.tick() == {SLUG_DESK: ("", "quiet")}
+    monkeypatch.undo()
+    monkeypatch.setattr(desk_watch, "log_event", lambda ev, **kw: logged.append((ev, kw)))
+    monkeypatch.setattr(desk_watch, "judge_desk", boom)
+    assert w.tick() == {SLUG_CLONE: ("", "not_due")}
+    errors = [(kw["check"], kw["error"]) for ev, kw in logged if ev == "desk_watch_error"]
+    assert errors == [(SLUG_CLONE, "KeyError"), (SLUG_DESK, "KeyError")]
+    assert "AAA" not in json.dumps(logged, default=str)

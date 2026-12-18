@@ -122,13 +122,52 @@ def test_relay_telegram_up_pushover_refuses_is_sent_and_says_pushover_failed(wor
     assert len(wire.tg) == 2  # the page, then core's fixed "Pushover did not accept a page" notice on Telegram
 
 
-def test_relay_both_channels_down_is_spooled_on_each(world: World, tmp_path: Path) -> None:
+def test_relay_priority_5_spooled_on_every_channel_is_a_503_page_lost_and_stays_spooled(
+    world: World, tmp_path: Path
+) -> None:
+    """W4. Core's relay client counts any 2xx as sent, so a priority-5 page the api sent on no channel is the 503
+    `PAGE_LOST` (a loss on the engine), never `200 spooled`. The api keeps its spooled copies and retries them."""
+    root = tmp_path / "alerts"
+    wire = Wire(tg=down, po=down)
+    wire.install(world, root)
+    r = page(world, priority=5)
+    assert r.status_code == 503, r.text
+    assert r.json()["error"] == "PAGE_LOST" and r.json()["codes"] == ["PAGE_LOST", "PAGE_NOT_SENT"]
+    assert spooled(root, "pushover") == 1 and spooled(root, "telegram") == 1
+
+
+def test_relay_priority_5_sent_on_one_channel_and_spooled_on_the_other_is_200_sent(
+    world: World, tmp_path: Path
+) -> None:
+    root = tmp_path / "alerts"
+    Wire(po=down).install(world, root)
+    r = page(world, priority=5)
+    assert r.status_code == 200 and r.json() == {
+        "status": "sent",
+        "channels": {"pushover": "spooled", "telegram": "sent"},
+    }
+
+
+def test_relay_priority_4_spooled_on_every_channel_keeps_200_spooled(world: World, tmp_path: Path) -> None:
     root = tmp_path / "alerts"
     Wire(tg=down, po=down).install(world, root)
-    r = page(world, priority=5)
+    r = page(world, priority=4)
     assert r.status_code == 200, r.text
     assert r.json() == {"status": "spooled", "channels": {"pushover": "spooled", "telegram": "spooled"}}
     assert spooled(root, "pushover") == 1 and spooled(root, "telegram") == 1
+
+
+def test_relay_a_repeat_of_a_priority_5_page_still_waiting_is_a_503_not_200_suppressed(
+    world: World, tmp_path: Path
+) -> None:
+    """Core holds a repeat while an earlier copy for the same key waits in a channel's spool (no second copy), and
+    answers `suppressed`; nothing was sent, so the relay still answers the loss."""
+    root = tmp_path / "alerts"
+    Wire(tg=down, po=down).install(world, root)
+    assert page(world, priority=5).status_code == 503
+    r = page(world, priority=5)
+    assert r.status_code == 503 and r.json()["error"] == "PAGE_LOST"
+    assert spooled(root, "pushover") == 1 and spooled(root, "telegram") == 1  # no second copy
 
 
 def test_relay_503_page_lost_is_a_loss_not_a_spool(world: World, tmp_path: Path) -> None:
@@ -145,11 +184,13 @@ def test_relay_503_page_lost_is_a_loss_not_a_spool(world: World, tmp_path: Path)
 
 def test_relay_an_earlier_priority_5_page_unsent_after_60_s_is_a_503(world: World, tmp_path: Path) -> None:
     """Core 0.3.0 raises an earlier loss to the next caller: a priority-5 page spooled on every channel and sent on
-    none within 60 s. The relay answers that caller 503 `PAGE_LOST` too (fail closed), never 200."""
+    none within 60 s. Core has no call to settle that page's 60 s marker after the relay answered its own 503, so
+    with no flush thread in between the next caller is answered 503 `PAGE_LOST` too (fail closed), never 200. In
+    `serve` the 30 s flush thread is normally the caller that finds it (`test_alerts_flush.py`)."""
     root = tmp_path / "alerts"
     clock = Clock()
     Wire(tg=down, po=down).install(world, root, clock=clock)
-    assert page(world, priority=5).json()["status"] == "spooled"
+    assert page(world, priority=5).status_code == 503  # its own answer: the loss, once
     clock.t += 61
     r = page(world, priority=3, key="later")
     assert r.status_code == 503 and r.json()["error"] == "PAGE_LOST"

@@ -17,7 +17,8 @@ from quantdesk_core.hc import HealthChecks
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from quantdesk_api import audit, contracts, jobs, logs, migrate
+from quantdesk_api import alerts_relay, audit, contracts, jobs, logs, migrate
+from quantdesk_api.alerts_flush import AlertsFlush
 from quantdesk_api.app import create_app
 from quantdesk_api.config import SECRET_HC, Runtime, StartupError, database_url, load_config
 from quantdesk_api.control import FALLBACK_FILE
@@ -63,6 +64,12 @@ def build_watch(state: AppState) -> DeskWatch | None:
         logs.log_event("desk_watch", outcome="no_deadman")
         return None
     return DeskWatch(state, hc)
+
+
+def build_flush(state: AppState) -> AlertsFlush:
+    """The periodic flush of the pager spools for `serve`. It builds the api's `Alerts` each round as the relay does,
+    so a pager that cannot be built is logged each round, not a reason to stop serving (kill and disarm must work)."""
+    return AlertsFlush(state, lambda: alerts_relay.alerts_for(state))
 
 
 def downgrade_engine(environ: Mapping[str, str], runtime: Runtime) -> Engine:
@@ -123,7 +130,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             # One process: uvicorn is given the app object and no `workers`, so it cannot fork more (it needs an import
             # string for that), and the desk watch in the lifespan runs once; its file lock covers any second process.
             uvicorn.run(
-                create_app(state, build_watch(state)),
+                create_app(state, build_watch(state), build_flush(state)),
                 host=host,
                 port=8000,
                 log_config=None,

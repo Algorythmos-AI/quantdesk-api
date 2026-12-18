@@ -10,8 +10,10 @@ The answer is `{status, channels}`. `status` keeps its meaning for every reader:
 page, `spooled` when none did and it waits in a spool, `suppressed` when the key already paged today. `channels` names
 each channel the priority goes to, with `sent`, `spooled`, `suppressed` (it took this key earlier today), `failed` (it
 refused the page or could not spool it) or `not_configured` (no usable Pushover pair). A priority-5 page that no channel
-sent or spooled, or any call that finds an earlier priority-5 page unsent after 60 s, is the 503 `PAGE_LOST` core's
-relay client reads as a loss.
+sent, or any call that finds an earlier priority-5 page unsent after 60 s, is the 503 `PAGE_LOST` core's relay client
+reads as a loss: `PAGE_NOT_SPOOLED` when no channel could spool it either, `PAGE_NOT_SENT` when it waits in a spool
+(the api keeps that copy and retries it; core's client counts any 2xx as sent, so `200 spooled` would hide the loss).
+Priorities 1-4 keep `200 spooled`. The periodic flush (`alerts_flush`) retries the spools every 30 s.
 """
 
 from __future__ import annotations
@@ -45,7 +47,8 @@ class AlertIn(BaseModel):
     at: AwareDatetime
 
 
-def _alerts(state: AppState) -> Alerts:
+def alerts_for(state: AppState) -> Alerts:
+    """The api's `Alerts` (direct mode, from the secret files), or the one a test injects."""
     if state.alerts_factory is not None:
         built: Alerts = state.alerts_factory()
         return built
@@ -104,7 +107,7 @@ def _channels(alerts: Alerts, priority: int, latch: str, before: dict[str, str])
 
 
 def relay(state: AppState, req: AlertIn, key_id: str) -> dict[str, Any]:
-    alerts = _alerts(state)
+    alerts = alerts_for(state)
     key = "engine:" + (scrub(req.key)[:64] or "page")  # sanitised again here: an engine's own scrub is not trusted
     day = state.now().astimezone(ET).date()
     latch = f"{key}:{day.isoformat()}"  # core's once-per-day latch for this key
@@ -116,6 +119,21 @@ def relay(state: AppState, req: AlertIn, key_id: str) -> dict[str, Any]:
         raise ApiError(503, "PAGE_LOST", "PAGE_LOST", "PAGE_NOT_SPOOLED") from e
     channels = _channels(alerts, req.priority, latch, before)
     took = channels.values()
+    if req.priority >= 5 and not any(o in ("sent", "suppressed") for o in took):
+        # W4: core's relay client counts any 2xx as sent, so a priority-5 page sent on no channel (spooled, or held
+        # behind an earlier copy) is a loss for the engine. The spooled copies stay: the api keeps retrying them.
+        # A priority-5 latch is only ever a channel that sent the page, so `suppressed` here means delivered.
+        log_event(
+            "alert",
+            level=logging.ERROR,
+            outcome="lost_spooled",
+            key_id=key_id,
+            page_key=key,
+            priority=req.priority,
+            spooled_total=alerts.spool_count(),
+            **channels,
+        )
+        raise ApiError(503, "PAGE_LOST", "PAGE_LOST", "PAGE_NOT_SENT")
     status = "suppressed" if not fired else ("sent" if "sent" in took else "spooled")
     outcome = status if fired or any(o in ("sent", "spooled", "suppressed") for o in took) else "not_taken"
     log_event(

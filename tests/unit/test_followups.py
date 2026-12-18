@@ -88,7 +88,7 @@ def test_alerts_once_per_key_per_day(world: World, tmp_path: Path) -> None:
 
 def test_alerts_are_spooled_when_telegram_fails(world: World, tmp_path: Path) -> None:
     with_pager(world, tmp_path, fail=True)
-    r = page(world)
+    r = page(world, priority=4)  # a priority-5 page sent on no channel is a 503 (test_alerts_relay.py)
     assert r.status_code == 200
     assert r.json() == {"status": "spooled", "channels": {"pushover": "not_configured", "telegram": "spooled"}}
     # core 0.3.0 spools in a folder per channel

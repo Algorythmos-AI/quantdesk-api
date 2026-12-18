@@ -33,6 +33,8 @@ SECRET_INGEST_KEYS: Final = "qd_ingest_keys"  # noqa: S105 — a file name, not 
 SECRET_TOTP: Final = "qd_totp_secret"  # noqa: S105 — a file name, not a value
 SECRET_TELEGRAM_TOKEN: Final = "qd_telegram_bot_token"  # noqa: S105 — a file name, not a value
 SECRET_TELEGRAM_CHAT: Final = "qd_telegram_chat_id"  # noqa: S105 — a file name, not a value
+SECRET_PUSHOVER_TOKEN: Final = "qd_pushover_app_token"  # noqa: S105 — a file name, not a value; optional (core)
+SECRET_PUSHOVER_USER: Final = "qd_pushover_user_key"  # noqa: S105 — a file name, not a value; optional (core)
 SECRET_HC: Final = "qd_hc_ping_key"  # noqa: S105 — a file name, not a value
 SECRET_DB: Final = "qd_api_db_password"  # noqa: S105 — a file name, not a value
 

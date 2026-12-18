@@ -64,6 +64,22 @@ def test_the_digest_exits_zero_and_pings_success_so_a_degraded_desk_pages_once(
         assert "execution" in alerts.sent[0][1]
 
 
+def test_the_digest_exits_1_when_core_reports_an_earlier_priority_5_page_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Core 0.3.0's `notify` raises PageLostError after sending the digest when an earlier priority-5 page went out on
+    no channel within 60 s. The job must not crash with a traceback nor exit 0: it exits 1 so `OnFailure` pages."""
+    from quantdesk_core.alerts import PageLostError
+
+    class _Lost(_Alerts):
+        def notify(self, title: str, body: str, priority: int) -> None:
+            super().notify(title, body, priority)
+            raise PageLostError()
+
+    monkeypatch.setattr(health, "aggregate", lambda _state, _s: _report("ok", [("execution", "ok")]))
+    alerts, hc = _Lost(), _HC()
+    assert jobs.run_digest(_State(), alerts, hc) == 1  # type: ignore[arg-type]
+    assert len(alerts.sent) == 1 and hc.pings == [(jobs.SLUG_DIGEST, "", alerts.sent[0][1])]
+
+
 SERVICES = ["execution", "market-data", "gap-hunter", "options-clone", "research", "console", "engine-a", "engine-b"]
 
 

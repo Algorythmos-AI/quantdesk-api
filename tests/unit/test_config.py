@@ -107,7 +107,15 @@ def test_secret_names_are_core_style_qd_files(world: World) -> None:
         config.SECRET_TOTP,
         config.SECRET_TELEGRAM_TOKEN,
         config.SECRET_TELEGRAM_CHAT,
+        config.SECRET_PUSHOVER_TOKEN,
+        config.SECRET_PUSHOVER_USER,
         config.SECRET_HC,
         config.SECRET_DB,
     ):
         assert re.fullmatch(r"qd_[a-z0-9_]{1,60}", name)
+
+
+def test_the_pushover_secret_names_are_the_files_core_reads(world: World) -> None:
+    from quantdesk_core import pushover
+
+    assert (config.SECRET_PUSHOVER_TOKEN, config.SECRET_PUSHOVER_USER) == (pushover.TOKEN_FILE, pushover.USER_FILE)

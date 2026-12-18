@@ -58,7 +58,10 @@ def page(w: World, machine: str = "engine-alerts", **over: Any) -> Any:
 def test_alerts_sanitiser_is_applied_again_server_side(world: World, tmp_path: Path) -> None:
     seen = with_pager(world, tmp_path)
     r = page(world, body="Bought AAPL at $123.45 in acct ABC12345 see https://x.example/y")
-    assert r.status_code == 200 and r.json() == {"status": "sent"}
+    assert r.status_code == 200 and r.json() == {
+        "status": "sent",
+        "channels": {"pushover": "not_configured", "telegram": "sent"},
+    }
     text = seen[0].content.decode()
     for leak in ("AAPL", "123.45", "ABC12345", "https://", "x.example"):
         assert leak not in text, leak
@@ -86,8 +89,10 @@ def test_alerts_once_per_key_per_day(world: World, tmp_path: Path) -> None:
 def test_alerts_are_spooled_when_telegram_fails(world: World, tmp_path: Path) -> None:
     with_pager(world, tmp_path, fail=True)
     r = page(world)
-    assert r.status_code == 200 and r.json() == {"status": "spooled"}
-    assert len(list((tmp_path / "alerts" / "spool").glob("*.json"))) == 1
+    assert r.status_code == 200
+    assert r.json() == {"status": "spooled", "channels": {"pushover": "not_configured", "telegram": "spooled"}}
+    # core 0.3.0 spools in a folder per channel
+    assert len(list((tmp_path / "alerts" / "spool" / "telegram").glob("*.json"))) == 1
 
 
 def test_alerts_are_refused_without_the_alerts_scope_and_with_a_bad_body(world: World, tmp_path: Path) -> None:
@@ -288,4 +293,6 @@ def test_alerts_a_lost_priority_5_page_is_a_503_so_the_engine_fails_closed(world
     alerts = Lost(tmp_path / "alerts", TARGET)
     object.__setattr__(world.state, "alerts_factory", lambda: alerts)
     r = page(world)
-    assert r.status_code == 503 and r.json()["codes"] == ["PAGE_LOST", "PAGE_NOT_SPOOLED"]
+    # core's relay client reads `error` on a 503 to tell a loss from a spool (W4)
+    assert r.status_code == 503 and r.json()["error"] == "PAGE_LOST"
+    assert r.json()["codes"] == ["PAGE_LOST", "PAGE_NOT_SPOOLED"]

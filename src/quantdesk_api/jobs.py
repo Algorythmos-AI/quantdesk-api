@@ -13,6 +13,7 @@ Both exit non-zero on failure, so the host's unit shows it and `OnFailure` pages
 from __future__ import annotations
 
 import contextlib
+import logging
 import sys
 from typing import Final
 
@@ -96,11 +97,19 @@ def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
     # and pings success: a non-zero exit would make systemd's OnFailure page again through qd-alert@, and a /fail ping
     # would make healthchecks.io page a third time. The healthchecks check says "the digest ran", nothing more; a
     # digest that cannot be built still fails the job (the exception path above this line).
+    # Core 0.3.0 raises an earlier loss to the next caller of the shared spool: a priority-5 page (a relayed engine
+    # page, the anchor's) sent on no channel within 60 s. The digest itself went out first; the job then exits 1 so
+    # the host's `OnFailure` pages through its own channels, which is the one path left for that loss.
+    lost = False
     if alerts is not None:
-        alerts.notify("QuantDesk health digest", msg, 2 if ok else 4)
+        try:
+            alerts.notify("QuantDesk health digest", msg, 2 if ok else 4)
+        except PageLostError:
+            lost = True
+            log_event("digest", level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
     if hc is not None:
         hc.ping(SLUG_DIGEST, "", msg)
-    return 0
+    return 1 if lost else 0
 
 
 def main_error(code: str) -> int:

@@ -1,17 +1,31 @@
 """`POST /internal/alerts`: the engines have no internet, so they page through the api.
 
 Body `{key, priority, title, message, at}` (core's relay client). Title and message go through core's sanitiser again
-(an engine's own scrub is not trusted); the key is scrubbed too, then core's once-per-key-per-New-York-day rule, then Telegram. When Telegram cannot be
-reached core spools the page and the next one flushes it. Only a machine key with the `alerts` scope may call it.
+(an engine's own scrub is not trusted); the key is scrubbed too, then core's once-per-key-per-New-York-day rule, then
+the channels core routes the priority to: Pushover and Telegram for 4 and 5, Telegram alone for 1-3 (core 0.3.0,
+decision D-031). A channel that cannot be reached spools the page in its own folder (`spool/<channel>/`) and the next
+page flushes it. Only a machine key with the `alerts` scope may call it.
+
+The answer is `{status, channels}`. `status` keeps its meaning for every reader: `sent` when some channel delivered the
+page, `spooled` when none did and it waits in a spool, `suppressed` when the key already paged today. `channels` names
+each channel the priority goes to, with `sent`, `spooled`, `suppressed` (it took this key earlier today), `failed` (it
+refused the page or could not spool it) or `not_configured` (no usable Pushover pair). A priority-5 page that no channel
+sent or spooled, or any call that finds an earlier priority-5 page unsent after 60 s, is the 503 `PAGE_LOST` core's
+relay client reads as a loss.
 """
 
 from __future__ import annotations
 
+import contextlib
+import json
 import logging
+from pathlib import Path
 from typing import Any
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from quantdesk_core import pushover
 from quantdesk_core.alerts import Alerts, PageLostError
+from quantdesk_core.clock import ET
 from quantdesk_core.config import ConfigError
 from quantdesk_core.sanitise import scrub
 
@@ -43,17 +57,75 @@ def _alerts(state: AppState) -> Alerts:
         raise ApiError(503, "PAGER_UNAVAILABLE") from e
 
 
+def _latches(alerts: Alerts, latch: str) -> dict[str, str]:
+    """Each channel that holds core's latch for `latch`, with how it took the page (`sent` or `spooled`). Core keeps
+    them in `state.json` as `<channel>|<latch>`; an unreadable file reads as no latch (the page is then not reported
+    as taken by a channel that did not take it)."""
+    try:
+        state = json.loads((alerts.root / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, str] = {}
+    for ch in alerts.channels_configured:
+        held = state.get(f"{ch}|{latch}") if isinstance(state, dict) else None
+        if isinstance(held, dict) and held.get("firing") and isinstance(held.get("via"), str):
+            out[ch] = held["via"]
+    return out
+
+
+def _waits(spool: Path, latch: str) -> bool:
+    """A page for `latch` waits in this channel's spool folder."""
+    with contextlib.suppress(OSError):
+        for f in spool.glob("*.json"):
+            with contextlib.suppress(OSError, ValueError):
+                doc = json.loads(f.read_text(encoding="utf-8"))
+                if isinstance(doc, dict) and doc.get("latch") == latch:
+                    return True
+    return False
+
+
+def _channels(alerts: Alerts, priority: int, latch: str, before: dict[str, str]) -> dict[str, str]:
+    """Per channel the priority goes to: who took the page. Read from core's per-channel latches and spool folders,
+    because core answers a page with one boolean."""
+    after = _latches(alerts, latch)
+    out: dict[str, str] = {}
+    for ch, _level in pushover.PRIORITY_TABLE[priority]:
+        if ch not in alerts.channels_configured:
+            out[ch] = "not_configured"
+        elif after.get(ch) == "sent" and before.get(ch) != "sent":
+            out[ch] = "sent"
+        elif _waits(alerts.root / "spool" / ch, latch):
+            out[ch] = "spooled"
+        elif ch in before:
+            out[ch] = "suppressed"
+        else:
+            out[ch] = "failed"
+    return out
+
+
 def relay(state: AppState, req: AlertIn, key_id: str) -> dict[str, Any]:
     alerts = _alerts(state)
-    spool = alerts.root / "spool"
-    before = len(list(spool.glob("*.json"))) if spool.is_dir() else 0
     key = "engine:" + (scrub(req.key)[:64] or "page")  # sanitised again here: an engine's own scrub is not trusted
+    day = state.now().astimezone(ET).date()
+    latch = f"{key}:{day.isoformat()}"  # core's once-per-day latch for this key
+    before = _latches(alerts, latch)
     try:
-        fired = alerts.once_per_day(key, req.title or "QuantDesk engine page", req.message, req.priority)
-    except PageLostError as e:  # neither delivered nor spooled: say so, so the engine fails closed
-        log_event("alert", outcome="lost", key_id=key_id, page_key=req.key, level=logging.ERROR)
+        fired = alerts.once_per_day(key, req.title or "QuantDesk engine page", req.message, req.priority, day=day)
+    except PageLostError as e:  # sent on no channel and spooled on none, or an earlier one unsent after 60 s
+        log_event("alert", outcome="lost", key_id=key_id, page_key=key, level=logging.ERROR)
         raise ApiError(503, "PAGE_LOST", "PAGE_LOST", "PAGE_NOT_SPOOLED") from e
-    after = len(list(spool.glob("*.json"))) if spool.is_dir() else 0
-    status = "suppressed" if not fired else ("spooled" if after > before else "sent")
-    log_event("alert", outcome=status, key_id=key_id, page_key=req.key, priority=req.priority)
-    return {"status": status}
+    channels = _channels(alerts, req.priority, latch, before)
+    took = channels.values()
+    status = "suppressed" if not fired else ("sent" if "sent" in took else "spooled")
+    outcome = status if fired or any(o in ("sent", "spooled", "suppressed") for o in took) else "not_taken"
+    log_event(
+        "alert",
+        level=logging.ERROR if outcome == "not_taken" else logging.INFO,
+        outcome=outcome,
+        key_id=key_id,
+        page_key=key,
+        priority=req.priority,
+        spooled_total=alerts.spool_count(),
+        **channels,
+    )
+    return {"status": status, "channels": channels}

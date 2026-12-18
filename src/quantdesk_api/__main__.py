@@ -42,9 +42,12 @@ def build_state(environ: Mapping[str, str], runtime: Runtime) -> AppState:
 
 
 def _pagers(runtime: Runtime) -> tuple[Alerts | None, HealthChecks | None]:
+    """The anchor and digest jobs' pager, under their own role (`jobs.ROLE`, core 0.3.1 `owner`), and dead-man."""
     alerts = hc = None
     try:
-        alerts = Alerts.from_secrets(runtime.data_dir / "alerts", runtime.secrets_dir, proxy=runtime.proxy_url)
+        alerts = Alerts.from_secrets(
+            runtime.data_dir / "alerts", runtime.secrets_dir, proxy=runtime.proxy_url, owner=jobs.ROLE
+        )
     except ConfigError:
         logs.log_event("job", outcome="no_pager")
     try:
@@ -67,8 +70,9 @@ def build_watch(state: AppState) -> DeskWatch | None:
 
 
 def build_flush(state: AppState) -> AlertsFlush:
-    """The periodic flush of the pager spools for `serve`. It builds the api's `Alerts` each round as the relay does,
-    so a pager that cannot be built is logged each round, not a reason to stop serving (kill and disarm must work)."""
+    """The periodic flush of the pager spools for `serve`, on the api's one `Alerts` (role `api`), shared with the relay
+    (`alerts_relay.alerts_for`). A pager that cannot be built is logged and tried again each round, not a reason to
+    stop serving (kill and disarm must work)."""
     return AlertsFlush(state, lambda: alerts_relay.alerts_for(state))
 
 

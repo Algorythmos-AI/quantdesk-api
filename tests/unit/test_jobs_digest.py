@@ -17,9 +17,13 @@ from quantdesk_api import health, jobs
 class _Alerts:
     def __init__(self) -> None:
         self.sent: list[tuple[str, str, int]] = []
+        self.exits: list[bool] = []
 
     def notify(self, title: str, body: str, priority: int) -> None:
         self.sent.append((title, body, priority))
+
+    def flush_and_check(self, *, exiting: bool = False) -> None:  # the job's exit check (core 0.3.1)
+        self.exits.append(exiting)
 
 
 class _HC:
@@ -63,6 +67,7 @@ def test_the_digest_exits_zero_and_pings_success_so_a_degraded_desk_pages_once(
     alerts, hc = _Alerts(), _HC()
     rc = jobs.run_digest(_State(), alerts, hc)  # type: ignore[arg-type]
     assert rc == 0, "a non-zero exit makes qd-alert@ page a second time"
+    assert alerts.exits == [True], "the digest ends with core's exit check"
     assert [p for _t, _b, p in alerts.sent] == [priority]
     assert hc.pings == [(jobs.SLUG_DIGEST, "", alerts.sent[0][1])], "a /fail ping would page a third time"
     if status != "ok":
@@ -70,8 +75,8 @@ def test_the_digest_exits_zero_and_pings_success_so_a_degraded_desk_pages_once(
 
 
 def test_the_digest_exits_1_when_core_reports_an_earlier_priority_5_page_lost(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Core 0.3.0's `notify` raises PageLostError after sending the digest when an earlier priority-5 page went out on
-    no channel within 60 s. The job must not crash with a traceback nor exit 0: it exits 1 so `OnFailure` pages."""
+    """Core's `notify` raises PageLostError after sending the digest when an earlier priority-5 page went out on no
+    channel in time (another role's page: 120 s after it was raised, core 0.3.1). The job must not crash with a traceback nor exit 0: it exits 1 so `OnFailure` pages."""
     from quantdesk_core.alerts import PageLostError
 
     class _Lost(_Alerts):
@@ -83,6 +88,21 @@ def test_the_digest_exits_1_when_core_reports_an_earlier_priority_5_page_lost(mo
     alerts, hc = _Lost(), _HC()
     assert jobs.run_digest(_State(), alerts, hc) == 1  # type: ignore[arg-type]
     assert len(alerts.sent) == 1 and hc.pings == [(jobs.SLUG_DIGEST, "", alerts.sent[0][1])]
+
+
+def test_the_digest_exits_1_when_its_exit_check_finds_a_lost_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same rule for a loss the exit check finds after the digest's own page went out."""
+    from quantdesk_core.alerts import PageLostError
+
+    class _LostAtExit(_Alerts):
+        def flush_and_check(self, *, exiting: bool = False) -> None:
+            super().flush_and_check(exiting=exiting)
+            raise PageLostError()
+
+    monkeypatch.setattr(health, "aggregate", lambda _state, _s: _report("ok", [("execution", "ok")]))
+    alerts, hc = _LostAtExit(), _HC()
+    assert jobs.run_digest(_State(), alerts, hc) == 1  # type: ignore[arg-type]
+    assert len(alerts.sent) == 1 and alerts.exits == [True]
 
 
 SERVICES = ["execution", "market-data", "gap-hunter", "options-clone", "research", "console", "engine-a", "engine-b"]

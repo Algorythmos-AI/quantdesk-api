@@ -22,6 +22,7 @@ from quantdesk_api.app import create_app
 from quantdesk_api.config import SECRET_HC, Runtime, StartupError, database_url, load_config
 from quantdesk_api.control import FALLBACK_FILE
 from quantdesk_api.db import make_engine, make_sessionmaker
+from quantdesk_api.desk_watch import DeskWatch
 from quantdesk_api.jobs import ANCHORS_FILE
 from quantdesk_api.state import AppState
 from quantdesk_api.timeutil import utcnow
@@ -50,6 +51,18 @@ def _pagers(runtime: Runtime) -> tuple[Alerts | None, HealthChecks | None]:
     except ConfigError:
         logs.log_event("job", outcome="no_deadman")
     return alerts, hc
+
+
+def build_watch(state: AppState) -> DeskWatch | None:
+    """The desk watch for `serve`, pinging with the api's existing ping key (`qd_hc_ping_key`). Without the key the api
+    still serves (kill and disarm must keep working); the checks then get no pings and healthchecks.io pages."""
+    runtime = state.runtime
+    try:
+        hc = HealthChecks(read_secret(SECRET_HC, runtime.secrets_dir), "api", proxy=runtime.proxy_url)
+    except ConfigError:
+        logs.log_event("desk_watch", outcome="no_deadman")
+        return None
+    return DeskWatch(state, hc)
 
 
 def downgrade_engine(environ: Mapping[str, str], runtime: Runtime) -> Engine:
@@ -107,8 +120,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logs.log_event("init", journal=what, created=made)
         if cmd == "serve":
             host = "0.0.0.0"  # noqa: S104 — the container's own network; the compose file publishes nothing
+            # One process: uvicorn is given the app object and no `workers`, so it cannot fork more (it needs an import
+            # string for that), and the desk watch in the lifespan runs once; its file lock covers any second process.
             uvicorn.run(
-                create_app(state),
+                create_app(state, build_watch(state)),
                 host=host,
                 port=8000,
                 log_config=None,

@@ -139,6 +139,50 @@ the sender's tick, its retries (core's publisher waits 2 s, then 4 s), the netwo
     `version` and `checks`.
 - The same `clock_skew_s` is in `/metrics` `heartbeats`.
 
+## Desk watch (dead-man checks)
+
+`serve` starts one watcher in its own thread (never on the event loop: core's `HealthChecks` is synchronous and the
+loop also serves the alert relay). Every 60 s it reads the api's own arm record (the audit chain, as `/control/state`
+serves it) and execution's stored snapshots, and pings two healthchecks.io checks through core's `HealthChecks` with
+the existing ping key `qd_hc_ping_key` (no new secret): success, or `/fail` with one reason word as the body (core puts
+`host api` in front; never a symbol, price, quantity, account or host name).
+
+| Check | Fails with | When |
+|---|---|---|
+| `qd-api-desk-watch` | `SNAPSHOT_STALE` | the desk is watched (an account armed by the api's record, or its newest snapshot holds a position) and that account's newest snapshot is older than 120 s (or there is none). Age is the older of `as_of` and arrival. The snapshot's own `armed` flag is not used |
+| | `POSITION_UNPROTECTED` | while watched and **inside the regular session only** (open to close from market-data's calendar; Mon-Fri 09:30-16:00 New York when it cannot say): a position an engine lists shows `protected_at_broker` other than true (false, null or missing) in the newest snapshot and every one before it, with at least two snapshots in that run, for over 60 s. The run is timed from the older of its first snapshot's `as_of` and arrival, or from the open if that is later: a hold carried over the night gets 60 s after the open for execution to place the day's stops again. Outside the session a hold needs only freshness (option stops are day orders and lapse at the close; execution pages that hold itself). A broker position no engine lists (`broker_position_count`) makes the desk watched but is not checked for protection here: execution's reconcile owns it (`UNKNOWN_POSITION`) |
+| `qd-api-clone-heartbeat` | `HEARTBEAT_STALE` | on a session day from 09:25 New York to the close (from market-data's calendar), while options_clone has a budget in an unexpired arm record or holds a position: the clone's `slo.heartbeat_age_s` in the newest snapshot is null or over 30 s (execution's `heartbeat_max_s`), or the newest snapshot does not list the clone, or is older than 120 s. If the calendar cannot say whether today is a session, a weekday counts as one, to 16:00; Saturday and Sunday do not |
+| both | `DB_UNREADABLE` | the database cannot be read (each read has a 5 s statement timeout on Postgres) |
+
+- A check fails when 2 of its last 3 ticks were bad. A bad tick short of that sends no ping at all, never a success,
+  so one slow query does not page and an outage is never reported healthy; healthchecks.io's grace covers the gap.
+- Not watched (disarmed and flat, a weekend): `qd-api-desk-watch` pings success (`quiet`); outside its window
+  `qd-api-clone-heartbeat` pings success (`not_due`). Both are pinged every minute, all week.
+- An exception inside a tick is logged as `desk_watch_error` with its class only, sends nothing, and the next tick runs.
+  An exception judging one check is logged with that check's slug and silences only that check (its grace pages);
+  the other check still pings.
+  A thread that has died sends nothing, and healthchecks.io pages after the grace.
+- It only reads: no row, no arm, disarm or kill. Without the ping key the api still serves (`desk_watch` `no_deadman`
+  in the log) and the checks page for lack of pings.
+- One watcher: the image runs one uvicorn process (an app object, no `workers`), the `job` service never starts the app,
+  and the watcher holds an advisory lock on `/data/desk-watch.lock`; a second process on the same data folder pings
+  nothing until it holds the lock. Shutdown asks the thread to stop and waits for it at most 15 s, best effort: a tick
+  can take longer (a few 5 s reads, calendar calls, two 5 s pings), and the thread is a daemon that ends with the process.
+
+**Owner steps.** Create both checks in the healthchecks.io `quantdesk` project, exactly these slugs, before deploying
+the image that pings them (until then the pings answer 404 and nothing pages):
+
+| Slug | Kind | Period | Grace | Tier | Integrations |
+|---|---|---|---|---|---|
+| `qd-api-desk-watch` | Simple | 1 min | 2 min | URGENT | Pushover (emergency priority) and Telegram |
+| `qd-api-clone-heartbeat` | Simple | 1 min | 2 min | URGENT | Pushover (emergency priority) and Telegram |
+
+Simple, not Cron: the watcher pings both checks every minute, every day of the week (success outside their windows),
+so a fixed 1-minute period is the whole schedule. The New York hours live in the watcher, not in healthchecks.io; if a
+Cron kind is used instead it must be `* * * * *` in America/New_York, which is the same thing. The ping key is the one in `qd_hc_ping_key` already mounted on the
+`api` service (from `/run/quantdesk/secrets/api/qd_hc_ping_key`); `hc-ping.com` is already in the api's egress
+allowlist.
+
 ## Journals
 
 `/data/control-fallback.jsonl` (a kill that took effect while the audit chain was down) and `/data/audit-anchors.jsonl` are core
@@ -156,7 +200,7 @@ Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_R
 | `qd_api_db_password` | the Postgres role's password (the api only ever builds a Postgres URL) |
 | `qd_ingest_keys` | JSON `{"<key id>": "<secret>"}` for every machine key |
 | `qd_totp_secret` | the arming step-up secret, base32 |
-| `qd_telegram_bot_token`, `qd_telegram_chat_id`, `qd_hc_ping_key` | Telegram pages (own and relayed) and the dead-man pings for the jobs |
+| `qd_telegram_bot_token`, `qd_telegram_chat_id`, `qd_hc_ping_key` | Telegram pages (own and relayed), and the healthchecks.io ping key for the jobs' dead-man pings and the desk watch |
 
 **Kill file:** the api writes core's `<control dir>/ROOT` (root) or `<control dir>/<engine>` as the contract's `kill` JSON record, never a touched `KILL`.
 

@@ -88,6 +88,7 @@ def snapshot_of(state: AppState, s: Session, engine: str) -> dict[str, Any]:
                 "stale": age > state.config.snapshot_stale_s,  # a stale source is never shown as current
                 "state": r.state,
                 "account": desk.account_fields(s, r.snapshot_id),
+                **desk.snapshot_env(s, r.snapshot_id),
             }
         )
     return {"snapshots": out}

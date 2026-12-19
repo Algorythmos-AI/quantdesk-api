@@ -5,7 +5,10 @@ Nothing here reads a secret from the environment. The environment holds only non
 `QD_DB_NAME`, `QD_DB_USER`). The database password is the secret file `qd_api_db_password`.
 
 The policy file (`api.json`) is required and closed: a missing or malformed one stops the api from starting, because
-without it the owner's identity and the arming ceilings are unknown. Its ceilings have no defaults on purpose.
+without it the owner's identity and the arming ceilings are unknown. Its ceilings have no defaults on purpose, and
+neither has its `env` (D-032): the account's environment, `live` or `paper`, written by the owner beside its one
+account ref. Nothing else in the api names an environment; the arm handler writes it into the record and refuses an
+arming whose dialog showed another one (`ENV_MISMATCH`).
 """
 
 from __future__ import annotations
@@ -18,7 +21,7 @@ from pathlib import Path
 from typing import Final
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from quantdesk_core.config import SECRETS_DIR, ConfigError, read_secret
+from quantdesk_core.config import SECRETS_DIR, ConfigError, Environment, parse_environment, read_secret
 from sqlalchemy.engine import URL
 
 ENGINE_RE: Final = re.compile(r"[a-z][a-z0-9_]{1,23}")
@@ -80,10 +83,19 @@ class ServiceExpectation(_Strict):
 class ApiConfig(_Strict):
     access: AccessConfig
     ceilings: Ceilings
-    account_refs: list[str] = Field(min_length=1, max_length=8)
+    env: Environment  # D-032: the account's environment, the owner's word in this file; no default
+    account_refs: list[str] = Field(min_length=1, max_length=1)  # one account at a time (D-032 Q11)
     engines: list[str] = Field(min_length=1, max_length=16)
     expected_services: dict[str, ServiceExpectation] = Field(min_length=1)
     snapshot_stale_s: int = Field(default=90, ge=5, le=3600)
+
+    @field_validator("env", mode="before")
+    @classmethod
+    def _env(cls, v: object) -> Environment:
+        try:
+            return parse_environment(v)  # exactly "live" or "paper": no other case, no padding, no default
+        except ConfigError as e:
+            raise ValueError("env: live or paper") from e
 
     @field_validator("account_refs")
     @classmethod

@@ -94,7 +94,7 @@ def test_d032_arm_request_env_mismatch_422(world: World) -> None:
     with w.state.session_factory() as s:
         assert s.get(StepUpState, 1).last_counter == 0  # type: ignore[union-attr]
     rows = w.client.get("/audit", headers=w.owner()).json()["rows"]
-    assert any(x["action"] == "arm_refused" and x["payload"]["codes"] == ["ENV_MISMATCH"] for x in rows)
+    assert any(x["action"] == "arm_refused" and json.loads(x["payload"])["codes"] == ["ENV_MISMATCH"] for x in rows)
     assert w.arm(account_ref="paper-main", env="paper").status_code == 200
 
 

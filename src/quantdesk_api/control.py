@@ -17,7 +17,8 @@ Effects:
              anyway (unknown engine, a `lower_to` that is not lower, an unreadable file with `lower_to`) is refused
              before the code is consumed. Without the database or a writable chain nothing is cleared.
 
-Arming is refused above the ceilings in the policy file, for a dollar limit or listed budget of zero or below $1, or
+Arming is refused when the request's `env` (what the owner's dialog showed) is not the policy file's (`ENV_MISMATCH`,
+D-032), above the ceilings in the policy file, for a dollar limit or listed budget of zero or below $1, or
 fewer than one position (`ARM_ZERO_LIMIT`), for an unknown account or engine, while any kill is in force, while an
 unexpired arming exists (disarm first), and for more than the shortest of the ceiling and 24 hours.
 """
@@ -67,6 +68,7 @@ class BudgetIn(_Req):
 
 class ArmRequest(_Req):
     account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
+    env: Literal["live", "paper"]  # what the owner's dialog showed (D-032); it must be the api's own `env`
     budgets: list[BudgetIn] = Field(min_length=1, max_length=16)
     per_trade_max_loss_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
     per_day_max_loss_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
@@ -224,6 +226,8 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
     codes: list[str] = []
     if req.account_ref not in cfg.account_refs:
         codes.append("UNKNOWN_ACCOUNT_REF")
+    if req.env != cfg.env.value:  # the dialog showed another environment than this api's account (D-032)
+        codes.append("ENV_MISMATCH")
     engines = [b.engine for b in req.budgets]
     if any(e not in cfg.engines for e in engines):
         codes.append("UNKNOWN_ENGINE")
@@ -280,7 +284,7 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
         "schema": "quantdesk/control@1",
         "type": "arm",
         "account_ref": req.account_ref,
-        "env": "live",
+        "env": cfg.env.value,  # the owner's api.json, never the request
         "budgets": [{"engine": b.engine, "usd": b.usd} for b in req.budgets],
         "per_trade_max_loss_usd": req.per_trade_max_loss_usd,
         "per_day_max_loss_usd": req.per_day_max_loss_usd,

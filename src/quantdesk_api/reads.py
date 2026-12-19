@@ -184,7 +184,9 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
     `-x` exit, `-f` flatten) carries the same intent id. A trade is booked when closing fills reach the entry's filled
     quantity. Realised dollars = (closing value - entry value) for a buy, the reverse for a sell, times 100 for an
     option; R = dollars / the intent's `risk.max_loss_usd`, read from the `intent_received` event, whose `raw` is the
-    intent as a JSON string. Without that intent, side and risk are unknown, so the trade is counted in `unpriced` and
+    intent as a JSON string. A broker-made OTO stop leg has no client id of ours: its fill rows come with a null client
+    order id and the leg's broker order id, and that leg is a closing one too (one leg per broker id; a null-id fill
+    without a broker id names no order and closes nothing). Without that intent, side and risk are unknown, so the trade is counted in `unpriced` and
     not listed (never guessed).
     """
     q = select(OrderEvent.intent_id).where(OrderEvent.event.in_(FILLS), OrderEvent.ts >= since)
@@ -211,16 +213,20 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
     for intent_id in sorted(by_intent):
         evs = by_intent[intent_id]
         legs: dict[str, list[OrderEvent]] = {}
+        stops: dict[str, list[OrderEvent]] = {}  # broker-made OTO stop legs, by the broker's order id
         for e in evs:
             m = CLIENT_ORDER_ID_RE.fullmatch(e.client_order_id or "")
             if m:
                 legs.setdefault(m.group(0), []).append(e)
+            elif e.client_order_id is None and e.event in FILLS and e.broker_order_id:
+                stops.setdefault(e.broker_order_id, []).append(e)
         entry = [
             (_last_fill(v), v)
             for k, v in legs.items()
             if CLIENT_ORDER_ID_RE.fullmatch(k) and k.split("-")[-1][0] == "e"
         ]
         closing = [(_last_fill(v), v) for k, v in legs.items() if k.split("-")[-1][0] in CLOSING_LEGS]
+        closing += [(_last_fill(v), v) for v in stops.values()]
         entry_fills = [f for f, _ in entry if f]
         close_fills = [f for f, _ in closing if f]
         if not entry_fills:

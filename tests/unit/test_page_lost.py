@@ -437,3 +437,22 @@ def test_every_serve_process_says_so_on_its_own_health(world: World, monkeypatch
     assert c["status"] == "down" and c["code"] == "PAGE_LOST"
     monkeypatch.setattr(page_lost, "_write", real)
     assert checks()["page_record"]["status"] == "down", "now written: on record until the owner clears it"
+
+
+@pytest.mark.parametrize("job", ["anchor", "digest"])
+def test_a_job_exits_1_only_because_it_holds_an_unwritten_loss(
+    world: World, monkeypatch: pytest.MonkeyPatch, job: str
+) -> None:
+    """Nothing else is wrong: the chain is intact, the digest is built, no page of this run is lost. The process holds
+    a loss it could not write (the folder still refuses it), so the job exits 1 and the host's `OnFailure` pages."""
+    run = jobs.run_anchor if job == "anchor" else jobs.run_digest
+    assert run(world.state, None, None) == 0, "the same run with nothing held exits 0"
+
+    def refused(*a: object, **k: object) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(page_lost, "_unrecorded", [])
+    monkeypatch.setattr(page_lost, "_write", refused)
+    page_lost.record(world.runtime.data_dir, world.state.now(), "relay")
+    assert page_lost._unrecorded, "the loss is held in the process, unwritten"
+    assert run(world.state, None, None) == 1

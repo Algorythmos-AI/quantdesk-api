@@ -1,0 +1,178 @@
+"""A priority-5 page the api could not deliver reaches the owner another way: `qd-api-page-lost` on healthchecks.io.
+
+The relay answers an engine's lost priority-5 page with 503 `PAGE_LOST`, and the engine has no egress: it can only
+journal it. The api's own pager is the same Pushover and Telegram pair that just failed, so a page of its own would be
+lost too. healthchecks.io is a separate channel. Every loss the api sees (the relay's 503, the flush thread's
+`page_lost`, a job's exit check) is recorded in `<data>/page-lost.json`, and the desk watch fails `qd-api-page-lost`
+with the fixed word `PAGE_LOST` from that record. The check stays failed until the owner runs
+`python -m quantdesk_api clear-page-lost`: it never heals by itself on a good tick, a later delivered page or a
+restart. It is a check of its own, so a held loss never masks a later `SNAPSHOT_STALE` on `qd-api-desk-watch`.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import create_engine
+
+from quantdesk_api import __main__ as entry
+from quantdesk_api import alerts_flush, jobs, page_lost
+from quantdesk_api.alerts_flush import AlertsFlush
+from quantdesk_api.db import make_sessionmaker
+from quantdesk_api.desk_watch import PAGE_LOST, SLUG_CLONE, SLUG_DESK, SLUG_PAGES, DeskWatch
+from tests.conftest import World
+from tests.unit.test_alerts_relay import Clock, Wire, down, page
+from tests.unit.test_alerts_roles import GRACE, production
+from tests.unit.test_desk_watch import _HC, _session
+
+
+def _watch(world: World, hc: _HC | None = None) -> DeskWatch:
+    return DeskWatch(world.state, hc or _HC(), session=_session())
+
+
+def _pages(sent: dict[str, tuple[str, str]]) -> tuple[str, str] | None:
+    return sent.get(SLUG_PAGES)
+
+
+def _record(world: World) -> Path:
+    return world.runtime.data_dir / page_lost.FILE
+
+
+def test_a_relayed_priority_5_page_lost_fails_qd_api_page_lost_while_the_desk_is_quiet(
+    world: World, tmp_path: Path
+) -> None:
+    """Disarmed and flat (the desk check is `quiet`), both channels down: the engine's priority-5 page is answered 503
+    and nothing else would ever tell the owner. The page check fails within two ticks, the desk check stays quiet."""
+    Wire(tg=down, po=down).install(world, tmp_path / "alerts")
+    w = _watch(world)
+    assert _pages(w.tick()) == ("", "none_lost")
+    assert page(world, priority=5).status_code == 503
+    w.tick()
+    sent = w.tick()
+    assert _pages(sent) == ("fail", PAGE_LOST)
+    assert sent[SLUG_DESK] == ("", "quiet"), "a page loss is its own check, never mixed into the desk's"
+
+
+def test_the_page_lost_check_stays_failed_across_ticks_a_delivered_page_and_a_restart(
+    world: World, tmp_path: Path
+) -> None:
+    """Never self-healing: twenty good minutes, a later page that goes out, and a new watcher (an api restart) all
+    leave it failed. Only the owner's clear ends it."""
+    wire = Wire(tg=down, po=down)
+    wire.install(world, tmp_path / "alerts")
+    assert page(world, priority=5).status_code == 503
+    w = _watch(world)
+    for _ in range(20):
+        world.clock.advance(60)
+        assert _pages(w.tick()) in (None, ("fail", PAGE_LOST))
+    assert _pages(w.tick()) == ("fail", PAGE_LOST)
+    wire.tg_handler = wire.po_handler = lambda req: (
+        Wire().tg_handler(req) if "telegram" in str(req.url) else Wire().po_handler(req)
+    )
+    assert page(world, priority=5, key="later").status_code == 200
+    assert _pages(w.tick()) == ("fail", PAGE_LOST)
+    restarted = _watch(world)
+    restarted.tick()
+    assert _pages(restarted.tick()) == ("fail", PAGE_LOST)
+
+
+def test_the_page_lost_check_clears_only_when_the_owner_runs_clear_page_lost(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    Wire(tg=down, po=down).install(world, tmp_path / "alerts")
+    assert page(world, priority=5).status_code == 503
+    w = _watch(world)
+    w.tick()
+    assert _pages(w.tick()) == ("fail", PAGE_LOST)
+    logged: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(page_lost, "log_event", lambda ev, **kw: logged.append((ev, kw)))
+    monkeypatch.setenv("QD_DATA_DIR", str(world.runtime.data_dir))
+    assert entry.main(["clear-page-lost"]) == 0
+    assert not _record(world).exists()
+    assert ("page_lost", {"outcome": "cleared"}) in logged
+    w.tick()  # one good tick: two bad ones are still in the window of three
+    assert _pages(w.tick()) == ("", "none_lost")
+    assert entry.main(["clear-page-lost"]) == 0, "clearing nothing is not an error"
+    assert ("page_lost", {"outcome": "none_held"}) in logged
+
+
+def test_a_priority_4_page_spooled_everywhere_records_no_loss(world: World, tmp_path: Path) -> None:
+    Wire(tg=down, po=down).install(world, tmp_path / "alerts")
+    assert page(world, priority=4).status_code == 200
+    w = _watch(world)
+    w.tick()
+    assert _pages(w.tick()) == ("", "none_lost")
+    assert not _record(world).exists()
+
+
+def test_a_loss_the_flush_thread_finds_is_recorded(world: World, tmp_path: Path) -> None:
+    """A loss the relay did not answer (claimed by the flush round at 60 s, e.g. a page relayed before a restart)."""
+    clock = Clock()
+    alerts = Wire(tg=down, po=down).install(world, tmp_path / "alerts", clock=clock)
+    assert page(world, priority=5).status_code == 503
+    _record(world).unlink()  # as if the 503's own record were cleared already: the flush's loss must stand alone
+    clock.t += 61
+    assert AlertsFlush(world.state, lambda: alerts).tick() == "page_lost"
+    assert _record(world).exists()
+
+
+def test_a_loss_a_jobs_exit_check_finds_is_recorded(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.unit.test_audit import put
+
+    clock = Clock()
+    production(monkeypatch, world, Wire(tg=down, po=down), clock)
+    put(world, 3)
+    assert page(world, priority=5).status_code == 503
+    _record(world).unlink()
+    clock.t += GRACE + 1
+    assert jobs.run_anchor(world.state, entry._pagers(world.runtime)[0], None) == 1
+    assert _record(world).exists()
+
+
+def test_an_unreadable_loss_record_fails_the_check(world: World) -> None:
+    """Fail closed (rule 8): a record that cannot be read is a loss, never `none_lost`."""
+    _record(world).write_text("{not json")
+    w = _watch(world)
+    w.tick()
+    assert _pages(w.tick()) == ("fail", PAGE_LOST)
+
+
+def test_the_loss_record_carries_no_page_text(world: World, tmp_path: Path) -> None:
+    Wire(tg=down, po=down).install(world, tmp_path / "alerts")
+    assert page(world, priority=5, key="AAPL-stop", message="Bought AAPL at $123.45").status_code == 503
+    assert page(world, priority=5, key="MSFT-stop", message="Bought MSFT at $1.00").status_code == 503
+    text = _record(world).read_text()
+    for word in ("AAPL", "MSFT", "123.45", "Bought", "stop"):
+        assert word not in text
+    doc = json.loads(text)
+    assert set(doc) == {"first_at", "last_at", "count"} and doc["count"] == 2
+
+
+def test_the_page_lost_check_is_judged_when_the_database_is_unreadable(world: World, tmp_path: Path) -> None:
+    """It reads a file, not the database: an outage of the database must not hold back the page check."""
+    _record(world).write_text(
+        json.dumps({"first_at": "2026-12-19T00:00:00+00:00", "last_at": "2026-12-19T00:00:00+00:00", "count": 1})
+    )
+    broken = create_engine(f"sqlite:///{tmp_path / 'missing' / 'no.db'}")
+    state = dataclasses.replace(world.state, session_factory=make_sessionmaker(broken))
+    w = DeskWatch(state, _HC(), session=_session())
+    w.tick()
+    sent = w.tick()
+    assert _pages(sent) == ("fail", PAGE_LOST)
+    assert sent[SLUG_CLONE][0] == "fail"
+
+
+def test_the_flush_log_is_unchanged(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The flush still logs its one fixed word; the record is in addition."""
+    events: list[tuple[str, int, dict[str, object]]] = []
+    monkeypatch.setattr(alerts_flush, "log_event", lambda event, level=20, **f: events.append((event, level, f)))
+    clock = Clock()
+    alerts = Wire(tg=down, po=down).install(world, tmp_path / "alerts", clock=clock)
+    assert page(world, priority=5).status_code == 503
+    clock.t += 61
+    assert AlertsFlush(world.state, lambda: alerts).tick() == "page_lost"
+    assert events == [("alerts_flush", 40, {"outcome": "page_lost", "code": "PAGE_LOST"})]

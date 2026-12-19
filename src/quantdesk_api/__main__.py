@@ -1,6 +1,9 @@
-"""`python -m quantdesk_api [serve|migrate|anchor|digest|jwks|downgrade <rev>]`: the image's one entry point (default `serve`).
+"""`python -m quantdesk_api [serve|migrate|anchor|digest|jwks|clear-page-lost|downgrade <rev>]`: the image's one entry
+point (default `serve`).
 
-`downgrade <rev>` steps the schema back so an older image can start (qd-rollback runs it with the newer image)."""
+`downgrade <rev>` steps the schema back so an older image can start (qd-rollback runs it with the newer image).
+`clear-page-lost` is the owner's: it removes the record of a lost priority-5 page that holds `qd-api-page-lost` failed
+(`page_lost.py`), once the owner has found out what the lost page meant to say. It needs no database or policy file."""
 
 from __future__ import annotations
 
@@ -17,7 +20,7 @@ from quantdesk_core.hc import HealthChecks
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from quantdesk_api import alerts_relay, audit, contracts, jobs, logs, migrate
+from quantdesk_api import alerts_relay, audit, contracts, jobs, logs, migrate, page_lost
 from quantdesk_api.alerts_flush import AlertsFlush
 from quantdesk_api.app import create_app
 from quantdesk_api.config import SECRET_HC, Runtime, StartupError, database_url, load_config
@@ -28,7 +31,7 @@ from quantdesk_api.jobs import ANCHORS_FILE
 from quantdesk_api.state import AppState
 from quantdesk_api.timeutil import utcnow
 
-COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks", "downgrade")
+COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks", "clear-page-lost", "downgrade")
 
 
 def build_state(environ: Mapping[str, str], runtime: Runtime) -> AppState:
@@ -114,6 +117,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     runtime = Runtime.from_environ(os.environ)
     if cmd == "downgrade":
         return _downgrade(runtime, args[1])
+    if cmd == "clear-page-lost":
+        page_lost.clear(runtime.data_dir)
+        return 0
     try:
         state = build_state(os.environ, runtime)
         engine = state.session_factory.kw["bind"]

@@ -32,7 +32,7 @@ from quantdesk_core.clock import ET
 from quantdesk_core.hc import HealthChecks
 from sqlalchemy import select
 
-from quantdesk_api import audit, health, pager_lock
+from quantdesk_api import audit, health, page_lost, pager_lock
 from quantdesk_api.cfaccess import refresh_jwks
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditAnchor, AuditRow
@@ -56,6 +56,7 @@ def exit_check(state: AppState, alerts: Alerts | None, caller: str) -> bool:
             alerts.flush_and_check(exiting=True)
     except PageLostError:
         log_event(caller, level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
+        page_lost.record(state.runtime.data_dir, state.now(), caller)
         return True
     return False
 
@@ -157,6 +158,7 @@ def _digest(state: AppState, alerts: Alerts | None, hc: HealthChecks | None) -> 
         except PageLostError:
             lost = True
             log_event("digest", level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
+            page_lost.record(state.runtime.data_dir, state.now(), "digest")
     if hc is not None:
         hc.ping(SLUG_DIGEST, "", msg)
     return 1 if lost else 0

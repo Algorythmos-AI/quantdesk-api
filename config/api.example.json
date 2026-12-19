@@ -17,6 +17,7 @@
     "max_gross_usd": 0,
     "max_arm_hours": 8
   },
+  "env": "live",
   "account_refs": ["live-main"],
   "engines": ["gap_hunter", "options_clone"],
   "expected_services": {

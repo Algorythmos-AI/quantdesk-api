@@ -88,14 +88,13 @@ def snapshot_of(state: AppState, s: Session, engine: str) -> dict[str, Any]:
                 "stale": age > state.config.snapshot_stale_s,  # a stale source is never shown as current
                 "state": r.state,
                 "account": desk.account_fields(s, r.snapshot_id),
+                **desk.snapshot_env(s, r.snapshot_id),
             }
         )
     return {"snapshots": out}
 
 
-def orders(
-    s: Session, engine: str | None, intent_id: str | None, before_id: int | None, limit: int, with_raw: bool
-) -> dict[str, Any]:
+def orders(s: Session, engine: str | None, intent_id: str | None, before_id: int | None, limit: int) -> dict[str, Any]:
     q = select(OrderEvent).order_by(OrderEvent.id.desc()).limit(min(max(limit, 1), 500))
     if engine:
         q = q.where(OrderEvent.engine == engine)
@@ -107,8 +106,7 @@ def orders(
     events = []
     for r in rows:
         doc = dict(r.doc)
-        if not with_raw:
-            doc["raw"] = None  # up to 64 KB each: asked for by intent, not in a list
+        doc["raw"] = None  # the broker's order (ids, symbol, times): stored for the record, never served
         events.append({"id": r.id, "event": doc})
     return {"events": events, "next_before_id": rows[-1].id if rows else None}
 
@@ -164,6 +162,7 @@ def reports(s: Session, kind: str, engine: str | None, limit: int) -> dict[str, 
 
 CLOSING_LEGS: Final = frozenset({"p", "x", "f"})  # protect, exit, flatten: the orders that close what an entry opened
 FILLS: Final = ("fill", "partial_fill")
+STOP_RESTING: Final = frozenset({"protected", "rerested"})  # execution's H4 rows: a stop rests, named by its broker id
 MAX_TRADES: Final = 500
 
 
@@ -183,8 +182,12 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
     `-x` exit, `-f` flatten) carries the same intent id. A trade is booked when closing fills reach the entry's filled
     quantity. Realised dollars = (closing value - entry value) for a buy, the reverse for a sell, times 100 for an
     option; R = dollars / the intent's `risk.max_loss_usd`, read from the `intent_received` event, whose `raw` is the
-    intent as a JSON string. Without that intent, side and risk are unknown, so the trade is counted in `unpriced` and
-    not listed (never guessed).
+    intent as a JSON string. A broker-made OTO stop leg has no client id of ours: its fill rows come with a null client
+    order id and the leg's broker order id, and that leg is a closing one too (one leg per broker id; a null-id fill
+    without a broker id names no order and closes nothing). Such a fill closes the trade only when its broker id is the
+    trade's own stop, as the trade's `protected` or `rerested` row names it; any other is an orphan and is not booked.
+    Without that intent, side and risk are unknown, and when the closing fills exceed what the entry filled some fill is
+    not this trade's: either way the trade is counted in `unpriced` and not listed (never guessed).
     """
     q = select(OrderEvent.intent_id).where(OrderEvent.event.in_(FILLS), OrderEvent.ts >= since)
     if engine:
@@ -210,16 +213,22 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
     for intent_id in sorted(by_intent):
         evs = by_intent[intent_id]
         legs: dict[str, list[OrderEvent]] = {}
+        stops: dict[str, list[OrderEvent]] = {}  # broker-made OTO stop legs, by the broker's order id
+        # the trade's own stop, as execution's H4 rows name it by the stop order's broker id
+        own_stops = {e.broker_order_id for e in evs if e.event in STOP_RESTING and e.broker_order_id}
         for e in evs:
             m = CLIENT_ORDER_ID_RE.fullmatch(e.client_order_id or "")
             if m:
                 legs.setdefault(m.group(0), []).append(e)
+            elif e.client_order_id is None and e.event in FILLS and e.broker_order_id in own_stops:
+                stops.setdefault(e.broker_order_id, []).append(e)  # any other null-cid fill is an orphan: not booked
         entry = [
             (_last_fill(v), v)
             for k, v in legs.items()
             if CLIENT_ORDER_ID_RE.fullmatch(k) and k.split("-")[-1][0] == "e"
         ]
         closing = [(_last_fill(v), v) for k, v in legs.items() if k.split("-")[-1][0] in CLOSING_LEGS]
+        closing += [(_last_fill(v), v) for v in stops.values()]
         entry_fills = [f for f, _ in entry if f]
         close_fills = [f for f, _ in closing if f]
         if not entry_fills:
@@ -230,7 +239,7 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
             open_ += 1
             continue
         intent = _intent_of(evs)
-        if intent is None:
+        if intent is None or closed_qty > qty:  # more closed than held: some fill is not this trade's, so no figure
             unpriced += 1
             continue
         entry_val = sum(q_ * p for q_, p in entry_fills)

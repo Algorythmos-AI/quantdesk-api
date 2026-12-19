@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -11,6 +12,15 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from quantdesk_api.config import ApiConfig, Runtime
 from quantdesk_api.filecache import FileCache
+
+
+@dataclass
+class PagerSlot:
+    """The api's one long-lived core `Alerts` (role `api`), shared by the relay's requests and the flush thread: built
+    on first use by `alerts_relay.alerts_for`, under `lock`; None until then."""
+
+    alerts: Any = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 @dataclass(frozen=True)
@@ -26,6 +36,7 @@ class AppState:
     memo: dict[str, float] = field(default_factory=dict)  # last JWKS attempt, in epoch seconds
     files: FileCache = field(default_factory=FileCache)  # parsed keys, scopes and JWKS files, by file identity
     verdicts: dict[str, Any] = field(default_factory=dict)  # short-lived results of costly checks (health)
+    pager: PagerSlot = field(default_factory=PagerSlot)  # the api's one `Alerts` (alerts_relay.alerts_for)
 
     def now(self) -> dt.datetime:
         t = self.clock()

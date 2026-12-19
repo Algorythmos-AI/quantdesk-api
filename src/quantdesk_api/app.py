@@ -33,6 +33,8 @@ from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from quantdesk_api import alerts_relay, audit, control, desk, health, ingest, metrics, migrate, reads, sse
+from quantdesk_api.alerts_flush import AlertsFlush
+from quantdesk_api.desk_watch import DeskWatch
 from quantdesk_api.errors import ApiError, unauthorized
 from quantdesk_api.logs import REQUEST_ID_HEADER, log_event, request_id, request_id_from
 from quantdesk_api.metrics import Metrics
@@ -112,16 +114,30 @@ class _Edge:
             request_id.reset(token)
 
 
-def create_app(state: AppState) -> FastAPI:
+def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlush | None = None) -> FastAPI:
+    """`watch` is the desk watch and `flush` the pager spools' periodic flush that `serve` builds; each runs in its
+    own thread from startup to shutdown. Tests leave them out, so neither runs unless a test passes one."""
     hub = sse.Hub(state)  # the one poller behind every /sse client of this process
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        yield
-        await hub.close()  # shutdown: stop the poller, end the open streams
+        if watch is not None:
+            watch.start()
+        if flush is not None:
+            flush.start()
+        try:
+            yield
+        finally:
+            await hub.close()  # shutdown: stop the poller, end the open streams
+            if watch is not None:
+                await run_in_threadpool(watch.stop)  # a bounded join, off the event loop
+            if flush is not None:
+                await run_in_threadpool(flush.stop)
 
     app = FastAPI(title="quantdesk-api", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.state.sse_hub = hub
+    app.state.desk_watch = watch
+    app.state.alerts_flush = flush
     counters = Metrics()
     started = state.now()
     app.add_middleware(_Edge, metrics=counters)

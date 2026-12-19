@@ -21,7 +21,6 @@ exits 1, so `OnFailure` pages through the host's own channels: the rule the dige
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import sys
 from typing import Final
@@ -93,16 +92,19 @@ def _anchor(state: AppState, alerts: Alerts | None, hc: HealthChecks | None) -> 
     log_event("anchor", outcome="broken" if breaks else "ok", seq=seq, n_breaks=len(breaks))
     if breaks:
         if alerts is not None:
-            with (
-                contextlib.suppress(PageLostError),  # the exit code below is still the loud signal (and exit_check's)
-                pager_lock.held(state.runtime.data_dir, "anchor"),
-            ):
-                alerts.fire(
-                    "audit-chain",
-                    "Audit chain broken",
-                    f"The control audit chain failed its check: {len(breaks)} break(s).",
-                    5,
-                )
+            # Core marks a lost page raised before it raises: this is the only place that sees this loss, so it is
+            # recorded here (exit_check will not see it again). The exit code below stays the loud signal.
+            try:
+                with pager_lock.held(state.runtime.data_dir, "anchor"):
+                    alerts.fire(
+                        "audit-chain",
+                        "Audit chain broken",
+                        f"The control audit chain failed its check: {len(breaks)} break(s).",
+                        5,
+                    )
+            except PageLostError:
+                log_event("anchor", level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
+                page_lost.record(state.runtime.data_dir, state.now(), "anchor")
         if hc is not None:
             hc.ping(SLUG_ANCHOR, "fail", f"{len(breaks)} breaks")
         return 1

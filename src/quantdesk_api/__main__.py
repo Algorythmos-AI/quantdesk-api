@@ -2,8 +2,10 @@
 point (default `serve`).
 
 `downgrade <rev>` steps the schema back so an older image can start (qd-rollback runs it with the newer image).
-`clear-page-lost` is the owner's: it removes the record of a lost priority-5 page that holds `qd-api-page-lost` failed
-(`page_lost.py`), once the owner has found out what the lost page meant to say. It needs no database or policy file."""
+`clear-page-lost [--through <last_at>]` is the owner's: it removes the record of a lost priority-5 page that holds
+`qd-api-page-lost` failed (`page_lost.py`), once the owner has found out what the lost page meant to say, and only when
+`<last_at>` is the record's own. Without it, it prints the record and clears nothing. It needs no database or policy
+file."""
 
 from __future__ import annotations
 
@@ -111,15 +113,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     logs.configure()
     init = args == ["serve", "--init"]
     down = cmd == "downgrade" and len(args) == 2 and re.fullmatch(r"[0-9A-Za-z_]{1,32}", args[1]) is not None
-    if cmd not in COMMANDS or (len(args) > 1 and not init and not down) or (cmd == "downgrade" and not down):
+    through = cmd == "clear-page-lost" and len(args) == 3 and args[1] == "--through" and len(args[2]) <= 64
+    if (
+        cmd not in COMMANDS
+        or (len(args) > 1 and not init and not down and not through)
+        or (cmd == "downgrade" and not down)
+    ):
         print(f"usage: python -m quantdesk_api [{'|'.join(COMMANDS)}] (downgrade takes one revision)", file=sys.stderr)
         return 2
     runtime = Runtime.from_environ(os.environ)
     if cmd == "downgrade":
         return _downgrade(runtime, args[1])
     if cmd == "clear-page-lost":
-        page_lost.clear(runtime.data_dir)
-        return 0
+        return page_lost.clear(runtime.data_dir, args[2] if through else None)
     try:
         state = build_state(os.environ, runtime)
         engine = state.session_factory.kw["bind"]

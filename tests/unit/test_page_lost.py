@@ -91,9 +91,10 @@ def test_the_page_lost_check_clears_only_when_the_owner_runs_clear_page_lost(
     logged: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(page_lost, "log_event", lambda ev, **kw: logged.append((ev, kw)))
     monkeypatch.setenv("QD_DATA_DIR", str(world.runtime.data_dir))
-    assert entry.main(["clear-page-lost"]) == 0
+    held = json.loads(_record(world).read_text())
+    assert entry.main(["clear-page-lost", "--through", held["last_at"]]) == 0
     assert not _record(world).exists()
-    assert ("page_lost", {"outcome": "cleared"}) in logged
+    assert ("page_lost", {"outcome": "cleared", **held}) in logged
     w.tick()  # one good tick: two bad ones are still in the window of three
     assert _pages(w.tick()) == ("", "none_lost")
     assert entry.main(["clear-page-lost"]) == 0, "clearing nothing is not an error"
@@ -176,3 +177,99 @@ def test_the_flush_log_is_unchanged(world: World, tmp_path: Path, monkeypatch: p
     clock.t += 61
     assert AlertsFlush(world.state, lambda: alerts).tick() == "page_lost"
     assert events == [("alerts_flush", 40, {"outcome": "page_lost", "code": "PAGE_LOST"})]
+
+
+def test_the_anchors_own_lost_priority_5_page_is_recorded(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Core raises a lost page once and marks it raised before it raises: the anchor's own `fire` is the only place
+    that sees its loss, and the exit check will not see it again. It is recorded there."""
+    from quantdesk_core.alerts import PageLostError
+
+    from tests.unit.test_alerts_roles import _break_the_chain
+
+    production(monkeypatch, world, Wire(tg=down, po=down), Clock())
+    alerts = entry._pagers(world.runtime)[0]
+    assert alerts is not None
+
+    def lost(*a: object, **k: object) -> None:
+        raise PageLostError()
+
+    monkeypatch.setattr(alerts, "fire", lost)
+    _break_the_chain(world)
+    assert jobs.run_anchor(world.state, alerts, None) == 1
+    assert _record(world).exists()
+
+
+def test_a_loss_that_cannot_be_written_still_fails_the_check_and_lands_once_it_can(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail closed: a record that cannot be written is held in the process, the check pings PAGE_LOST, and the loss is
+    written as soon as the folder takes it, so it then waits for the owner's clear like any other."""
+    monkeypatch.setattr(page_lost, "_unrecorded", [])
+    real = page_lost._write
+
+    def refused(*a: object, **k: object) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(page_lost, "_write", refused)
+    page_lost.record(world.runtime.data_dir, world.state.now(), "relay")
+    assert not _record(world).exists()
+    w = _watch(world)
+    w.tick()
+    assert _pages(w.tick()) == ("fail", PAGE_LOST)
+    monkeypatch.setattr(page_lost, "_write", real)
+    w.tick()
+    assert _record(world).exists() and json.loads(_record(world).read_text())["count"] == 1
+    for _ in range(3):
+        assert _pages(w.tick()) == ("fail", PAGE_LOST)
+
+
+@pytest.mark.parametrize("how", ["missing", "unreadable", "a file"])
+def test_a_data_folder_that_cannot_be_read_or_written_fails_the_check(world: World, how: str) -> None:
+    data = world.runtime.data_dir
+    if how == "missing":
+        state = dataclasses.replace(world.state, runtime=dataclasses.replace(world.runtime, data_dir=data / "gone"))
+    elif how == "a file":
+        (data / "plain").write_text("x")
+        state = dataclasses.replace(world.state, runtime=dataclasses.replace(world.runtime, data_dir=data / "plain"))
+    else:
+        state = world.state
+        data.chmod(0o500)  # readable, not writable: a loss could not be recorded there
+    try:
+        w = DeskWatch(state, _HC(), session=_session())
+        w.tick()
+        assert _pages(w.tick()) == ("fail", PAGE_LOST)
+    finally:
+        data.chmod(0o700)
+
+
+def test_clear_names_the_last_loss_the_owner_saw(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--through <last_at>` must equal the record's `last_at`: a loss recorded after the owner looked is never cleared
+    unseen. Without it, or on a mismatch, nothing is cleared and the current count and last_at are printed."""
+    monkeypatch.setenv("QD_DATA_DIR", str(world.runtime.data_dir))
+    page_lost.record(world.runtime.data_dir, world.state.now(), "relay")
+    seen = json.loads(_record(world).read_text())
+    world.clock.advance(60)
+    page_lost.record(world.runtime.data_dir, world.state.now(), "flush")  # after the owner looked
+    now = json.loads(_record(world).read_text())
+    capsys.readouterr()
+    assert entry.main(["clear-page-lost"]) == 2
+    out = capsys.readouterr().out
+    assert f"count {now['count']}" in out and now["last_at"] in out
+    assert entry.main(["clear-page-lost", "--through", seen["last_at"]]) == 1
+    out = capsys.readouterr().out
+    assert "refused" in out and f"count {now['count']}" in out and now["last_at"] in out
+    assert _record(world).exists()
+    assert entry.main(["clear-page-lost", "--through", now["last_at"]]) == 0
+    assert not _record(world).exists()
+
+
+def test_the_record_and_its_folder_are_fsynced(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    synced: list[int] = []
+    real = os.fsync
+    monkeypatch.setattr(page_lost.os, "fsync", lambda fd: (synced.append(fd), real(fd))[1])
+    page_lost.record(world.runtime.data_dir, world.state.now(), "relay")
+    assert len(synced) >= 2, "the temporary file and the folder"

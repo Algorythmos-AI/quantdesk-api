@@ -7,12 +7,18 @@ desk watch fails `qd-api-page-lost` on healthchecks.io (a separate channel) for 
 
 The record never clears by itself: not on a good tick, a later delivered page or a restart. The owner reads the
 page-lost alarm, finds out what the engine meant to say (its journal, the broker), and then clears it on the host with
-`python -m quantdesk_api clear-page-lost` (the `job` service's command). The check recovers on the watcher's next two
-ticks.
+`python -m quantdesk_api clear-page-lost --through <last_at>` (the `job` service's command). `last_at` must be the
+record's own: a loss recorded after the owner looked is never cleared unseen. Without `--through`, or on a mismatch,
+nothing is cleared and the record's count and last_at are printed. The check recovers on the watcher's next two ticks.
+
+Fail closed (rule 8). A loss whose record cannot be written is held in the process (`_unrecorded`): `held()` is then
+true, and each call tries the write again, so the loss lands on disk once the folder takes it and then waits for the
+owner like any other. `held()` is also true whenever the data folder or the record cannot be read or written. (A job
+whose write fails exits 1 anyway, so the host's `OnFailure` pages; its in-process hold ends with it.)
 
 The record holds UTC times and a count, never a key, title, message, symbol or price (rule 10). It is written whole
-(a temporary file, then a rename) under its own lock, so a reader sees the old record or the new one. The desk watch
-reads it without that lock: it never waits on a writer.
+(a temporary file, fsynced, then a rename and an fsync of the folder) under its own lock, so a reader sees the old record
+or the new one, and a crash does not lose it. The desk watch reads it without that lock: it never waits on a writer.
 """
 
 from __future__ import annotations
@@ -23,6 +29,7 @@ import fcntl
 import json
 import logging
 import os
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
@@ -32,6 +39,11 @@ from quantdesk_api.timeutil import iso_utc
 
 FILE: Final = "page-lost.json"
 LOCK: Final = "page-lost.lock"
+UNREADABLE: Final = "UNREADABLE"  # what `--through` names for a record that cannot be read
+
+# Losses this process saw but could not write: (data_dir, time, where), oldest first.
+_unrecorded: list[tuple[Path, dt.datetime, str]] = []
+_held_lock = threading.Lock()
 
 
 @contextlib.contextmanager
@@ -44,37 +56,118 @@ def _locked(data_dir: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def record(data_dir: Path, now: dt.datetime, where: str) -> None:
-    """Note one loss at `now` (`where`: `relay`, `flush` or a job's name). Never raises: a record that cannot be written
-    is logged at ERROR, and the 503 or the job's exit 1 still stand."""
-    path = data_dir / FILE
+def _read(path: Path) -> dict[str, object] | None:
+    """The record, None when there is none. Raises OSError or ValueError when it cannot be read."""
     try:
-        with _locked(data_dir):
-            first, count = iso_utc(now), 0
-            with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
-                old = json.loads(path.read_text())
-                first, count = str(old["first_at"]), int(old["count"])
-            tmp = path.with_name(FILE + ".tmp")
-            tmp.write_text(json.dumps({"first_at": first, "last_at": iso_utc(now), "count": count + 1}))
-            tmp.replace(path)
+        doc = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    if not isinstance(doc, dict) or set(doc) != {"first_at", "last_at", "count"}:
+        raise ValueError("not a loss record")
+    return {"first_at": str(doc["first_at"]), "last_at": str(doc["last_at"]), "count": int(doc["count"])}
+
+
+def _write(data_dir: Path, now: dt.datetime) -> None:
+    """Add one loss at `now`, under the lock. Raises OSError when it cannot."""
+    path = data_dir / FILE
+    with _locked(data_dir):
+        first, count = iso_utc(now), 0
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+            old = _read(path)
+            if old is not None:
+                first, count = str(old["first_at"]), int(str(old["count"]))
+        tmp = path.with_name(FILE + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps({"first_at": first, "last_at": iso_utc(now), "count": count + 1}).encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        tmp.replace(path)
+        dfd = os.open(data_dir, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+
+
+def record(data_dir: Path, now: dt.datetime, where: str) -> None:
+    """Note one loss at `now` (`where`: `relay`, `flush`, `anchor`, `digest` or a job's name). Never raises: a record
+    that cannot be written is held in the process and logged at ERROR, and the 503 or the job's exit 1 still stand."""
+    try:
+        _write(data_dir, now)
     except OSError as e:
+        with _held_lock:
+            _unrecorded.append((data_dir, now, where))
         log_event("page_lost", level=logging.ERROR, outcome="record_failed", where=where, error=type(e).__name__)
         return
     log_event("page_lost", level=logging.ERROR, outcome="recorded", where=where)
 
 
+def _retry_unrecorded() -> bool:
+    """Write the losses held in the process, oldest first. True while any is still unwritten."""
+    with _held_lock:
+        while _unrecorded:
+            data_dir, at, where = _unrecorded[0]
+            try:
+                _write(data_dir, at)
+            except OSError:
+                return True
+            _unrecorded.pop(0)
+            log_event("page_lost", level=logging.ERROR, outcome="recorded_late", where=where)
+        return False
+
+
 def held(data_dir: Path) -> bool:
-    """A loss is on record: the file exists, whatever it holds (one that cannot be read is a loss too, rule 8)."""
-    return (data_dir / FILE).exists()
+    """A loss is on record, or may be: a loss this process could not write, a record file (readable or not), or a data
+    folder that cannot be read or written. Only a readable, writable folder with no record and nothing held is False."""
+    if _retry_unrecorded():
+        return True
+    try:
+        if not data_dir.is_dir() or not os.access(data_dir, os.R_OK | os.W_OK | os.X_OK):
+            return True
+        (data_dir / FILE).stat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
 
 
-def clear(data_dir: Path) -> bool:
-    """The owner's clear. True when a record was removed, False when there was none."""
+def describe(data_dir: Path) -> str:
+    """The record as the owner reads it: `count N, first_at T, last_at T`, `none`, or `unreadable`."""
+    try:
+        doc = _read(data_dir / FILE)
+    except (OSError, ValueError, TypeError, KeyError):
+        return "unreadable"
+    return "none" if doc is None else f"count {doc['count']}, first_at {doc['first_at']}, last_at {doc['last_at']}"
+
+
+def clear(data_dir: Path, through: str | None) -> int:
+    """The owner's clear: removes the record only when `through` equals its `last_at` (`UNREADABLE` for a record that
+    cannot be read). 0 cleared or none held; 2 no `--through` given; 1 refused. Prints what it found."""
     with _locked(data_dir):
         try:
-            (data_dir / FILE).unlink()
-        except FileNotFoundError:
+            doc = _read(data_dir / FILE)
+            seen = None if doc is None else str(doc["last_at"])
+        except (OSError, ValueError, TypeError, KeyError):
+            doc, seen = None, UNREADABLE
+        if doc is None and seen is None:
             log_event("page_lost", outcome="none_held")
-            return False
-    log_event("page_lost", outcome="cleared")
-    return True
+            print("page-lost: none held")
+            return 0
+        now = describe(data_dir)
+        if through is None:
+            print(f"page-lost: {now}; to clear: clear-page-lost --through {seen}")
+            return 2
+        if through != seen:
+            log_event("page_lost", level=logging.WARNING, outcome="clear_refused", code="THROUGH_MISMATCH")
+            print(f"page-lost: refused, --through is not the record's last_at; {now}")
+            return 1
+        (data_dir / FILE).unlink()
+    if doc is None:
+        log_event("page_lost", outcome="cleared", unreadable=True)
+    else:
+        log_event("page_lost", outcome="cleared", first_at=doc["first_at"], last_at=doc["last_at"], count=doc["count"])
+    print(f"page-lost: cleared ({now})")
+    return 0

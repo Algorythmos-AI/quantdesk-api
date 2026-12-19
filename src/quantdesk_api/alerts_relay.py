@@ -173,7 +173,20 @@ def relay(state: AppState, req: AlertIn, key_id: str) -> dict[str, Any]:
     title = req.title or "QuantDesk engine page"
     lost: PageLostError | None = None
     with pager_lock.held(state.runtime.data_dir, "relay"):
-        alerts = alerts_for(state)
+        try:
+            alerts = alerts_for(state)
+        except ApiError:
+            if req.priority >= 5:  # a priority-5 page no channel can take: a loss, recorded like any other
+                log_event(
+                    "alert",
+                    level=logging.ERROR,
+                    outcome="lost",
+                    code="PAGER_UNAVAILABLE",
+                    key_id=key_id,
+                    priority=req.priority,
+                )
+                page_lost.record(state.runtime.data_dir, state.now(), "relay")
+            raise
         before = _latches(alerts, latch)
         fired = False
         try:

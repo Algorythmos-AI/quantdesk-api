@@ -66,7 +66,7 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
         code = _anchor(state, alerts, hc)
     finally:
         lost = exit_check(state, alerts, "anchor")
-    return 1 if lost else code
+    return 1 if lost or page_lost.unrecorded() else code
 
 
 def _anchor(state: AppState, alerts: Alerts | None, hc: HealthChecks | None) -> int:
@@ -91,7 +91,10 @@ def _anchor(state: AppState, alerts: Alerts | None, hc: HealthChecks | None) -> 
         log_event("anchor", outcome="file_failed", code=e.codes[0])
     log_event("anchor", outcome="broken" if breaks else "ok", seq=seq, n_breaks=len(breaks))
     if breaks:
-        if alerts is not None:
+        if alerts is None:  # the pager could not be built: this priority-5 page goes nowhere
+            log_event("anchor", level=logging.ERROR, outcome="page_lost", code="PAGER_UNAVAILABLE")
+            page_lost.record(state.runtime.data_dir, state.now(), "anchor")
+        else:
             # Core marks a lost page raised before it raises: this is the only place that sees this loss, so it is
             # recorded here (exit_check will not see it again). The exit code below stays the loud signal.
             try:
@@ -119,7 +122,7 @@ def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
         code = _digest(state, alerts, hc)
     finally:
         lost = exit_check(state, alerts, "digest")
-    return 1 if lost else code
+    return 1 if lost or page_lost.unrecorded() else code
 
 
 def _digest(state: AppState, alerts: Alerts | None, hc: HealthChecks | None) -> int:

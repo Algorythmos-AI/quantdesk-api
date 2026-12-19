@@ -71,7 +71,7 @@ def build_watch(state: AppState) -> DeskWatch | None:
     except ConfigError:
         logs.log_event("desk_watch", outcome="no_deadman")
         return None
-    return DeskWatch(state, hc)
+    return DeskWatch(state, hc, pager=lambda: alerts_relay.alerts_for(state))
 
 
 def build_flush(state: AppState) -> AlertsFlush:

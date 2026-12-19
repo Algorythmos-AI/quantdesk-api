@@ -70,6 +70,7 @@ class AlertsFlush:
         try:
             alerts = self.alerts()
         except ApiError:
+            page_lost.unrecorded()  # this process retries a loss it could not write, pager or not
             if self._pager_ok is not False:
                 log_event("alerts_flush", level=logging.ERROR, outcome="pager_unavailable")
             self._pager_ok = False

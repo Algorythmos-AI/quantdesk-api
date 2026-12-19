@@ -278,3 +278,162 @@ def test_the_record_and_its_folder_are_fsynced(world: World, monkeypatch: pytest
     monkeypatch.setattr(os, "fsync", fsync)
     page_lost.record(world.runtime.data_dir, world.state.now(), "relay")
     assert len(synced) >= 2, "the temporary file and the folder"
+
+
+# `quantdesk-infra` `bin/qd-job` line 16: every argument it passes must match this, or it refuses the command.
+QD_JOB_ARG = r"[A-Za-z0-9._=:/-]{1,64}"
+
+
+def test_the_clear_command_the_owner_types_passes_qd_jobs_argument_rule(
+    world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`qd-job` refuses any argument with a `+`: the record prints `last_at` in the `...Z` form, the command line built
+    from that print passes `qd-job`'s rule, and `--through` takes that form only."""
+    import re
+
+    monkeypatch.setenv("QD_DATA_DIR", str(world.runtime.data_dir))
+    page_lost.record(world.runtime.data_dir, world.state.now(), "relay")
+    capsys.readouterr()
+    assert entry.main(["clear-page-lost"]) == 2
+    out = capsys.readouterr().out
+    told = out.split("clear-page-lost ", 1)[1].split()
+    assert told[0] == "--through"
+    last_at = told[1]
+    assert last_at.endswith("Z") and "+" not in last_at
+    assert json.loads(_record(world).read_text())["last_at"] == last_at
+    for arg in ["clear-page-lost", "job", "clear-page-lost", "--through", last_at]:
+        assert re.fullmatch(QD_JOB_ARG, arg), arg
+    offset = last_at.removesuffix("Z") + "+00:00"
+    assert entry.main(["clear-page-lost", "--through", offset]) == 2, "the +00:00 form is not accepted"
+    assert _record(world).exists()
+    assert entry.main(["clear-page-lost", "--through", last_at]) == 0
+    assert not _record(world).exists()
+
+
+def test_through_unreadable_clears_only_a_record_that_cannot_be_read(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("QD_DATA_DIR", str(world.runtime.data_dir))
+    page_lost.record(world.runtime.data_dir, world.state.now(), "relay")
+    assert entry.main(["clear-page-lost", "--through", page_lost.UNREADABLE]) == 1, "a readable record is refused"
+    assert _record(world).exists()
+    _record(world).write_text("{not json")
+    assert entry.main(["clear-page-lost", "--through", page_lost.UNREADABLE]) == 0
+    assert not _record(world).exists()
+
+
+def test_a_digest_loss_writes_a_record_of_times_and_a_count_only(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    from quantdesk_core.alerts import PageLostError
+
+    production(monkeypatch, world, Wire(tg=down, po=down), Clock())
+    alerts = entry._pagers(world.runtime)[0]
+    assert alerts is not None
+
+    def lost(*a: object, **k: object) -> None:
+        raise PageLostError()
+
+    monkeypatch.setattr(alerts, "notify", lost)
+    assert jobs.run_digest(world.state, alerts, None) == 1
+    doc = json.loads(_record(world).read_text())
+    stamp = page_lost.stamp(world.state.now())
+    assert doc == {"first_at": stamp, "last_at": stamp, "count": 1}
+
+
+def test_a_priority_5_page_with_no_pager_is_recorded_and_the_check_fails(world: World) -> None:
+    """The pager cannot be built (a bad Telegram pair): the relay answers 503 PAGER_UNAVAILABLE, and a priority-5 page
+    it could not send anywhere is a loss like any other."""
+    from quantdesk_api.errors import ApiError
+
+    def broken() -> object:
+        raise ApiError(503, "PAGER_UNAVAILABLE")
+
+    object.__setattr__(world.state, "alerts_factory", broken)
+    assert page(world, priority=4).status_code == 503
+    assert not _record(world).exists(), "a priority-4 page is not a priority-5 loss"
+    r = page(world, priority=5)
+    assert r.status_code == 503 and "PAGER_UNAVAILABLE" in r.text
+    assert _record(world).exists()
+    w = _watch(world)
+    w.tick()
+    assert _pages(w.tick()) == ("fail", PAGE_LOST)
+
+
+def test_the_check_never_pings_success_while_the_api_cannot_page(world: World) -> None:
+    """No loss on record, but no page can be sent: the check fails PAGER_UNAVAILABLE, and recovers when it can."""
+    from quantdesk_api.errors import ApiError
+
+    can = {"page": False}
+
+    def probe() -> object:
+        if not can["page"]:
+            raise ApiError(503, "PAGER_UNAVAILABLE")
+        return object()
+
+    w = DeskWatch(world.state, _HC(), session=_session(), pager=probe)
+    w.tick()
+    assert _pages(w.tick()) == ("fail", "PAGER_UNAVAILABLE")
+    can["page"] = True
+    w.tick()
+    w.tick()
+    assert _pages(w.tick()) == ("", "none_lost")
+    assert not _record(world).exists()
+
+
+def test_serve_gives_the_watch_the_relays_pager(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    import secrets as pysecrets
+
+    from quantdesk_api import alerts_relay
+
+    (world.runtime.secrets_dir / "qd_hc_ping_key").write_text(pysecrets.token_urlsafe(16))
+    w = entry.build_watch(world.state)
+    assert w is not None and w.pager is not None
+    called: list[object] = []
+    monkeypatch.setattr(alerts_relay, "alerts_for", called.append)
+    w.pager()
+    assert called == [world.state]
+
+
+def test_an_anchor_with_no_pager_records_its_lost_page(world: World) -> None:
+    from tests.unit.test_alerts_roles import _break_the_chain
+
+    _break_the_chain(world)
+    assert jobs.run_anchor(world.state, None, None) == 1
+    assert _record(world).exists()
+
+
+def test_a_restart_on_a_folder_that_still_cannot_take_the_record_fails_from_the_first_tick(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The in-process hold dies with the process; a new process on the same unwritable folder fails anyway."""
+    monkeypatch.setattr(page_lost, "_unrecorded", [])  # a fresh process: nothing held in memory
+    data = world.runtime.data_dir
+    data.chmod(0o500)
+    try:
+        w = _watch(world)
+        w.tick()
+        assert _pages(w.tick()) == ("fail", PAGE_LOST)
+    finally:
+        data.chmod(0o700)
+
+
+def test_every_serve_process_says_so_on_its_own_health(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not only the watch's leader: each process's /health carries `page_record` down while a loss is held, including
+    one this process could not write."""
+    monkeypatch.setattr(page_lost, "_unrecorded", [])
+
+    def checks() -> dict[str, Any]:
+        body = world.get("/health").json()
+        return {c["name"]: c for c in body["api"]["checks"]}
+
+    assert checks()["page_record"]["status"] == "ok"
+    real = page_lost._write
+
+    def refused(*a: object, **k: object) -> None:
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(page_lost, "_write", refused)
+    page_lost.record(world.runtime.data_dir, world.state.now(), "relay")
+    c = checks()["page_record"]
+    assert c["status"] == "down" and c["code"] == "PAGE_LOST"
+    monkeypatch.setattr(page_lost, "_write", real)
+    assert checks()["page_record"]["status"] == "down", "now written: on record until the owner clears it"

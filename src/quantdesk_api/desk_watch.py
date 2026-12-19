@@ -21,7 +21,9 @@
                              healthchecks.io is the one channel left. It never heals by itself: only the owner's
                              `clear-page-lost` removes the record. A check of its own, so a held loss never masks a
                              later `SNAPSHOT_STALE` on the desk check. It reads a file, so it is judged even when the
-                             database cannot be read. Otherwise success (`none_lost`).
+                             database cannot be read. With no loss held, it fails `PAGER_UNAVAILABLE` while the api's
+                             pager cannot be built (`serve` gives the watch the relay's `alerts_for`): it never pings
+                             success while no page can be sent. Otherwise success (`none_lost`).
 
 A database the watcher cannot read is `DB_UNREADABLE` on the desk and clone checks. A check fails when 2 of its last 3 ticks were
 bad; a bad tick that has not reached that sends no ping at all, never a success, so a slow query does not page and an
@@ -63,6 +65,7 @@ SLUG_DESK: Final = "qd-api-desk-watch"
 SLUG_CLONE: Final = "qd-api-clone-heartbeat"
 SLUG_PAGES: Final = "qd-api-page-lost"
 PAGE_LOST: Final = "PAGE_LOST"
+PAGER_UNAVAILABLE: Final = "PAGER_UNAVAILABLE"
 SNAPSHOT_STALE: Final = "SNAPSHOT_STALE"
 POSITION_UNPROTECTED: Final = "POSITION_UNPROTECTED"
 HEARTBEAT_STALE: Final = "HEARTBEAT_STALE"
@@ -348,8 +351,11 @@ class DeskWatch:
         hc: Pinger,
         tick_s: float = TICK_S,
         session: SessionLookup | None = None,
+        pager: Callable[[], object] | None = None,
     ) -> None:
         self.state, self.hc, self.tick_s = state, hc, tick_s
+        # Builds (or returns) the api's pager; raises ApiError when it cannot. `serve` passes the relay's `alerts_for`.
+        self.pager = pager
         self.session = session or calendar_lookup(state)
         self.ticks: dict[str, collections.deque[str | None]] = {
             SLUG_DESK: collections.deque(maxlen=WINDOW),
@@ -369,6 +375,11 @@ class DeskWatch:
         pages: str | None = None
         try:  # a file, not the database: judged first, so a database outage never holds it back
             pages = PAGE_LOST if page_lost.held(self.state.runtime.data_dir) else None
+            if pages is None and self.pager is not None:
+                try:
+                    self.pager()
+                except ApiError:  # no page can be sent at all: never a success ping while the api cannot page
+                    pages = PAGER_UNAVAILABLE
         except Exception as e:  # noqa: BLE001 — nothing is sent for it; healthchecks.io's grace pages
             raised.add(SLUG_PAGES)
             log_event("desk_watch_error", level=logging.ERROR, check=SLUG_PAGES, error=type(e).__name__)

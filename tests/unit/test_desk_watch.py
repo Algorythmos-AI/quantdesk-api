@@ -47,6 +47,7 @@ WORDS = {
     "not_due",
     "none_lost",
     "PAGE_LOST",
+    "PAGER_UNAVAILABLE",
     SNAPSHOT_STALE,
     POSITION_UNPROTECTED,
     HEARTBEAT_STALE,

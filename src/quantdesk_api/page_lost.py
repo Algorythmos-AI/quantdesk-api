@@ -7,14 +7,20 @@ desk watch fails `qd-api-page-lost` on healthchecks.io (a separate channel) for 
 
 The record never clears by itself: not on a good tick, a later delivered page or a restart. The owner reads the
 page-lost alarm, finds out what the engine meant to say (its journal, the broker), and then clears it on the host with
-`python -m quantdesk_api clear-page-lost --through <last_at>` (the `job` service's command). `last_at` must be the
-record's own: a loss recorded after the owner looked is never cleared unseen. Without `--through`, or on a mismatch,
-nothing is cleared and the record's count and last_at are printed. The check recovers on the watcher's next two ticks.
+`python -m quantdesk_api clear-page-lost --through <last_at>` (the `job` service's command, through `qd-job`). Times
+are written and printed as `YYYY-MM-DDTHH:MM:SS.ffffffZ`, the one form `qd-job` passes (its argument rule has no `+`),
+and `--through` is accepted in that form only and compared exactly with the record's `last_at`: a loss recorded after
+the owner looked is never cleared unseen. Without `--through`, or on a mismatch, nothing is cleared and the record's
+count and last_at are printed. The check recovers on the watcher's next two ticks.
 
-Fail closed (rule 8). A loss whose record cannot be written is held in the process (`_unrecorded`): `held()` is then
-true, and each call tries the write again, so the loss lands on disk once the folder takes it and then waits for the
-owner like any other. `held()` is also true whenever the data folder or the record cannot be read or written. (A job
-whose write fails exits 1 anyway, so the host's `OnFailure` pages; its in-process hold ends with it.)
+Fail closed (rule 8). A loss whose record cannot be written is logged at ERROR and held in the process (`_unrecorded`):
+`held()` is then true, and every `held()` and `record()` call tries the write again, so the loss lands on disk once
+the folder takes it and then waits for the owner like any other. `held()` is also true whenever the data folder or the
+record cannot be read or written, so a fresh process (a restart) on a folder that still cannot take the record fails
+the check from its first tick. Each process keeps failing its own signal while it holds an unwritten loss: the api's
+own `/health` check `page_record` (every serve process), the desk watch's ping (the leader), a job's exit 1. The
+limit: a loss held only in memory by a process that then ends, on a folder that has since become writable, is gone;
+the 503 to the engine, the ERROR log line and that process's own failure signal are what remain of it.
 
 The record holds UTC times and a count, never a key, title, message, symbol or price (rule 10). It is written whole
 (a temporary file, fsynced, then a rename and an fsync of the folder) under its own lock, so a reader sees the old record
@@ -29,6 +35,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -40,6 +47,17 @@ from quantdesk_api.timeutil import iso_utc
 FILE: Final = "page-lost.json"
 LOCK: Final = "page-lost.lock"
 UNREADABLE: Final = "UNREADABLE"  # what `--through` names for a record that cannot be read
+THROUGH: Final = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z")
+
+
+def stamp(ts: dt.datetime) -> str:
+    """A record time: UTC, microseconds, `Z` (never `+00:00`, which `qd-job` refuses as an argument)."""
+    return iso_utc(ts).removesuffix("+00:00") + "Z"
+
+
+def _z(s: str) -> str:
+    return s.removesuffix("+00:00") + "Z" if s.endswith("+00:00") else s
+
 
 # Losses this process saw but could not write: (data_dir, time, where), oldest first.
 _unrecorded: list[tuple[Path, dt.datetime, str]] = []
@@ -64,14 +82,14 @@ def _read(path: Path) -> dict[str, object] | None:
         return None
     if not isinstance(doc, dict) or set(doc) != {"first_at", "last_at", "count"}:
         raise ValueError("not a loss record")
-    return {"first_at": str(doc["first_at"]), "last_at": str(doc["last_at"]), "count": int(doc["count"])}
+    return {"first_at": _z(str(doc["first_at"])), "last_at": _z(str(doc["last_at"])), "count": int(doc["count"])}
 
 
 def _write(data_dir: Path, now: dt.datetime) -> None:
     """Add one loss at `now`, under the lock. Raises OSError when it cannot."""
     path = data_dir / FILE
     with _locked(data_dir):
-        first, count = iso_utc(now), 0
+        first, count = stamp(now), 0
         with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
             old = _read(path)
             if old is not None:
@@ -79,7 +97,7 @@ def _write(data_dir: Path, now: dt.datetime) -> None:
         tmp = path.with_name(FILE + ".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            os.write(fd, json.dumps({"first_at": first, "last_at": iso_utc(now), "count": count + 1}).encode())
+            os.write(fd, json.dumps({"first_at": first, "last_at": stamp(now), "count": count + 1}).encode())
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -94,6 +112,7 @@ def _write(data_dir: Path, now: dt.datetime) -> None:
 def record(data_dir: Path, now: dt.datetime, where: str) -> None:
     """Note one loss at `now` (`where`: `relay`, `flush`, `anchor`, `digest` or a job's name). Never raises: a record
     that cannot be written is held in the process and logged at ERROR, and the 503 or the job's exit 1 still stand."""
+    _retry_unrecorded()
     try:
         _write(data_dir, now)
     except OSError as e:
@@ -116,6 +135,11 @@ def _retry_unrecorded() -> bool:
             _unrecorded.pop(0)
             log_event("page_lost", level=logging.ERROR, outcome="recorded_late", where=where)
         return False
+
+
+def unrecorded() -> bool:
+    """This process holds a loss it could not write (after one more try)."""
+    return _retry_unrecorded()
 
 
 def held(data_dir: Path) -> bool:
@@ -145,7 +169,11 @@ def describe(data_dir: Path) -> str:
 
 def clear(data_dir: Path, through: str | None) -> int:
     """The owner's clear: removes the record only when `through` equals its `last_at` (`UNREADABLE` for a record that
-    cannot be read). 0 cleared or none held; 2 no `--through` given; 1 refused. Prints what it found."""
+    cannot be read). `through` must be in the record's own form (`...Z`). 0 cleared or none held; 2 no `--through`, or
+    one not in that form; 1 refused. Prints what it found."""
+    if through is not None and through != UNREADABLE and not THROUGH.fullmatch(through):
+        print("page-lost: --through takes the record's last_at as printed (YYYY-MM-DDTHH:MM:SS.ffffffZ) or UNREADABLE")
+        return 2
     with _locked(data_dir):
         try:
             doc = _read(data_dir / FILE)

@@ -4,7 +4,11 @@
 * `fill`, `partial_fill`, `cancel_confirmed` and the broker's `rejected` carry the broker's order in `raw` (a JSON
   string with ids, symbol and the broker's times). Taken and stored; never in a list read, the stream or a log line.
 * A broker-made OTO stop leg has no client order id of ours: its `fill` / `partial_fill` rows come with
-  `client_order_id` null and the leg's `broker_order_id`. They are the trade's stop fill and close the trade.
+  `client_order_id` null and the leg's `broker_order_id`. They are the trade's stop fill and close the trade only when
+  that broker id is the trade's own stop, as its `protected` (or `rerested`) row names it; any other is an orphan, never
+  booked.
+* A trade whose closing fills exceed what its entry filled is unpriced: no dollars and no R (never a figure).
+* No read returns `raw`: not a list, not an intent query, not the stream, not any other read.
 """
 
 from __future__ import annotations
@@ -78,17 +82,35 @@ def _intent(seq: int) -> dict[str, Any]:
     return order_event(seq, INTENT, event="intent_received", raw=raw, client_order_id=None)
 
 
-def _stop_fill(seq: int, event: str, qty: float, price: float) -> dict[str, Any]:
+STOP = "b7f0c1d2-0000-4000-8000-00000000s70p"
+OTHER = "b7f0c1d2-0000-4000-8000-0000000other"
+
+
+def _protected(seq: int, broker_id: str = STOP, event: str = "protected") -> dict[str, Any]:
+    """Execution's H4 row: a stop rests for the trade, named by the stop order's broker id (an OTO leg has no cid)."""
+    return order_event(seq, INTENT, event=event, client_order_id=None, broker_order_id=broker_id, broker_status="new")
+
+
+def _stop_fill(seq: int, event: str, qty: float, price: float, broker_id: str = STOP) -> dict[str, Any]:
     """A broker-made OTO stop leg's fill: no client order id of ours, the leg named by its broker id."""
     return order_event(
-        seq, INTENT, event=event, client_order_id=None, broker_order_id="b7f0c1d2-0000-4000-8000-00000000s70p",
+        seq, INTENT, event=event, client_order_id=None, broker_order_id=broker_id,
         broker_status=event, qty_filled=qty, avg_price=price, raw=RAW,
     )  # fmt: skip
 
 
+def _entry(seq: int, qty: float = 2, price: float = 10.0) -> dict[str, Any]:
+    return order_event(seq, INTENT, event="fill", qty_filled=qty, avg_price=price, client_order_id=f"{INTENT}-e0")
+
+
+def _trades(world: World) -> dict[str, Any]:
+    got: dict[str, Any] = world.get("/trades?since=2026-12-01T00:00:00Z", "console").json()
+    return got
+
+
 def test_d032_a_null_cid_stop_fill_is_stored_and_closes_the_trade(world: World) -> None:
     entry = order_event(2, INTENT, event="fill", qty_filled=2, avg_price=10.0, client_order_id=f"{INTENT}-e0")
-    evs = [_intent(1), entry, _stop_fill(3, "partial_fill", 1, 9.0), _stop_fill(4, "fill", 2, 9.0)]
+    evs = [_intent(1), entry, _protected(5), _stop_fill(3, "partial_fill", 1, 9.0), _stop_fill(4, "fill", 2, 9.0)]
     assert world.post("/ingest/order_events", evs).status_code == 200
     got = world.get("/trades?since=2026-12-01T00:00:00Z", "console").json()
     (t,) = got["trades"]
@@ -99,7 +121,7 @@ def test_d032_a_null_cid_stop_fill_is_stored_and_closes_the_trade(world: World) 
 def test_d032_a_null_cid_stop_partial_fill_leaves_the_trade_open(world: World) -> None:
     entry = order_event(2, INTENT, event="fill", qty_filled=2, avg_price=10.0, client_order_id=f"{INTENT}-e0")
     assert (
-        world.post("/ingest/order_events", [_intent(1), entry, _stop_fill(3, "partial_fill", 1, 9.0)]).status_code
+        world.post("/ingest/order_events", [_intent(1), entry, _protected(4), _stop_fill(3, "partial_fill", 1, 9.0)]).status_code
         == 200
     )
     got = world.get("/trades?since=2026-12-01T00:00:00Z", "console").json()
@@ -113,3 +135,58 @@ def test_d032_a_null_cid_fill_without_a_broker_id_is_not_a_leg(world: World) -> 
     assert world.post("/ingest/order_events", [_intent(1), entry, orphan]).status_code == 200
     got = world.get("/trades?since=2026-12-01T00:00:00Z", "console").json()
     assert got["trades"] == [] and got["open"] == 1
+
+
+def test_d032_a_null_cid_fill_of_another_broker_order_is_an_orphan_and_never_booked(world: World) -> None:
+    """Its broker id is not the stop the trade's `protected` row names: it closes nothing, so the trade stays open."""
+    evs = [_intent(1), _entry(2), _protected(3), _stop_fill(4, "fill", 2, 9.0, broker_id=OTHER)]
+    assert world.post("/ingest/order_events", evs).status_code == 200
+    got = _trades(world)
+    assert got["trades"] == [] and got["open"] == 1
+
+
+def test_d032_a_null_cid_fill_with_no_protected_row_is_an_orphan(world: World) -> None:
+    evs = [_intent(1), _entry(2), _stop_fill(3, "fill", 2, 9.0)]
+    assert world.post("/ingest/order_events", evs).status_code == 200
+    got = _trades(world)
+    assert got["trades"] == [] and got["open"] == 1
+
+
+def test_d032_a_rerested_stop_is_the_trades_stop_too(world: World) -> None:
+    evs = [_intent(1), _entry(2), _protected(3, OTHER), _protected(4, STOP, "rerested"), _stop_fill(5, "fill", 2, 9.0)]
+    assert world.post("/ingest/order_events", evs).status_code == 200
+    (t,) = _trades(world)["trades"]
+    assert t["realised_usd"] == -2.0
+
+
+def test_d032_an_over_closed_trade_is_unpriced_never_a_figure(world: World) -> None:
+    """The audit's probe: entry 2@10, the broker stop 2@9 and our exit 2@11. Four closed of two held: no P&L, no R."""
+    exit_ = order_event(6, INTENT, event="fill", qty_filled=2, avg_price=11.0, client_order_id=f"{INTENT}-x0")
+    evs = [_intent(1), _entry(2), _protected(3), _stop_fill(4, "fill", 2, 9.0), exit_]
+    assert world.post("/ingest/order_events", evs).status_code == 200
+    got = _trades(world)
+    assert got["trades"] == [] and got["unpriced"] == 1 and got["open"] == 0
+
+
+def test_d032_no_read_returns_raw(world: World) -> None:
+    """Every GET the console can make, after rows that carry `raw`: the broker's order is in no answer."""
+    evs = [_intent(1), _entry(2) | {"raw": RAW}, _protected(3), _stop_fill(4, "fill", 2, 9.0)]
+    assert world.post("/ingest/order_events", evs).status_code == 200
+    for path in (
+        "/orders",
+        "/orders?engine=gap_hunter",
+        f"/orders?intent_id={INTENT}",
+        "/trades?since=2026-12-01T00:00:00Z",
+        "/positions",
+        "/snapshot/gap_hunter",
+        "/audit",
+        "/deliveries",
+        "/decisions",
+        "/health",
+        "/control/state",
+    ):
+        r = world.get(path, "console")
+        for secret in ("ZZQX", BROKER_ORDER["filled_at"], '"raw": "', '"raw":"'):
+            assert secret not in r.text, (path, secret)
+        if path.startswith("/orders"):
+            assert all(e["event"]["raw"] is None for e in r.json()["events"]), path

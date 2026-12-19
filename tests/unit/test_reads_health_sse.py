@@ -135,7 +135,8 @@ def test_positions_flatten_the_latest_engine_states(world: World) -> None:
     )
 
 
-def test_orders_list_hides_raw_and_an_intent_query_shows_it(world: World) -> None:
+def test_orders_list_and_an_intent_query_both_hide_raw(world: World) -> None:
+    """D-032 audit: `raw` (the broker's order: ids, symbol, times) is never served, by intent either."""
     intent = "qd-gap_hunter-20261201-0123456789abcdef"
     world.post(
         "/ingest/order_events",
@@ -146,7 +147,7 @@ def test_orders_list_hides_raw_and_an_intent_query_shows_it(world: World) -> Non
         e["event"]["raw"] is None for e in listing["events"]
     )
     one = world.get(f"/orders?intent_id={intent}", "console").json()
-    assert {e["event"]["seq"]: e["event"]["raw"] for e in one["events"]}[1] == json.dumps({"id": "b-1"})
+    assert [e["event"]["seq"] for e in one["events"]] == [2, 1] and all(e["event"]["raw"] is None for e in one["events"])
     assert world.get("/orders?limit=0", "console").status_code == 422
     assert world.get("/orders?engine=BAD", "console").status_code == 422
     page2 = world.get(f"/orders?before_id={listing['events'][0]['id']}", "console").json()

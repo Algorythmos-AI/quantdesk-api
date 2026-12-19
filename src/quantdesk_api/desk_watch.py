@@ -1,4 +1,4 @@
-"""The desk watch: two dead-man checks on healthchecks.io, judged every 60 s from what the api already holds.
+"""The desk watch: three dead-man checks on healthchecks.io, judged every 60 s from what the api already holds.
 
     qd-api-desk-watch        the desk is watched while any account is armed by the api's own record (the audit chain,
                              as `GET /control/state` serves it to execution) or its newest snapshot holds a position.
@@ -15,8 +15,17 @@
                              a budget in an unexpired arm record) or holds a position: fails `HEARTBEAT_STALE` when
                              the clone's `slo.heartbeat_age_s` in the newest snapshot is null or over 30 s, when the
                              newest snapshot does not list the clone, or is itself older than 120 s. Otherwise success.
+    qd-api-page-lost         fails `PAGE_LOST` while the api holds a record of a priority-5 page it could not deliver
+                             (`page_lost.py`: the relay's 503, the flush thread's or a job's loss), whether or not the
+                             desk is watched. The page itself went to the same Pushover and Telegram pair that failed;
+                             healthchecks.io is the one channel left. It never heals by itself: only the owner's
+                             `clear-page-lost` removes the record. A check of its own, so a held loss never masks a
+                             later `SNAPSHOT_STALE` on the desk check. It reads a file, so it is judged even when the
+                             database cannot be read. With no loss held, it fails `PAGER_UNAVAILABLE` while the api's
+                             pager cannot be built (`serve` gives the watch the relay's `alerts_for`): it never pings
+                             success while no page can be sent. Otherwise success (`none_lost`).
 
-A database the watcher cannot read is `DB_UNREADABLE` on both checks. A check fails when 2 of its last 3 ticks were
+A database the watcher cannot read is `DB_UNREADABLE` on the desk and clone checks. A check fails when 2 of its last 3 ticks were
 bad; a bad tick that has not reached that sends no ping at all, never a success, so a slow query does not page and an
 outage is never reported as healthy (healthchecks.io's grace covers the skipped ping). An exception inside a tick is
 logged with its class only, sends nothing, and the next tick runs; an exception judging one check leaves the other
@@ -46,7 +55,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from quantdesk_api import control, desk
+from quantdesk_api import control, desk, page_lost
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import Snapshot
@@ -54,6 +63,9 @@ from quantdesk_api.state import AppState
 
 SLUG_DESK: Final = "qd-api-desk-watch"
 SLUG_CLONE: Final = "qd-api-clone-heartbeat"
+SLUG_PAGES: Final = "qd-api-page-lost"
+PAGE_LOST: Final = "PAGE_LOST"
+PAGER_UNAVAILABLE: Final = "PAGER_UNAVAILABLE"
 SNAPSHOT_STALE: Final = "SNAPSHOT_STALE"
 POSITION_UNPROTECTED: Final = "POSITION_UNPROTECTED"
 HEARTBEAT_STALE: Final = "HEARTBEAT_STALE"
@@ -100,6 +112,7 @@ class Verdict:
     desk_watching: bool = False
     clone_due: bool = False
     raised: frozenset[str] = frozenset()  # slugs whose judge raised: they send nothing this tick
+    pages: str | None = None  # qd-api-page-lost: PAGE_LOST while a loss is on record (page_lost.py)
 
 
 @dataclass(frozen=True)
@@ -338,12 +351,16 @@ class DeskWatch:
         hc: Pinger,
         tick_s: float = TICK_S,
         session: SessionLookup | None = None,
+        pager: Callable[[], object] | None = None,
     ) -> None:
         self.state, self.hc, self.tick_s = state, hc, tick_s
+        # Builds (or returns) the api's pager; raises ApiError when it cannot. `serve` passes the relay's `alerts_for`.
+        self.pager = pager
         self.session = session or calendar_lookup(state)
         self.ticks: dict[str, collections.deque[str | None]] = {
             SLUG_DESK: collections.deque(maxlen=WINDOW),
             SLUG_CLONE: collections.deque(maxlen=WINDOW),
+            SLUG_PAGES: collections.deque(maxlen=WINDOW),
         }
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -354,11 +371,22 @@ class DeskWatch:
 
     def evaluate(self) -> Verdict:
         now = self.state.now()
+        raised: set[str] = set()
+        pages: str | None = None
+        try:  # a file, not the database: judged first, so a database outage never holds it back
+            pages = PAGE_LOST if page_lost.held(self.state.runtime.data_dir) else None
+            if pages is None and self.pager is not None:
+                try:
+                    self.pager()
+                except ApiError:  # no page can be sent at all: never a success ping while the api cannot page
+                    pages = PAGER_UNAVAILABLE
+        except Exception as e:  # noqa: BLE001 — nothing is sent for it; healthchecks.io's grace pages
+            raised.add(SLUG_PAGES)
+            log_event("desk_watch_error", level=logging.ERROR, check=SLUG_PAGES, error=type(e).__name__)
         try:
             accounts = _read(self.state, now)
         except SQLAlchemyError:
-            return Verdict(DB_UNREADABLE, DB_UNREADABLE)
-        raised: set[str] = set()
+            return Verdict(DB_UNREADABLE, DB_UNREADABLE, raised=frozenset(raised), pages=pages)
         desk_reason: str | None = None
         clone_reason: str | None = None
         watching = due = False
@@ -372,7 +400,7 @@ class DeskWatch:
         except Exception as e:  # noqa: BLE001
             raised.add(SLUG_CLONE)
             log_event("desk_watch_error", level=logging.ERROR, check=SLUG_CLONE, error=type(e).__name__)
-        return Verdict(desk_reason, clone_reason, watching, due, frozenset(raised))
+        return Verdict(desk_reason, clone_reason, watching, due, frozenset(raised), pages)
 
     def tick(self) -> dict[str, tuple[str, str]]:
         """Judge once and ping. Returns what was sent per slug as `(signal, body)`; a slug left out sent nothing."""
@@ -381,6 +409,7 @@ class DeskWatch:
         for slug, reason, ok_word in (
             (SLUG_DESK, v.desk, "watching" if v.desk_watching else "quiet"),
             (SLUG_CLONE, v.clone, "watching" if v.clone_due else "not_due"),
+            (SLUG_PAGES, v.pages, "none_lost"),
         ):
             if slug in v.raised:
                 continue  # its judge raised: nothing is sent, and healthchecks.io's grace pages if it keeps raising
@@ -401,7 +430,7 @@ class DeskWatch:
                 code=body if signal else None,
                 accepted=accepted,
             )
-        held = [s for s in (SLUG_DESK, SLUG_CLONE) if s not in sent]
+        held = [s for s in (SLUG_DESK, SLUG_CLONE, SLUG_PAGES) if s not in sent]
         if held:
             log_event("desk_watch", outcome="held", checks=held)
         return sent

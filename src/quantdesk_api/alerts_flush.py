@@ -36,7 +36,7 @@ from typing import Final
 
 from quantdesk_core.alerts import Alerts, PageLostError
 
-from quantdesk_api import pager_lock
+from quantdesk_api import page_lost, pager_lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.state import AppState
@@ -70,6 +70,7 @@ class AlertsFlush:
         try:
             alerts = self.alerts()
         except ApiError:
+            page_lost.unrecorded()  # this process retries a loss it could not write, pager or not
             if self._pager_ok is not False:
                 log_event("alerts_flush", level=logging.ERROR, outcome="pager_unavailable")
             self._pager_ok = False
@@ -82,6 +83,7 @@ class AlertsFlush:
                 alerts.flush_and_check()
         except PageLostError:
             log_event("alerts_flush", level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
+            page_lost.record(self.state.runtime.data_dir, self.state.now(), "flush")
             return "page_lost"
         return "ok"
 

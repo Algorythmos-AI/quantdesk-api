@@ -1,6 +1,11 @@
-"""`python -m quantdesk_api [serve|migrate|anchor|digest|jwks|downgrade <rev>]`: the image's one entry point (default `serve`).
+"""`python -m quantdesk_api [serve|migrate|anchor|digest|jwks|clear-page-lost|downgrade <rev>]`: the image's one entry
+point (default `serve`).
 
-`downgrade <rev>` steps the schema back so an older image can start (qd-rollback runs it with the newer image)."""
+`downgrade <rev>` steps the schema back so an older image can start (qd-rollback runs it with the newer image).
+`clear-page-lost [--through <last_at>]` is the owner's: it removes the record of a lost priority-5 page that holds
+`qd-api-page-lost` failed (`page_lost.py`), once the owner has found out what the lost page meant to say, and only when
+`<last_at>` is the record's own. Without it, it prints the record and clears nothing. It needs no database or policy
+file."""
 
 from __future__ import annotations
 
@@ -17,7 +22,7 @@ from quantdesk_core.hc import HealthChecks
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from quantdesk_api import alerts_relay, audit, contracts, jobs, logs, migrate
+from quantdesk_api import alerts_relay, audit, contracts, jobs, logs, migrate, page_lost
 from quantdesk_api.alerts_flush import AlertsFlush
 from quantdesk_api.app import create_app
 from quantdesk_api.config import SECRET_HC, Runtime, StartupError, database_url, load_config
@@ -28,7 +33,7 @@ from quantdesk_api.jobs import ANCHORS_FILE
 from quantdesk_api.state import AppState
 from quantdesk_api.timeutil import utcnow
 
-COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks", "downgrade")
+COMMANDS = ("serve", "migrate", "anchor", "digest", "jwks", "clear-page-lost", "downgrade")
 
 
 def build_state(environ: Mapping[str, str], runtime: Runtime) -> AppState:
@@ -66,7 +71,7 @@ def build_watch(state: AppState) -> DeskWatch | None:
     except ConfigError:
         logs.log_event("desk_watch", outcome="no_deadman")
         return None
-    return DeskWatch(state, hc)
+    return DeskWatch(state, hc, pager=lambda: alerts_relay.alerts_for(state))
 
 
 def build_flush(state: AppState) -> AlertsFlush:
@@ -108,12 +113,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     logs.configure()
     init = args == ["serve", "--init"]
     down = cmd == "downgrade" and len(args) == 2 and re.fullmatch(r"[0-9A-Za-z_]{1,32}", args[1]) is not None
-    if cmd not in COMMANDS or (len(args) > 1 and not init and not down) or (cmd == "downgrade" and not down):
+    through = cmd == "clear-page-lost" and len(args) == 3 and args[1] == "--through" and len(args[2]) <= 64
+    if (
+        cmd not in COMMANDS
+        or (len(args) > 1 and not init and not down and not through)
+        or (cmd == "downgrade" and not down)
+    ):
         print(f"usage: python -m quantdesk_api [{'|'.join(COMMANDS)}] (downgrade takes one revision)", file=sys.stderr)
         return 2
     runtime = Runtime.from_environ(os.environ)
     if cmd == "downgrade":
         return _downgrade(runtime, args[1])
+    if cmd == "clear-page-lost":
+        return page_lost.clear(runtime.data_dir, args[2] if through else None)
     try:
         state = build_state(os.environ, runtime)
         engine = state.session_factory.kw["bind"]

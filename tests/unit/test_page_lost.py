@@ -270,6 +270,11 @@ def test_the_record_and_its_folder_are_fsynced(world: World, monkeypatch: pytest
 
     synced: list[int] = []
     real = os.fsync
-    monkeypatch.setattr(page_lost.os, "fsync", lambda fd: (synced.append(fd), real(fd))[1])
+
+    def fsync(fd: int) -> None:
+        synced.append(fd)
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
     page_lost.record(world.runtime.data_dir, world.state.now(), "relay")
     assert len(synced) >= 2, "the temporary file and the folder"

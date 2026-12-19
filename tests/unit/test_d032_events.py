@@ -121,7 +121,9 @@ def test_d032_a_null_cid_stop_fill_is_stored_and_closes_the_trade(world: World) 
 def test_d032_a_null_cid_stop_partial_fill_leaves_the_trade_open(world: World) -> None:
     entry = order_event(2, INTENT, event="fill", qty_filled=2, avg_price=10.0, client_order_id=f"{INTENT}-e0")
     assert (
-        world.post("/ingest/order_events", [_intent(1), entry, _protected(4), _stop_fill(3, "partial_fill", 1, 9.0)]).status_code
+        world.post(
+            "/ingest/order_events", [_intent(1), entry, _protected(4), _stop_fill(3, "partial_fill", 1, 9.0)]
+        ).status_code
         == 200
     )
     got = world.get("/trades?since=2026-12-01T00:00:00Z", "console").json()

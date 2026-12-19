@@ -147,7 +147,9 @@ def test_orders_list_and_an_intent_query_both_hide_raw(world: World) -> None:
         e["event"]["raw"] is None for e in listing["events"]
     )
     one = world.get(f"/orders?intent_id={intent}", "console").json()
-    assert [e["event"]["seq"] for e in one["events"]] == [2, 1] and all(e["event"]["raw"] is None for e in one["events"])
+    assert [e["event"]["seq"] for e in one["events"]] == [2, 1] and all(
+        e["event"]["raw"] is None for e in one["events"]
+    )
     assert world.get("/orders?limit=0", "console").status_code == 422
     assert world.get("/orders?engine=BAD", "console").status_code == 422
     page2 = world.get(f"/orders?before_id={listing['events'][0]['id']}", "console").json()

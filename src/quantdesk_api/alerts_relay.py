@@ -56,7 +56,7 @@ from quantdesk_core.clock import ET
 from quantdesk_core.config import ConfigError
 from quantdesk_core.sanitise import scrub
 
-from quantdesk_api import pager_lock
+from quantdesk_api import page_lost, pager_lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.state import AppState
@@ -173,7 +173,20 @@ def relay(state: AppState, req: AlertIn, key_id: str) -> dict[str, Any]:
     title = req.title or "QuantDesk engine page"
     lost: PageLostError | None = None
     with pager_lock.held(state.runtime.data_dir, "relay"):
-        alerts = alerts_for(state)
+        try:
+            alerts = alerts_for(state)
+        except ApiError:
+            if req.priority >= 5:  # a priority-5 page no channel can take: a loss, recorded like any other
+                log_event(
+                    "alert",
+                    level=logging.ERROR,
+                    outcome="lost",
+                    code="PAGER_UNAVAILABLE",
+                    key_id=key_id,
+                    priority=req.priority,
+                )
+                page_lost.record(state.runtime.data_dir, state.now(), "relay")
+            raise
         before = _latches(alerts, latch)
         fired = False
         try:
@@ -196,11 +209,13 @@ def relay(state: AppState, req: AlertIn, key_id: str) -> dict[str, Any]:
         else:
             codes, outcome = ("PAGE_LOST", "EARLIER_PAGE_LOST"), "earlier_lost"
         log_event("alert", level=logging.ERROR, outcome=outcome, **fields, **channels)
+        page_lost.record(state.runtime.data_dir, state.now(), "relay")
         raise ApiError(503, "PAGE_LOST", *codes) from lost
     if req.priority >= 5 and not delivered:
         # W4: core's relay client counts any 2xx as sent, so a priority-5 page delivered nowhere (spooled, or held
         # behind an earlier copy) is a loss for the engine. The spooled copies stay: the api keeps retrying them.
         log_event("alert", level=logging.ERROR, outcome="lost_spooled", **fields, **channels)
+        page_lost.record(state.runtime.data_dir, state.now(), "relay")
         raise ApiError(503, "PAGE_LOST", "PAGE_LOST", "PAGE_NOT_SENT")
     status = "suppressed" if not fired else ("sent" if "sent" in took else "spooled")
     outcome = status if fired or any(o in ("sent", "spooled", "suppressed") for o in took) else "not_taken"

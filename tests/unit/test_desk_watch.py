@@ -33,6 +33,7 @@ from quantdesk_api.desk_watch import (
     POSITION_UNPROTECTED,
     SLUG_CLONE,
     SLUG_DESK,
+    SLUG_PAGES,
     SNAPSHOT_STALE,
     DeskWatch,
     Verdict,
@@ -40,7 +41,18 @@ from quantdesk_api.desk_watch import (
 from tests.conftest import World, engine_state, iso, snapshot
 
 # Every body a ping may carry: one fixed word (core adds "host api").
-WORDS = {"watching", "quiet", "not_due", SNAPSHOT_STALE, POSITION_UNPROTECTED, HEARTBEAT_STALE, DB_UNREADABLE}
+WORDS = {
+    "watching",
+    "quiet",
+    "not_due",
+    "none_lost",
+    "PAGE_LOST",
+    "PAGER_UNAVAILABLE",
+    SNAPSHOT_STALE,
+    POSITION_UNPROTECTED,
+    HEARTBEAT_STALE,
+    DB_UNREADABLE,
+}
 
 
 class _HC:
@@ -231,6 +243,7 @@ def test_disarmed_flat_on_a_weekend_never_fails(world: World) -> None:
     assert hc.pings and {(s, sig, b) for s, sig, b in hc.pings} == {
         (SLUG_DESK, "", "quiet"),
         (SLUG_CLONE, "", "not_due"),
+        (SLUG_PAGES, "", "none_lost"),
     }
 
 
@@ -361,11 +374,17 @@ def test_an_unreadable_database_fails_both_checks_never_succeeds(world: World, t
     state = dataclasses.replace(world.state, session_factory=make_sessionmaker(broken))
     hc = _HC()
     w = DeskWatch(state, hc, session=_session())
-    assert w.tick() == {}, "a first unreadable tick sends nothing, never success"
-    assert w.tick() == {SLUG_DESK: ("fail", DB_UNREADABLE), SLUG_CLONE: ("fail", DB_UNREADABLE)}
+    # the page-lost check reads a file, not the database: it goes on (test_page_lost.py)
+    assert w.tick() == {SLUG_PAGES: ("", "none_lost")}, "a first unreadable tick sends nothing, never success"
+    assert w.tick() == {
+        SLUG_DESK: ("fail", DB_UNREADABLE),
+        SLUG_CLONE: ("fail", DB_UNREADABLE),
+        SLUG_PAGES: ("", "none_lost"),
+    }
     for _ in range(5):
         w.tick()
-    assert hc.pings and all(sig == "fail" and b == DB_UNREADABLE for _s, sig, b in hc.pings)
+    db = [(sig, b) for s, sig, b in hc.pings if s != SLUG_PAGES]
+    assert db and all(sig == "fail" and b == DB_UNREADABLE for sig, b in db)
 
 
 def _scripted(w: DeskWatch, monkeypatch: pytest.MonkeyPatch, reasons: list[str | None]) -> None:
@@ -468,7 +487,7 @@ def test_the_pings_go_out_through_cores_client_with_one_fixed_word(
         bad = word.isupper()
         verdict = Verdict(word if bad else None, word if bad else None, word == "watching", word == "watching")
         monkeypatch.setattr(w, "evaluate", lambda v=verdict: v)
-        w.ticks = {SLUG_DESK: collections.deque(maxlen=3), SLUG_CLONE: collections.deque(maxlen=3)}
+        w.ticks = {s: collections.deque(maxlen=3) for s in (SLUG_DESK, SLUG_CLONE, SLUG_PAGES)}
         for _ in range(2 if bad else 1):
             w.tick()
         if word == "not_due":
@@ -479,6 +498,11 @@ def test_the_pings_go_out_through_cores_client_with_one_fixed_word(
             tail = "/fail" if bad else ""
             want = {(f"/{key}/{slug}{tail}", f"host api {word}") for slug in (SLUG_DESK, SLUG_CLONE)}
         assert want <= set(wire), (word, wire[-2:])
+    assert (f"/{key}/{SLUG_PAGES}", "host api none_lost") in set(wire)
+    monkeypatch.setattr(w, "evaluate", lambda: Verdict(None, None, pages="PAGE_LOST"))
+    w.tick()
+    w.tick()
+    assert (f"/{key}/{SLUG_PAGES}/fail", "host api PAGE_LOST") in set(wire)
     assert all(KEY_PLACEHOLDER not in path for path, _b in wire)
 
 
@@ -720,11 +744,11 @@ def test_an_exception_in_one_check_does_not_silence_the_other(world: World, monk
 
     monkeypatch.setattr(desk_watch, "judge_clone", boom)
     w = _watch(world)
-    assert w.tick() == {SLUG_DESK: ("", "quiet")}
+    assert w.tick() == {SLUG_DESK: ("", "quiet"), SLUG_PAGES: ("", "none_lost")}
     monkeypatch.undo()
     monkeypatch.setattr(desk_watch, "log_event", lambda ev, **kw: logged.append((ev, kw)))
     monkeypatch.setattr(desk_watch, "judge_desk", boom)
-    assert w.tick() == {SLUG_CLONE: ("", "not_due")}
+    assert w.tick() == {SLUG_CLONE: ("", "not_due"), SLUG_PAGES: ("", "none_lost")}
     errors = [(kw["check"], kw["error"]) for ev, kw in logged if ev == "desk_watch_error"]
     assert errors == [(SLUG_CLONE, "KeyError"), (SLUG_DESK, "KeyError")]
     assert "AAA" not in json.dumps(logged, default=str)

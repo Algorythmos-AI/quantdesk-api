@@ -48,7 +48,7 @@ from quantdesk_core.config import ConfigError
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit
+from quantdesk_api import audit, page_lost
 from quantdesk_api.cfaccess import cached_jwks
 from quantdesk_api.control import ROOT_PROBE, kill_files
 from quantdesk_api.errors import ApiError
@@ -121,6 +121,9 @@ def api_checks(state: AppState, s: Session, now: dt.datetime) -> list[dict[str, 
     journals = [state.runtime.data_dir / n for n in ("control-fallback.jsonl", "audit-anchors.jsonl")]
     present = all(p.is_file() and p.stat().st_size > 0 for p in journals)
     out.append(_check("journals", present, "FALLBACK_JOURNAL_MISSING", now))
+    # A priority-5 page lost (on record, or held unwritten by this process, or a data folder that cannot take the
+    # record): every serve process says so on its own /health, not only the desk watch's leader.
+    out.append(_check("page_record", not page_lost.held(state.runtime.data_dir), "PAGE_LOST", now))
     return out
 
 

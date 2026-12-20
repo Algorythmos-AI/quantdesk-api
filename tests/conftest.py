@@ -203,6 +203,7 @@ class World:
     def arm_body(self, **over: Any) -> dict[str, Any]:
         body: dict[str, Any] = {
             "account_ref": "live-main",
+            "env": "live",
             "budgets": [{"engine": "gap_hunter", "usd": 50}, {"engine": "options_clone", "usd": 50}],
             "per_trade_max_loss_usd": 10,
             "per_day_max_loss_usd": 25,
@@ -246,6 +247,7 @@ def api_config(jwks_path: Path) -> dict[str, Any]:
             "max_gross_usd": 300,
             "max_arm_hours": 8,
         },
+        "env": "live",
         "account_refs": ["live-main"],
         "engines": ["gap_hunter", "options_clone"],
         "expected_services": {"execution": {"stale_after_s": 60}, "market-data": {"stale_after_s": 60}},

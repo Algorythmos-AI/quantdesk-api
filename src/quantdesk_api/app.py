@@ -264,9 +264,7 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
         before_id: int | None = Query(default=None, ge=1),
         limit: int = Query(default=100, ge=1, le=500),
     ) -> JSONResponse:
-        return _read(
-            request, "orders", lambda s: reads.orders(s, engine, intent_id, before_id, limit, intent_id is not None)
-        )
+        return _read(request, "orders", lambda s: reads.orders(s, engine, intent_id, before_id, limit))
 
     @app.get("/positions")
     def get_positions(request: Request) -> JSONResponse:

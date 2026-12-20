@@ -62,13 +62,16 @@ SCHEMA_OF: Final = {
     "radar": "stocksdelta/radar",
     "options": "stocksdelta/options",
     "journal": "stocksdelta/journal",
-    "snapshot": "quantdesk/snapshot@1",
+    "snapshot": "quantdesk/snapshot@2",
     "order_events": "quantdesk/order_event@1",
     "health": "quantdesk/health@1",
     "disarm": "quantdesk/control@1",
     "research": "quantdesk/research-report",  # or the api-local gate report, "quantdesk/research_report@1"
 }
 GATE_SCHEMA: Final = "quantdesk/research_report@1"
+# For one release (core 0.4.0, D-032) an old execution's snapshot, without `env`, is taken too, against its own frozen
+# contract: the deploy window refuses nothing. It is stored and served as sent, so its environment reads as unknown.
+SNAPSHOT_V1: Final = "quantdesk/snapshot@1"
 AHEAD_ERROR: Final = "/as_of: is ahead of the server's clock"
 
 
@@ -104,6 +107,8 @@ def problems_for(doc: str, data: object) -> list[str]:
         contract = CONTRACT_OF[doc]
         if doc == "research" and schema == GATE_SCHEMA:
             contract = "research_report"
+        elif doc == "snapshot" and schema == SNAPSHOT_V1:
+            contract = "snapshot_v1"
         elif schema != SCHEMA_OF[doc]:
             out.append(f"{prefix}/schema: const")
             continue

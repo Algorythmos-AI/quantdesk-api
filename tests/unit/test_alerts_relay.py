@@ -445,3 +445,17 @@ def test_relay_goes_on_when_the_pager_lock_is_held_past_its_wait(
         fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
     assert ("pager_lock", {"outcome": "timeout", "caller": "relay"}) in events
+
+
+def test_d032_a_page_from_the_paper_desk_keeps_its_paper_prefix_on_both_channels(world: World, tmp_path: Path) -> None:
+    """D-032 Q9: execution starts every page text on the paper account with `PAPER:` (core's pager, from the gateway's
+    policy). The relay scrubs the text again with core 0.4.0's sanitiser, which keeps that word: the owner sees it."""
+    root = tmp_path / "alerts"
+    wire = Wire()
+    wire.install(world, root)
+    r = page(world, title="PAPER: Engine", message="PAPER: protect failed")
+    assert r.json()["status"] == "sent"
+    assert len(wire.tg) == 1 and len(wire.po) == 1
+    tg = json.loads(wire.tg[0].content)
+    assert "PAPER: Engine" in tg["text"] and "PAPER: protect failed" in tg["text"]
+    assert b"PAPER%3A+protect+failed" in wire.po[0].content or b"PAPER: protect failed" in wire.po[0].content

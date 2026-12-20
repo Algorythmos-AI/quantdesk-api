@@ -192,6 +192,15 @@ def account_fields(s: Session, snapshot_id: int) -> dict[str, Any]:
     return {"gross_usd": doc.get("gross_usd"), "broker_position_count": doc.get("broker_position_count")}
 
 
+def snapshot_env(s: Session, snapshot_id: int) -> dict[str, Any]:
+    """`{"env": ...}` as the snapshot sent it (`@2`), or nothing for a `@1` snapshot, which has none: the console then
+    shows the environment as unknown. The value is passed on, never compared here (D-032)."""
+    row = s.get(Snapshot, snapshot_id)
+    if row is None or "env" not in row.doc:
+        return {}
+    return {"env": row.doc["env"]}
+
+
 # ---- decisions ----------------------------------------------------------------------------------------------------
 
 

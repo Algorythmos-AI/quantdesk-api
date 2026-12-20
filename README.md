@@ -29,7 +29,7 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `GET /calendar?from=YYYY-MM-DD&to=YYYY-MM-DD` | machine key (`calendar`) or owner | market-data's `GET /calendar?start&end` relayed over `qd-internal` (`QD_API_CALENDAR_URL`, default `http://market-data:8081/calendar`; plain http, no credential, no proxy), as core's `calendar@1`: every date in the range, a closed day with `open`/`close` null. Defaults: today in New York, 14 days on; at most 400 days. market-data's 503 is passed through with its codes (`CALENDAR_UNAVAILABLE` with `CALENDAR_NO_SOURCE`, `CALENDAR_NOT_COVERED`, ...); no answer or an answer that does not fit is 503 `CALENDAR_UNAVAILABLE`. Nothing is guessed. |
 | `GET /deliveries` | machine key (`deliveries`) or owner | The latest snapshot's `deliveries[]` per account (`{id, symbol_ref_only, qty, kind, date, closed, account_ref}`; ids only, a symbol is refused at ingest), and per account `{as_of, age_s, stale, reported}`: `reported: false` means the snapshot did not carry the field (an execution older than core 0.2.0), not "no deliveries". 404 `NO_SNAPSHOT` before any snapshot. The id is what `POST /control/close_delivery` takes as `symbol_ref`. |
 | `GET /decisions?engine=&day=YYYY-MM-DD` | machine key (`decisions`) or owner | Counts for one engine and New York session day (default today) from the stored order events, by the session date in the intent id: `intents` (received), `entries`, `accepted` (an order was sent), `filled`, `refused` and `refused_by_code` (the gateway's refusals: `rejected` with no client order id, first code per intent). `candidates` and `signals` are `"not in snapshot"`: the engines do not send them to the api yet. |
-| `POST /internal/alerts` | machine key with the `alerts` ingest scope (the engines, on `qd-engines`) | Body `{key, priority, title, message, at}` (core's relay client). Title, message and key are sanitised again with core's scrubber, paged once per key per New York day, forwarded to Telegram, spooled when Telegram is down. Refused without the scope. Give an engine's key `"ingest": [..., "alerts"]` in `scopes.json` (see `config/scopes.example.json`). Core's relay client (`quantdesk_core.alerts`, at `CORE_SHA`) signs every POST with the engine's publish key, so that key needs `"alerts"` in its `ingest` scope. |
+| `POST /internal/alerts` | machine key with the `alerts` ingest scope (the engines, on `qd-engines`) | Body `{key, priority, title, message, at}` (core's relay client). Title, message and key are sanitised again with core's scrubber and forwarded to the channels core routes the priority to (core 0.3.1: Pushover and Telegram for 4 and 5, Telegram alone for 1-3). Dedupe is per channel and per engine (the signing key id), priority and raw key (a short digest kept in core's latch on this host only, never in a page, a log line or an answer): priorities 4 and 5 page again every 30 minutes (core's re-page rule), 1-3 once per New York day. A channel that is down spools the page in its own folder (`/data/alerts/spool/<channel>/`). The answer is `{status, channels}`: `status` is `sent` (some channel delivered it), `spooled` (none did, it waits in a spool) or `suppressed` (already paged in its window), and `channels` gives each channel `sent`, `spooled`, `suppressed`, `failed` or `not_configured`. Core's relay client counts any 2xx as sent, so a priority-5 page is 2xx only when a channel delivered it (or the same key and engine at priority 5 in the same 30 minutes); otherwise it is 503 `PAGE_LOST` with `PAGE_NOT_SENT` (the api keeps its spooled copy and retries it) or `PAGE_NOT_SPOOLED`. A call that finds an earlier priority-5 page unsent past its deadline (60 s after a relayed page, see [Paging](#paging-roles-and-exit-checks)) is 503 `PAGE_LOST` with `EARLIER_PAGE_LOST`; core raises each such page once, and in `serve` the flush thread normally finds it first and logs it. Priorities 1-4 keep `200 spooled`. `serve` runs a thread (`qd-alerts-flush`) that calls core's `flush_and_check()` every 30 s, so spooled pages are retried without waiting for the next page; a loss it finds is logged `page_lost` at ERROR. One flusher per data folder (`alerts-flush.lock`); the relay, the flush and the two jobs send under one pager lock (`alerts-pager.lock`, waited for at most 3 s, then the caller goes on and a duplicate is possible). Refused without the scope. Give an engine's key `"ingest": [..., "alerts"]` in `scopes.json` (see `config/scopes.example.json`). Core's relay client (`quantdesk_core.alerts`, at `CORE_SHA`) signs every POST with the engine's publish key, so that key needs `"alerts"` in its `ingest` scope. |
 | `GET /livez` | anyone | The container health check (the process is up); nothing else. |
 | `GET /readyz` | anyone | Ready to serve: database reachable, migrations at head, both journals present; 503 with the three booleans otherwise. A deploy (`qd-deploy`, compose `up --wait`, CI smoke) waits for this; the container HEALTHCHECK stays on `/livez` so a new host does not roll back before `serve --init`. |
 
@@ -139,6 +139,81 @@ the sender's tick, its retries (core's publisher waits 2 s, then 4 s), the netwo
     `version` and `checks`.
 - The same `clock_skew_s` is in `/metrics` `heartbeats`.
 
+## Paging: roles and exit checks
+
+Everything that pages shares `/data/alerts` (core's spools, latches and priority-5 markers) and sends under one pager
+lock. Core 0.3.1 (`CORE_SHA`) gives each `Alerts` an `owner` role; every construction site passes one, because a single
+site without it brings back core 0.3.0's rule (claim every marker at 60 s) for the whole folder.
+
+| Who | Role | `Alerts` | Last call |
+|---|---|---|---|
+| `/internal/alerts` (every request) | `api` | one per process (`alerts_relay.alerts_for`), built on first use | none: never `exiting=True` |
+| `qd-alerts-flush` thread (`serve`) | `api` | the same instance as the relay | `flush_and_check()` each 30 s round |
+| `anchor`, `digest` jobs | `api-jobs` | `_pagers` in `__main__`, one per job run | `flush_and_check(exiting=True)` in a `finally` |
+
+- A priority-5 page that no channel sent writes a marker naming its role and the `Alerts` that raised it. That
+  instance claims it 60 s after the page; any other instance only at 120 s (core's `P5_FALLBACK_GRACE_S`), leaving a
+  tombstone. Core also holds a repeat of a waiting priority-5 page only behind a copy its own instance raised.
+- The relay and the flush thread share one instance, so a relayed page's loss is claimed at 60 s: normally by the
+  flush thread within one round (60-90 s, logged once as `page_lost`), or by a request that runs first (503
+  `EARLIER_PAGE_LOST`). An engine that posts the same priority-5 page again while its first copy waits is held behind
+  that copy: one copy and one marker in the spools, one emergency when a channel is back, and every post answered 503
+  `PAGE_LOST`, so the engine failed closed at once.
+- The shared instance is safe across request threads: every use is under the pager lock, and core's `Alerts` guards
+  its own state with a lock (it already runs each page's channels on threads of their own).
+- **Restart the api after rotating a pager secret** (`qd_telegram_*`, `qd_pushover_*`): the instance keeps the channels
+  it was built with. Two states are not kept: a pager that cannot be built (a bad Telegram pair) is 503
+  `PAGER_UNAVAILABLE` and retried on the next request or round, and a pager built without Pushover is rebuilt once the
+  two Pushover files form a usable pair.
+- The jobs end with core's exit check under the pager lock: their own priority-5 page still unsent counts as lost at
+  once (its marker stays, so the api raises it again after the grace), and so does any other page found lost past its
+  deadline. Either way the job logs `page_lost` and exits 1, so the host's `OnFailure` pages, the digest's existing
+  rule for a lost page. A job never claims a relayed page's marker inside the grace.
+
+## Desk watch (dead-man checks)
+
+`serve` starts one watcher in its own thread (never on the event loop: core's `HealthChecks` is synchronous and the
+loop also serves the alert relay). Every 60 s it reads the api's own arm record (the audit chain, as `/control/state`
+serves it) and execution's stored snapshots, and pings two healthchecks.io checks through core's `HealthChecks` with
+the existing ping key `qd_hc_ping_key` (no new secret): success, or `/fail` with one reason word as the body (core puts
+`host api` in front; never a symbol, price, quantity, account or host name).
+
+| Check | Fails with | When |
+|---|---|---|
+| `qd-api-desk-watch` | `SNAPSHOT_STALE` | the desk is watched (an account armed by the api's record, or its newest snapshot holds a position) and that account's newest snapshot is older than 120 s (or there is none). Age is the older of `as_of` and arrival. The snapshot's own `armed` flag is not used |
+| | `POSITION_UNPROTECTED` | while watched and **inside the regular session only** (open to close from market-data's calendar; Mon-Fri 09:30-16:00 New York when it cannot say): a position an engine lists shows `protected_at_broker` other than true (false, null or missing) in the newest snapshot and every one before it, with at least two snapshots in that run, for over 60 s. The run is timed from the older of its first snapshot's `as_of` and arrival, or from the open if that is later: a hold carried over the night gets 60 s after the open for execution to place the day's stops again. Outside the session a hold needs only freshness (option stops are day orders and lapse at the close; execution pages that hold itself). A broker position no engine lists (`broker_position_count`) makes the desk watched but is not checked for protection here: execution's reconcile owns it (`UNKNOWN_POSITION`) |
+| `qd-api-clone-heartbeat` | `HEARTBEAT_STALE` | on a session day from 09:25 New York to the close (from market-data's calendar), while options_clone has a budget in an unexpired arm record or holds a position: the clone's `slo.heartbeat_age_s` in the newest snapshot is null or over 30 s (execution's `heartbeat_max_s`), or the newest snapshot does not list the clone, or is older than 120 s. If the calendar cannot say whether today is a session, a weekday counts as one, to 16:00; Saturday and Sunday do not |
+| both | `DB_UNREADABLE` | the database cannot be read (each read has a 5 s statement timeout on Postgres) |
+
+- A check fails when 2 of its last 3 ticks were bad. A bad tick short of that sends no ping at all, never a success,
+  so one slow query does not page and an outage is never reported healthy; healthchecks.io's grace covers the gap.
+- Not watched (disarmed and flat, a weekend): `qd-api-desk-watch` pings success (`quiet`); outside its window
+  `qd-api-clone-heartbeat` pings success (`not_due`). Both are pinged every minute, all week.
+- An exception inside a tick is logged as `desk_watch_error` with its class only, sends nothing, and the next tick runs.
+  An exception judging one check is logged with that check's slug and silences only that check (its grace pages);
+  the other check still pings.
+  A thread that has died sends nothing, and healthchecks.io pages after the grace.
+- It only reads: no row, no arm, disarm or kill. Without the ping key the api still serves (`desk_watch` `no_deadman`
+  in the log) and the checks page for lack of pings.
+- One watcher: the image runs one uvicorn process (an app object, no `workers`), the `job` service never starts the app,
+  and the watcher holds an advisory lock on `/data/desk-watch.lock`; a second process on the same data folder pings
+  nothing until it holds the lock. Shutdown asks the thread to stop and waits for it at most 15 s, best effort: a tick
+  can take longer (a few 5 s reads, calendar calls, two 5 s pings), and the thread is a daemon that ends with the process.
+
+**Owner steps.** Create both checks in the healthchecks.io `quantdesk` project, exactly these slugs, before deploying
+the image that pings them (until then the pings answer 404 and nothing pages):
+
+| Slug | Kind | Period | Grace | Tier | Integrations |
+|---|---|---|---|---|---|
+| `qd-api-desk-watch` | Simple | 1 min | 2 min | URGENT | Pushover (emergency priority) and Telegram |
+| `qd-api-clone-heartbeat` | Simple | 1 min | 2 min | URGENT | Pushover (emergency priority) and Telegram |
+
+Simple, not Cron: the watcher pings both checks every minute, every day of the week (success outside their windows),
+so a fixed 1-minute period is the whole schedule. The New York hours live in the watcher, not in healthchecks.io; if a
+Cron kind is used instead it must be `* * * * *` in America/New_York, which is the same thing. The ping key is the one in `qd_hc_ping_key` already mounted on the
+`api` service (from `/run/quantdesk/secrets/api/qd_hc_ping_key`); `hc-ping.com` is already in the api's egress
+allowlist.
+
 ## Journals
 
 `/data/control-fallback.jsonl` (a kill that took effect while the audit chain was down) and `/data/audit-anchors.jsonl` are core
@@ -156,7 +231,8 @@ Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_R
 | `qd_api_db_password` | the Postgres role's password (the api only ever builds a Postgres URL) |
 | `qd_ingest_keys` | JSON `{"<key id>": "<secret>"}` for every machine key |
 | `qd_totp_secret` | the arming step-up secret, base32 |
-| `qd_telegram_bot_token`, `qd_telegram_chat_id`, `qd_hc_ping_key` | Telegram pages (own and relayed) and the dead-man pings for the jobs |
+| `qd_telegram_bot_token`, `qd_telegram_chat_id`, `qd_hc_ping_key` | Telegram pages (own and relayed), and the healthchecks.io ping key for the jobs' dead-man pings and the desk watch |
+| `qd_pushover_app_token`, `qd_pushover_user_key` | Pushover pages at priority 4 and 5 (own and relayed), beside Telegram. Optional: missing, empty, malformed or the "absent" marker leaves the api Telegram-only (core reads them; a bad Telegram pair is still a refusal). Pushover needs `api.pushover.net` in the api's egress allowlist |
 
 **Kill file:** the api writes core's `<control dir>/ROOT` (root) or `<control dir>/<engine>` as the contract's `kill` JSON record, never a touched `KILL`.
 

@@ -8,11 +8,20 @@ digest   one page: the overall status and the names of services that are stale, 
          or account number: names of services and counts only.
 
 Both exit non-zero on failure, so the host's unit shows it and `OnFailure` pages.
+
+Paging (core 0.3.1). Both page under their own role, `ROLE` (`api-jobs`, the `owner` of their `Alerts`), apart from the
+api's `api` role (the relay's requests and the flush thread) on the same `<data>/alerts`. A job's `Alerts` claims a
+priority-5 marker another instance raised only 120 s after that page was raised, so it never takes a relayed page's
+marker inside the grace: the api's own instance (the flush thread or a request) claims it first, at 60 s. Each job ends, in a `finally`, with `exit_check`: core's
+`flush_and_check(exiting=True)` under the pager lock. A priority-5 page the job raised that is still unsent then counts
+as lost at once (no later sweep of this process will see it; its marker stays, so another process raises it again
+after the grace), and so does any other page found lost past its deadline. Either way the job logs `page_lost` and
+exits 1, so `OnFailure` pages through the host's own channels: the rule the digest already had for a lost page.
 """
 
 from __future__ import annotations
 
-import contextlib
+import logging
 import sys
 from typing import Final
 
@@ -22,7 +31,7 @@ from quantdesk_core.clock import ET
 from quantdesk_core.hc import HealthChecks
 from sqlalchemy import select
 
-from quantdesk_api import audit, health
+from quantdesk_api import audit, health, page_lost, pager_lock
 from quantdesk_api.cfaccess import refresh_jwks
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditAnchor, AuditRow
@@ -31,9 +40,36 @@ from quantdesk_api.state import AppState
 ANCHORS_FILE: Final = "audit-anchors.jsonl"
 SLUG_ANCHOR: Final = "qd-api-audit-anchor"
 SLUG_DIGEST: Final = "qd-api-health-digest"
+ROLE: Final = "api-jobs"  # core 0.3.1 `owner` of the jobs' `Alerts` (`alerts_relay.ROLE` is the api's)
+
+
+def exit_check(state: AppState, alerts: Alerts | None, caller: str) -> bool:
+    """A job's last pager call: core's `flush_and_check(exiting=True)` under the pager lock (it flushes the spools).
+    True, logged as `page_lost` at ERROR with no page text, when a priority-5 page was lost: this job's own page still
+    unsent, or any page found lost past its deadline. Core raises each page once, so a page this job already reported
+    is not counted again."""
+    if alerts is None:
+        return False
+    try:
+        with pager_lock.held(state.runtime.data_dir, caller):
+            alerts.flush_and_check(exiting=True)
+    except PageLostError:
+        log_event(caller, level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
+        page_lost.record(state.runtime.data_dir, state.now(), caller)
+        return True
+    return False
 
 
 def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks | None = None) -> int:
+    code = 1
+    try:
+        code = _anchor(state, alerts, hc)
+    finally:
+        lost = exit_check(state, alerts, "anchor")
+    return 1 if lost or page_lost.unrecorded() else code
+
+
+def _anchor(state: AppState, alerts: Alerts | None, hc: HealthChecks | None) -> int:
     now = state.now()
     with state.session_factory() as s:
         seq, head = audit.head(s)
@@ -55,14 +91,23 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
         log_event("anchor", outcome="file_failed", code=e.codes[0])
     log_event("anchor", outcome="broken" if breaks else "ok", seq=seq, n_breaks=len(breaks))
     if breaks:
-        if alerts is not None:
-            with contextlib.suppress(PageLostError):  # the exit code below is still the loud signal
-                alerts.fire(
-                    "audit-chain",
-                    "Audit chain broken",
-                    f"The control audit chain failed its check: {len(breaks)} break(s).",
-                    5,
-                )
+        if alerts is None:  # the pager could not be built: this priority-5 page goes nowhere
+            log_event("anchor", level=logging.ERROR, outcome="page_lost", code="PAGER_UNAVAILABLE")
+            page_lost.record(state.runtime.data_dir, state.now(), "anchor")
+        else:
+            # Core marks a lost page raised before it raises: this is the only place that sees this loss, so it is
+            # recorded here (exit_check will not see it again). The exit code below stays the loud signal.
+            try:
+                with pager_lock.held(state.runtime.data_dir, "anchor"):
+                    alerts.fire(
+                        "audit-chain",
+                        "Audit chain broken",
+                        f"The control audit chain failed its check: {len(breaks)} break(s).",
+                        5,
+                    )
+            except PageLostError:
+                log_event("anchor", level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
+                page_lost.record(state.runtime.data_dir, state.now(), "anchor")
         if hc is not None:
             hc.ping(SLUG_ANCHOR, "fail", f"{len(breaks)} breaks")
         return 1
@@ -72,6 +117,15 @@ def run_anchor(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
 
 
 def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks | None = None) -> int:
+    code = 1
+    try:
+        code = _digest(state, alerts, hc)
+    finally:
+        lost = exit_check(state, alerts, "digest")
+    return 1 if lost or page_lost.unrecorded() else code
+
+
+def _digest(state: AppState, alerts: Alerts | None, hc: HealthChecks | None) -> int:
     with state.session_factory() as s:
         report = health.aggregate(state, s)
     # Each service with its fixed code (or its status), as "name code": the page then says why. No ")" right after a
@@ -96,11 +150,23 @@ def run_digest(state: AppState, alerts: Alerts | None = None, hc: HealthChecks |
     # and pings success: a non-zero exit would make systemd's OnFailure page again through qd-alert@, and a /fail ping
     # would make healthchecks.io page a third time. The healthchecks check says "the digest ran", nothing more; a
     # digest that cannot be built still fails the job (the exception path above this line).
+    # Core raises a priority-5 page sent on no channel in time (a relayed engine page, the anchor's) once, to whichever
+    # caller on the shared folder finds it first: another role's page only 120 s after it was raised (core 0.3.1). In
+    # `serve` that is normally the 30 s flush thread, which logs it; the digest finds one only when it runs first,
+    # here or in `exit_check`. Its own page went out before the raise; the job then exits 1 so the host's `OnFailure`
+    # pages through its own channels.
+    lost = False
     if alerts is not None:
-        alerts.notify("QuantDesk health digest", msg, 2 if ok else 4)
+        try:
+            with pager_lock.held(state.runtime.data_dir, "digest"):
+                alerts.notify("QuantDesk health digest", msg, 2 if ok else 4)
+        except PageLostError:
+            lost = True
+            log_event("digest", level=logging.ERROR, outcome="page_lost", code="PAGE_LOST")
+            page_lost.record(state.runtime.data_dir, state.now(), "digest")
     if hc is not None:
         hc.ping(SLUG_DIGEST, "", msg)
-    return 0
+    return 1 if lost else 0
 
 
 def main_error(code: str) -> int:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import HealthCheck, given, settings
@@ -170,7 +171,7 @@ def test_anchor_job_pages_and_fails_loudly_on_a_break(world: World, tmp_path: Pa
     sent: list[str] = []
 
     class Spy(Alerts):
-        def _deliver(self, title: str, message: str, priority: int, key: str) -> str:
+        def _deliver(self, title: str, message: str, priority: int, key: str, *a: Any, **k: Any) -> str:
             sent.append(f"{priority}:{message}")
             return "sent"
 

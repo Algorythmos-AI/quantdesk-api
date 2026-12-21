@@ -15,6 +15,11 @@
                              a budget in an unexpired arm record) or holds a position: fails `HEARTBEAT_STALE` when
                              the clone's `slo.heartbeat_age_s` in the newest snapshot is null or over 30 s, when the
                              newest snapshot does not list the clone, or is itself older than 120 s. Otherwise success.
+                             From the clone's own verify-flat time (40 min before the close: 15:20, or 12:20 on a 13:00
+                             close) an account is no longer judged once its newest snapshot, no older than 120 s, lists
+                             the clone with no position and no working order: the clone ends its session there when it
+                             is flat and stops its heartbeat. A snapshot that is stale, missing, does not list the clone
+                             or shows a position or a working order keeps the account judged to the close.
     qd-api-page-lost         fails `PAGE_LOST` while the api holds a record of a priority-5 page it could not deliver
                              (`page_lost.py`: the relay's 503, the flush thread's or a job's loss), whether or not the
                              desk is watched. The page itself went to the same Pushover and Telegram pair that failed;
@@ -79,6 +84,10 @@ UNPROTECTED_MAX_S: Final = 60.0
 HEARTBEAT_MAX_S: Final = 30.0
 CLONE_ENGINE: Final = "options_clone"
 CLONE_FROM: Final = dt.time(9, 25)
+# Mirrors quantdesk-options-clone `config/options_clone.yaml` `day.verify_flat` (15:20 on a 16:00 close, 12:20 on a 13:00
+# half day): from then the clone ends its session once it is flat, writes `session_end` and stops its heartbeat
+# (`runner.done`, `session_job`). Keep the two equal.
+CLONE_ENDS_BEFORE_CLOSE: Final = dt.timedelta(minutes=40)
 REGULAR_OPEN: Final = dt.time(9, 30)  # the hours assumed on a weekday when the calendar cannot say (fail toward paging)
 REGULAR_CLOSE: Final = dt.time(16, 0)
 HISTORY: Final = dt.timedelta(minutes=10)  # snapshots read back for the unprotected rule (well over 60 s)
@@ -326,6 +335,19 @@ def _clone_holds(row: _Snap | None) -> bool:
     return clone is not None and bool(clone.get("positions"))
 
 
+def _clone_known_flat(now: dt.datetime, a: _Account) -> bool:
+    """The newest snapshot, no older than 120 s, lists the clone with an empty position list and an empty working-order
+    list: what the clone itself needs to end its session early (no entering, open or exiting plan). Anything else (no
+    snapshot, a stale one, the clone not listed, a list missing or not a list) is not known flat."""
+    if a.newest is None or _age_s(now, a.newest) > SNAPSHOT_MAX_AGE_S:
+        return False
+    clone = _clone_of(a.newest)
+    if clone is None:
+        return False
+    positions, working = clone.get("positions"), clone.get("working_orders")
+    return isinstance(positions, list) and not positions and isinstance(working, list) and not working
+
+
 def judge_clone(now: dt.datetime, accounts: list[_Account], session: SessionLookup) -> tuple[str | None, bool]:
     due = [a for a in accounts if a.clone_armed or _clone_holds(a.newest)]
     if not due:
@@ -336,6 +358,10 @@ def judge_clone(now: dt.datetime, accounts: list[_Account], session: SessionLook
     hours = session_hours(now, session)
     if hours is None or now >= hours[1]:
         return None, False
+    if now >= hours[1] - CLONE_ENDS_BEFORE_CLOSE:
+        due = [a for a in due if not _clone_known_flat(now, a)]
+        if not due:
+            return None, False
     return (HEARTBEAT_STALE if any(_clone_heartbeat_stale(now, a) for a in due) else None), True
 
 

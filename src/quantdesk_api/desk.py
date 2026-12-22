@@ -217,7 +217,13 @@ def decisions(state: AppState, s: Session, engine: str, day: str | None) -> dict
     prefix = f"qd-{engine}-{d:%Y%m%d}-"
     rows = s.execute(
         select(OrderEvent)
-        .where(OrderEvent.engine == engine, OrderEvent.intent_id.startswith(prefix, autoescape=True))
+        .where(
+            OrderEvent.engine == engine,
+            OrderEvent.intent_id.startswith(prefix, autoescape=True),
+            # Only the account this api serves, as /orders and /trades (D-032): on the day of a move the former
+            # account's intents are not this account's decisions.
+            OrderEvent.account_ref.in_(state.config.account_refs),
+        )
         .order_by(OrderEvent.id)
     ).scalars()
     received: set[str] = set()

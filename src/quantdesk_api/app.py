@@ -264,7 +264,7 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
         before_id: int | None = Query(default=None, ge=1),
         limit: int = Query(default=100, ge=1, le=500),
     ) -> JSONResponse:
-        return _read(request, "orders", lambda s: reads.orders(s, engine, intent_id, before_id, limit))
+        return _read(request, "orders", lambda s: reads.orders(state, s, engine, intent_id, before_id, limit))
 
     @app.get("/positions")
     def get_positions(request: Request) -> JSONResponse:
@@ -315,7 +315,7 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
     ) -> JSONResponse:
         if since.tzinfo is None:
             raise ApiError(422, "INVALID", errors=["/since: needs a time zone"])
-        return _read(request, "trades", lambda s: reads.trades(s, engine, since, limit))
+        return _read(request, "trades", lambda s: reads.trades(state, s, engine, since, limit))
 
     @app.get("/readiness")
     def get_readiness(request: Request) -> JSONResponse:

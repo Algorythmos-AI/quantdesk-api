@@ -73,7 +73,15 @@ def _age_s(now: datetime, r: SnapshotEngine) -> float:
 
 def snapshot_of(state: AppState, s: Session, engine: str) -> dict[str, Any]:
     now = state.now()
-    rows = list(s.execute(select(SnapshotEngine).where(SnapshotEngine.engine == engine)).scalars())
+    # Only the account this api serves (D-032: one at a time). A former account's row is kept for the record, takes no
+    # new snapshot (ingest refuses its ref) and so only ever ages: served, it would read as a late source for good.
+    rows = list(
+        s.execute(
+            select(SnapshotEngine).where(
+                SnapshotEngine.engine == engine, SnapshotEngine.account_ref.in_(state.config.account_refs)
+            )
+        ).scalars()
+    )
     if not rows:
         raise ApiError(404, "NO_SNAPSHOT")
     out = []
@@ -114,7 +122,9 @@ def orders(s: Session, engine: str | None, intent_id: str | None, before_id: int
 def positions(state: AppState, s: Session) -> dict[str, Any]:
     now = state.now()
     out = []
-    for r in s.execute(select(SnapshotEngine)).scalars():
+    for r in s.execute(
+        select(SnapshotEngine).where(SnapshotEngine.account_ref.in_(state.config.account_refs))
+    ).scalars():
         age = _age_s(now, r)
         for p in r.state.get("positions", []):
             out.append(

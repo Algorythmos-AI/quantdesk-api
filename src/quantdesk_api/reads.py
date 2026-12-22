@@ -102,8 +102,17 @@ def snapshot_of(state: AppState, s: Session, engine: str) -> dict[str, Any]:
     return {"snapshots": out}
 
 
-def orders(s: Session, engine: str | None, intent_id: str | None, before_id: int | None, limit: int) -> dict[str, Any]:
-    q = select(OrderEvent).order_by(OrderEvent.id.desc()).limit(min(max(limit, 1), 500))
+def orders(
+    state: AppState, s: Session, engine: str | None, intent_id: str | None, before_id: int | None, limit: int
+) -> dict[str, Any]:
+    # Only the account this api serves, as for snapshots (D-032): a former account's events are kept for the record and
+    # are not this account's order history.
+    q = (
+        select(OrderEvent)
+        .where(OrderEvent.account_ref.in_(state.config.account_refs))
+        .order_by(OrderEvent.id.desc())
+        .limit(min(max(limit, 1), 500))
+    )
     if engine:
         q = q.where(OrderEvent.engine == engine)
     if intent_id:
@@ -185,7 +194,7 @@ def _last_fill(events: list[OrderEvent]) -> tuple[float, float] | None:
     return float(last.qty_filled or 0), float(last.avg_price or 0)
 
 
-def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> dict[str, Any]:
+def trades(state: AppState, s: Session, engine: str | None, since: dt.datetime, limit: int) -> dict[str, Any]:
     """Booked trades derived from order events alone, newest close first.
 
     An intent's orders share its id: the entry order's client id ends `-e<n>`, and what closes it (`-p` protective stop,
@@ -198,8 +207,12 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
     trade's own stop, as the trade's `protected` or `rerested` row names it; any other is an orphan and is not booked.
     Without that intent, side and risk are unknown, and when the closing fills exceed what the entry filled some fill is
     not this trade's: either way the trade is counted in `unpriced` and not listed (never guessed).
+
+    Only the account this api serves (D-032): a former account's fills are kept in the table and are neither listed nor
+    counted here, so one account's realised dollars never stand in another's blotter.
     """
-    q = select(OrderEvent.intent_id).where(OrderEvent.event.in_(FILLS), OrderEvent.ts >= since)
+    served = OrderEvent.account_ref.in_(state.config.account_refs)
+    q = select(OrderEvent.intent_id).where(OrderEvent.event.in_(FILLS), OrderEvent.ts >= since, served)
     if engine:
         q = q.where(OrderEvent.engine == engine)
     # The intents whose newest fill is newest (fill time, then arrival): past the cap, those with the oldest fills are
@@ -215,6 +228,7 @@ def trades(s: Session, engine: str | None, since: dt.datetime, limit: int) -> di
     for ev in s.execute(
         select(OrderEvent)
         .join(filled, OrderEvent.intent_id == filled.c.intent_id)
+        .where(served)
         .order_by(OrderEvent.intent_id, OrderEvent.id)
     ).scalars():
         by_intent.setdefault(ev.intent_id, []).append(ev)

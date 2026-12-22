@@ -23,9 +23,9 @@ from quantdesk_api import contracts
 from quantdesk_api.app import create_app
 from quantdesk_api.config import StartupError, load_config
 from quantdesk_api.db import make_sessionmaker
-from quantdesk_api.models import SnapshotEngine, StepUpState
+from quantdesk_api.models import OrderEvent, SnapshotEngine, StepUpState
 from quantdesk_api.state import AppState
-from tests.conftest import ACCOUNT, World, api_config, iso, snapshot
+from tests.conftest import ACCOUNT, World, api_config, iso, order_event, snapshot
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "quantdesk_api"
 
@@ -175,3 +175,48 @@ def test_d032_a_former_accounts_rows_are_stored_and_not_served(world: World) -> 
     assert {p["account_ref"] for p in paper.get("/positions").json()["positions"]} == {"paper-main"}
     with paper.state.session_factory() as s:  # the record is kept
         assert s.get(SnapshotEngine, (ACCOUNT, "gap_hunter")) is not None
+
+
+def _round_trip(n: int, ref: str, close: bool = True) -> tuple[str, list[dict[str, Any]]]:
+    """One intent's events on account `ref`: the intent, an entry fill of 2 at 10 and, if `close`, an exit fill at 11."""
+    intent = f"qd-gap_hunter-20261201-{n:016x}"
+    raw = json.dumps({"kind": "entry", "side": "buy", "asset_class": "stock", "symbol": "AAA", "risk": {"max_loss_usd": 5.0}})
+    evs = [
+        order_event(n * 10, intent, event="intent_received", raw=raw, client_order_id=None, account_ref=ref),
+        order_event(n * 10 + 1, intent, event="fill", qty_filled=2, avg_price=10.0, account_ref=ref),
+    ]
+    if close:
+        evs.append(
+            order_event(
+                n * 10 + 2, intent, event="fill", qty_filled=2, avg_price=11.0, client_order_id=f"{intent}-x0",
+                account_ref=ref,
+            )
+        )  # fmt: skip
+    return intent, evs
+
+
+def test_d032_a_former_accounts_orders_and_trades_are_stored_and_not_served(world: World) -> None:
+    """After the move to another account, the old account's order events are neither this account's order history nor
+    its blotter: not listed by /orders (by intent either), and not booked, counted open or counted unpriced by /trades.
+    """
+    old_closed, a = _round_trip(1, ACCOUNT)
+    old_open, b = _round_trip(2, ACCOUNT, close=False)
+    assert world.post("/ingest/order_events", a + b).status_code == 200
+    since = "/trades?since=2026-12-01T00:00:00Z"
+    before = world.get(since, "console").json()
+    assert [t["intent_id"] for t in before["trades"]] == [old_closed] and before["open"] == 1  # served while it is the account
+
+    paper = _on(world, "paper", ["paper-main"])
+    assert paper.get("/orders", "console").json() == {"events": [], "next_before_id": None}
+    assert paper.get(f"/orders?intent_id={old_closed}", "console").json()["events"] == []
+    got = paper.get(since, "console").json()
+    assert (got["trades"], got["open"], got["unpriced"]) == ([], 0, 0)
+
+    mine, c = _round_trip(3, "paper-main")
+    assert paper.post("/ingest/order_events", c).status_code == 200
+    got = paper.get(since, "console").json()
+    assert [t["intent_id"] for t in got["trades"]] == [mine] and got["trades"][0]["realised_usd"] == 2.0
+    assert (got["open"], got["unpriced"]) == (0, 0)
+    assert {e["event"]["account_ref"] for e in paper.get("/orders", "console").json()["events"]} == {"paper-main"}
+    with paper.state.session_factory() as s:  # the record is kept
+        assert s.query(OrderEvent).filter(OrderEvent.account_ref == ACCOUNT).count() == 5

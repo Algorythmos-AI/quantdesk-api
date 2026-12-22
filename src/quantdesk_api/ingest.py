@@ -62,13 +62,16 @@ SCHEMA_OF: Final = {
     "radar": "stocksdelta/radar",
     "options": "stocksdelta/options",
     "journal": "stocksdelta/journal",
-    "snapshot": "quantdesk/snapshot@1",
+    "snapshot": "quantdesk/snapshot@2",
     "order_events": "quantdesk/order_event@1",
     "health": "quantdesk/health@1",
     "disarm": "quantdesk/control@1",
     "research": "quantdesk/research-report",  # or the api-local gate report, "quantdesk/research_report@1"
 }
 GATE_SCHEMA: Final = "quantdesk/research_report@1"
+# For one release (core 0.4.0, D-032) an old execution's snapshot, without `env`, is taken too, against its own frozen
+# contract: the deploy window refuses nothing. It is stored and served as sent, so its environment reads as unknown.
+SNAPSHOT_V1: Final = "quantdesk/snapshot@1"
 AHEAD_ERROR: Final = "/as_of: is ahead of the server's clock"
 
 
@@ -104,6 +107,8 @@ def problems_for(doc: str, data: object) -> list[str]:
         contract = CONTRACT_OF[doc]
         if doc == "research" and schema == GATE_SCHEMA:
             contract = "research_report"
+        elif doc == "snapshot" and schema == SNAPSHOT_V1:
+            contract = "snapshot_v1"
         elif schema != SCHEMA_OF[doc]:
             out.append(f"{prefix}/schema: const")
             continue
@@ -134,6 +139,12 @@ def _need_account(state: AppState, ref: object) -> str:
     if not isinstance(ref, str) or ref not in state.config.account_refs:
         raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
     return ref
+
+
+# The gateway's own trades: it closes a delivered position (an exercise or assignment) under this name, which is no
+# engine of `config.engines` (nothing arms or kills it, and it has no snapshot row). Its order events are the record of
+# those closes; refused, they would hold every later event behind them (the publisher never passes over this refusal).
+GATEWAY_ENGINE: Final = "execution"
 
 
 def _need_engine(state: AppState, engine: object) -> str:
@@ -263,7 +274,8 @@ def _store_events(state: AppState, s: Session, data: object, key: Machine, now: 
     seen: dict[tuple[str, str, int], str] = {}
     for ev in events:
         _need_account(state, ev["account_ref"])
-        _need_engine(state, ev["engine"])
+        if ev["engine"] != GATEWAY_ENGINE:
+            _need_engine(state, ev["engine"])
         if is_ahead(ev["ts"], now, SERVICE_AHEAD):
             raise ApiError(422, "AHEAD_OF_CLOCK", errors=["/ts: is ahead of the server's clock"])
         k = (ev["engine"], ev["intent_id"], ev["seq"])

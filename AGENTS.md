@@ -16,8 +16,11 @@ on a deployed api, creates a TOTP secret for a real deployment, or edits the own
 
 ## Rules
 
-1. **Real money, no dummies.** Nothing that ships may contain a shadow mode, paper profile, simulator, fixture switch or
-   dry-run flag. Test doubles live only under `tests/` (the SQLite engine of the unit layer is one); the `doubles` check
+1. **Real money, no dummies.** Nothing that ships may contain a shadow mode, simulator, fixture switch or dry-run flag.
+   No setting, flag or default selects an environment. The owner's account policy may name `env: paper` for the one
+   paper account he opened for QuantDesk (D-032); core derives from it only the trading hosts, the key-pair file names
+   and the account-prefix direction, and no code in the order path branches on it (the page prefix, the api's
+   `ENV_MISMATCH` check and the console's label may). Test doubles live only under `tests/` (the SQLite engine of the unit layer is one); the `doubles` check
    fails the build on any shipped file or folder named `*fake*`, `*stub*`, `*shadow*`, `*sim*` or `tests`. The runtime
    builds a Postgres URL and nothing else.
 2. **Keys and arming are the owner's.** No code, script or test reads, writes, prints or hard-codes a credential. Secrets

@@ -151,18 +151,20 @@ def calendar(state: AppState, start: str | None, end: str | None) -> dict[str, A
 # ---- deliveries ---------------------------------------------------------------------------------------------------
 
 
-def _latest_snapshots(s: Session) -> list[Snapshot]:
+def _latest_snapshots(state: AppState, s: Session) -> list[Snapshot]:
+    """The newest snapshot of each account this api serves; a former account's snapshots stay stored and unserved."""
     out = []
-    for ref in sorted({r for (r,) in s.execute(select(Snapshot.account_ref).distinct())}):
+    for ref in sorted(state.config.account_refs):
         row = s.execute(
             select(Snapshot).where(Snapshot.account_ref == ref).order_by(Snapshot.id.desc()).limit(1)
-        ).scalar_one()
-        out.append(row)
+        ).scalar_one_or_none()
+        if row is not None:
+            out.append(row)
     return out
 
 
 def deliveries(state: AppState, s: Session) -> dict[str, Any]:
-    rows = _latest_snapshots(s)
+    rows = _latest_snapshots(state, s)
     if not rows:
         raise ApiError(404, "NO_SNAPSHOT")
     now = state.now()
@@ -190,6 +192,15 @@ def account_fields(s: Session, snapshot_id: int) -> dict[str, Any]:
     row = s.get(Snapshot, snapshot_id)
     doc = row.doc if row is not None else {}
     return {"gross_usd": doc.get("gross_usd"), "broker_position_count": doc.get("broker_position_count")}
+
+
+def snapshot_env(s: Session, snapshot_id: int) -> dict[str, Any]:
+    """`{"env": ...}` as the snapshot sent it (`@2`), or nothing for a `@1` snapshot, which has none: the console then
+    shows the environment as unknown. The value is passed on, never compared here (D-032)."""
+    row = s.get(Snapshot, snapshot_id)
+    if row is None or "env" not in row.doc:
+        return {}
+    return {"env": row.doc["env"]}
 
 
 # ---- decisions ----------------------------------------------------------------------------------------------------

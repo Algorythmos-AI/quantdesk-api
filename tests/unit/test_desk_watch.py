@@ -303,13 +303,109 @@ def test_clone_heartbeat_ignored_when_only_another_engine_is_armed(world: World)
 def test_clone_heartbeat_not_checked_before_0925_or_after_the_close(
     world: World, at: dt.time, close: dt.time, due: bool
 ) -> None:
+    """Holding, so the clone's early end does not apply: judged from 09:25 to the close."""
     day = dt.date(2026, 12, 1)
     _at_ny(world, day, dt.time(9, 0))
     _arm(world, expires_at=dt.datetime.combine(day, dt.time(16, 25), tzinfo=ET).isoformat())
     _at_ny(world, day, at)
+    _post(world, [engine_state(positions=[]), _clone(hb=None, positions=[_pos()])])
+    v = _watch(world, session=_session(close)).evaluate()
+    assert (v.clone, v.clone_due) == ((HEARTBEAT_STALE, True) if due else (None, False))
+
+
+def _late(world: World, at: dt.time, close: dt.time = dt.time(16, 0)) -> dt.date:
+    """Armed for the clone through the close, the clock at `at` New York."""
+    day = dt.date(2026, 12, 23)
+    _at_ny(world, day, dt.time(9, 0))
+    _arm(world, expires_at=dt.datetime.combine(day, close, tzinfo=ET).isoformat())
+    _at_ny(world, day, at)
+    return day
+
+
+@pytest.mark.parametrize(
+    ("at", "close", "due"),
+    [
+        (dt.time(15, 19, 59), dt.time(16, 0), True),
+        (dt.time(15, 20), dt.time(16, 0), False),
+        (dt.time(15, 25), dt.time(16, 0), False),
+        (dt.time(12, 19, 59), dt.time(13, 0), True),
+        (dt.time(12, 20), dt.time(13, 0), False),
+        (dt.time(12, 25), dt.time(13, 0), False),
+    ],
+)
+def test_clone_flat_after_its_verify_flat_time_is_not_judged(
+    world: World, at: dt.time, close: dt.time, due: bool
+) -> None:
+    """The clone ends its session flat at the close minus 40 min and stops its heartbeat: no false HEARTBEAT_STALE
+    from then to the close. Before it the rule is as it was."""
+    _late(world, at, close)
     _post(world, [engine_state(positions=[]), _clone(hb=None)])
     v = _watch(world, session=_session(close)).evaluate()
     assert (v.clone, v.clone_due) == ((HEARTBEAT_STALE, True) if due else (None, False))
+
+
+def test_clone_flat_at_1525_pings_not_due(world: World) -> None:
+    _late(world, dt.time(15, 25))
+    _post(world, [engine_state(positions=[]), _clone(hb=300)])
+    assert _twice(_watch(world))[SLUG_CLONE] == ("", "not_due")
+
+
+@pytest.mark.parametrize(("close", "at"), [(dt.time(16, 0), dt.time(15, 25)), (dt.time(13, 0), dt.time(12, 25))])
+def test_clone_holding_after_its_verify_flat_time_is_still_judged(world: World, close: dt.time, at: dt.time) -> None:
+    _late(world, at, close)
+    _post(world, [engine_state(positions=[]), _clone(hb=300, positions=[_pos()])])
+    w = _watch(world, session=_session(close))
+    assert (w.evaluate().clone, _twice(w)[SLUG_CLONE]) == (HEARTBEAT_STALE, ("fail", HEARTBEAT_STALE))
+
+
+def test_clone_working_order_after_its_verify_flat_time_is_still_judged(world: World) -> None:
+    """An entering or exiting plan with only a working order keeps the clone running: not known flat."""
+    _late(world, dt.time(15, 25))
+    order = {
+        "client_order_id": "qd-options_clone-20261223-0123456789abcdef-x1",
+        "broker_order_id": "b-9",
+        "kind": "exit",
+        "side": "sell",
+        "type": "limit",
+        "qty": 1,
+        "limit_price": 1.5,
+        "stop_price": None,
+        "broker_status": "new",
+    }
+    clone = {**_clone(hb=300), "working_orders": [order]}
+    _post(world, [engine_state(positions=[]), clone])
+    assert _watch(world).evaluate().clone == HEARTBEAT_STALE
+
+
+def test_clone_stale_or_missing_snapshot_after_its_verify_flat_time_is_still_judged(world: World) -> None:
+    """Flat cannot be read from a snapshot older than 120 s, from none, or from one without the clone: the account
+    stays judged and fails HEARTBEAT_STALE, as before the cutoff."""
+    _late(world, dt.time(15, 25))
+    w = _watch(world)
+    assert w.evaluate().clone == HEARTBEAT_STALE  # armed, no snapshot at all
+    _post(world, [engine_state(positions=[])])  # the clone is not listed
+    assert w.evaluate().clone == HEARTBEAT_STALE
+    world.clock.advance(1)
+    _post(world, [engine_state(positions=[]), _clone(hb=1)])
+    assert w.evaluate().clone is None
+    world.clock.advance(121)  # that flat snapshot is now too old to vouch for flat
+    assert w.evaluate().clone == HEARTBEAT_STALE
+
+
+def test_a_clone_entry_without_readable_lists_is_not_known_flat() -> None:
+    now = dt.datetime(2026, 12, 23, 20, 25, tzinfo=dt.UTC)  # 15:25 New York
+    ok = {"engine": "options_clone", "positions": [], "working_orders": [], "slo": {"heartbeat_age_s": None}}
+
+    def acct(clone: dict[str, Any]) -> desk_watch._Account:
+        row = _snap({"engines": [clone]}, now)
+        return desk_watch._Account("live-main", True, True, row, [row])
+
+    assert desk_watch._clone_known_flat(now, acct(ok))
+    for bad in ({"positions": None}, {"working_orders": None}, {"positions": "x"}):
+        assert not desk_watch._clone_known_flat(now, acct({**ok, **bad}))
+    cut = {k: v for k, v in ok.items() if k != "working_orders"}
+    assert not desk_watch._clone_known_flat(now, acct(cut))
+    assert desk_watch.judge_clone(now, [acct({**ok, "positions": None})], _session()) == (HEARTBEAT_STALE, True)
 
 
 def test_clone_heartbeat_not_checked_on_a_closed_day(world: World) -> None:

@@ -23,9 +23,9 @@ from quantdesk_api import contracts
 from quantdesk_api.app import create_app
 from quantdesk_api.config import StartupError, load_config
 from quantdesk_api.db import make_sessionmaker
-from quantdesk_api.models import StepUpState
+from quantdesk_api.models import SnapshotEngine, StepUpState
 from quantdesk_api.state import AppState
-from tests.conftest import World, api_config, snapshot
+from tests.conftest import ACCOUNT, World, api_config, iso, snapshot
 
 SRC = Path(__file__).resolve().parents[2] / "src" / "quantdesk_api"
 
@@ -156,3 +156,22 @@ def test_d032_env_isolation() -> None:
                 for side in (node.left, *node.comparators):
                     if isinstance(side, ast.Constant) and side.value in {"live", "paper"}:
                         pytest.fail(f"{path.name}:{node.lineno} compares with {side.value!r}")
+
+
+def test_d032_a_former_accounts_rows_are_stored_and_not_served(world: World) -> None:
+    """After the move to another account the old account's snapshot can only age. Served beside the new one it would
+    make every reader's "any row late" true for good, so the snapshot, positions and deliveries reads leave it out."""
+    old = {**snapshot(), "deliveries": []}
+    assert world.post("/ingest/snapshot", old).status_code == 200
+    paper = _on(world, "paper", ["paper-main"])
+    assert paper.get("/snapshot/gap_hunter").status_code == 404  # nothing yet for the account now served
+    assert paper.get("/deliveries").status_code == 404
+    world.clock.advance(3600)
+    new = _snapshot_v2("paper", account_ref="paper-main", as_of=iso(world.clock()), deliveries=[])
+    assert paper.post("/ingest/snapshot", new).status_code == 200
+    (got,) = paper.get("/snapshot/gap_hunter").json()["snapshots"]
+    assert (got["account_ref"], got["stale"]) == ("paper-main", False)
+    assert [x["account_ref"] for x in paper.get("/deliveries").json()["sources"]] == ["paper-main"]
+    assert {p["account_ref"] for p in paper.get("/positions").json()["positions"]} == {"paper-main"}
+    with paper.state.session_factory() as s:  # the record is kept
+        assert s.get(SnapshotEngine, (ACCOUNT, "gap_hunter")) is not None

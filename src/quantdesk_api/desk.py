@@ -151,18 +151,20 @@ def calendar(state: AppState, start: str | None, end: str | None) -> dict[str, A
 # ---- deliveries ---------------------------------------------------------------------------------------------------
 
 
-def _latest_snapshots(s: Session) -> list[Snapshot]:
+def _latest_snapshots(state: AppState, s: Session) -> list[Snapshot]:
+    """The newest snapshot of each account this api serves; a former account's snapshots stay stored and unserved."""
     out = []
-    for ref in sorted({r for (r,) in s.execute(select(Snapshot.account_ref).distinct())}):
+    for ref in sorted(state.config.account_refs):
         row = s.execute(
             select(Snapshot).where(Snapshot.account_ref == ref).order_by(Snapshot.id.desc()).limit(1)
-        ).scalar_one()
-        out.append(row)
+        ).scalar_one_or_none()
+        if row is not None:
+            out.append(row)
     return out
 
 
 def deliveries(state: AppState, s: Session) -> dict[str, Any]:
-    rows = _latest_snapshots(s)
+    rows = _latest_snapshots(state, s)
     if not rows:
         raise ApiError(404, "NO_SNAPSHOT")
     now = state.now()

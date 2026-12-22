@@ -15,6 +15,7 @@ from quantdesk_api.models import OrderEvent, RoutineDocument
 from tests.conftest import (
     NOW,
     World,
+    engine_state,
     gate_doc,
     iso,
     journal,
@@ -22,6 +23,7 @@ from tests.conftest import (
     order_event,
     radar_edition,
     research_doc,
+    snapshot,
 )
 
 
@@ -389,3 +391,16 @@ def test_a_document_nested_thousands_deep_is_a_422_not_a_crash(world: World) -> 
     assert r.status_code == 422 and r.json()["error"] == "BAD_JSON"
     nested = b'{"schema":"stocksdelta/options","a":' + b"[" * 900 + b"]" * 900 + b"}"
     assert world.post("/ingest/options", nested, "routine").status_code == 422
+
+
+def test_the_gateways_own_order_events_are_stored_though_it_is_no_engine_of_the_config(world: World) -> None:
+    """The gateway closes a delivered position under the engine name `execution`. Refused, that event would hold every
+    later order event at the publisher, which never passes over an unknown-engine refusal."""
+    assert "execution" not in world.state.config.engines
+    own = order_event(intent="qd-execution-20261201-0123456789abcdef", engine="execution")
+    assert world.post("/ingest/order_events", own).json()["stored"] == 1
+    assert world.post("/ingest/order_events", order_event(seq=2)).status_code == 200  # the feed goes on behind it
+    got = world.get("/orders?engine=execution").json()["events"]
+    assert [e["event"]["engine"] for e in got] == ["execution"]
+    snap = snapshot(engines=[engine_state("execution")])  # still no engine for a snapshot row
+    assert world.post("/ingest/snapshot", snap).json()["error"] == "UNKNOWN_ENGINE"

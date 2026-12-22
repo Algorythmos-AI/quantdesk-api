@@ -141,6 +141,12 @@ def _need_account(state: AppState, ref: object) -> str:
     return ref
 
 
+# The gateway's own trades: it closes a delivered position (an exercise or assignment) under this name, which is no
+# engine of `config.engines` (nothing arms or kills it, and it has no snapshot row). Its order events are the record of
+# those closes; refused, they would hold every later event behind them (the publisher never passes over this refusal).
+GATEWAY_ENGINE: Final = "execution"
+
+
 def _need_engine(state: AppState, engine: object) -> str:
     if not isinstance(engine, str) or engine not in state.config.engines:
         raise ApiError(422, "UNKNOWN_ENGINE")
@@ -268,7 +274,8 @@ def _store_events(state: AppState, s: Session, data: object, key: Machine, now: 
     seen: dict[tuple[str, str, int], str] = {}
     for ev in events:
         _need_account(state, ev["account_ref"])
-        _need_engine(state, ev["engine"])
+        if ev["engine"] != GATEWAY_ENGINE:
+            _need_engine(state, ev["engine"])
         if is_ahead(ev["ts"], now, SERVICE_AHEAD):
             raise ApiError(422, "AHEAD_OF_CLOCK", errors=["/ts: is ahead of the server's clock"])
         k = (ev["engine"], ev["intent_id"], ev["seq"])

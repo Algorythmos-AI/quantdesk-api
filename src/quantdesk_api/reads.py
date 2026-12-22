@@ -256,6 +256,10 @@ def trades(state: AppState, s: Session, engine: str | None, since: dt.datetime, 
         entry_fills = [f for f, _ in entry if f]
         close_fills = [f for f, _ in closing if f]
         if not entry_fills:
+            # Closing fills with no entry fill among the served account's events (an intent opened under a former
+            # account ref and closed under this one): some fill is not here, so it is counted and never priced.
+            if close_fills:
+                unpriced += 1
             continue
         qty = sum(q_ for q_, _ in entry_fills)
         closed_qty = sum(q_ for q_, _ in close_fills)

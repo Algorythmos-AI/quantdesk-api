@@ -225,3 +225,17 @@ def test_d032_a_former_accounts_orders_and_trades_are_stored_and_not_served(worl
     assert {e["event"]["account_ref"] for e in paper.get("/orders", "console").json()["events"]} == {"paper-main"}
     with paper.state.session_factory() as s:  # the record is kept
         assert s.query(OrderEvent).filter(OrderEvent.account_ref == ACCOUNT).count() == 5
+
+    # An intent opened under the former ref and closed under the served one: its entry is not among the served events,
+    # so it is counted unpriced, never booked from the other account's fill and never dropped without a count.
+    close = order_event(
+        22, old_open, event="fill", qty_filled=2, avg_price=11.0, client_order_id=f"{old_open}-x0",
+        account_ref="paper-main",
+    )  # fmt: skip
+    assert paper.post("/ingest/order_events", [close]).status_code == 200
+    got = paper.get(since, "console").json()
+    assert [t["intent_id"] for t in got["trades"]] == [mine] and (got["open"], got["unpriced"]) == (0, 1)
+    assert [e["event"]["seq"] for e in paper.get(f"/orders?intent_id={old_open}", "console").json()["events"]] == [22]
+    # The day's decision counts are the served account's too.
+    day = paper.get("/decisions?engine=gap_hunter&day=2026-12-01", "console").json()
+    assert (day["intents"], day["filled"]) == (1, 2)

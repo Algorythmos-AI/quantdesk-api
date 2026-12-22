@@ -180,7 +180,9 @@ def test_d032_a_former_accounts_rows_are_stored_and_not_served(world: World) -> 
 def _round_trip(n: int, ref: str, close: bool = True) -> tuple[str, list[dict[str, Any]]]:
     """One intent's events on account `ref`: the intent, an entry fill of 2 at 10 and, if `close`, an exit fill at 11."""
     intent = f"qd-gap_hunter-20261201-{n:016x}"
-    raw = json.dumps({"kind": "entry", "side": "buy", "asset_class": "stock", "symbol": "AAA", "risk": {"max_loss_usd": 5.0}})
+    raw = json.dumps(
+        {"kind": "entry", "side": "buy", "asset_class": "stock", "symbol": "AAA", "risk": {"max_loss_usd": 5.0}}
+    )
     evs = [
         order_event(n * 10, intent, event="intent_received", raw=raw, client_order_id=None, account_ref=ref),
         order_event(n * 10 + 1, intent, event="fill", qty_filled=2, avg_price=10.0, account_ref=ref),
@@ -204,11 +206,14 @@ def test_d032_a_former_accounts_orders_and_trades_are_stored_and_not_served(worl
     assert world.post("/ingest/order_events", a + b).status_code == 200
     since = "/trades?since=2026-12-01T00:00:00Z"
     before = world.get(since, "console").json()
-    assert [t["intent_id"] for t in before["trades"]] == [old_closed] and before["open"] == 1  # served while it is the account
+    assert [t["intent_id"] for t in before["trades"]] == [old_closed] and before[
+        "open"
+    ] == 1  # served while it is the account
 
     paper = _on(world, "paper", ["paper-main"])
     assert paper.get("/orders", "console").json() == {"events": [], "next_before_id": None}
-    assert paper.get(f"/orders?intent_id={old_closed}", "console").json()["events"] == []
+    for intent in (old_closed, old_open):
+        assert paper.get(f"/orders?intent_id={intent}", "console").json()["events"] == []
     got = paper.get(since, "console").json()
     assert (got["trades"], got["open"], got["unpriced"]) == ([], 0, 0)
 

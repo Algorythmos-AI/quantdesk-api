@@ -1348,6 +1348,66 @@ def test_a_file_that_is_no_longer_there_to_lower_says_that_the_code_is_spent(
     assert r.status_code == 409 and codes(r) == ["KILL_NOT_LOWER", SPENT]
 
 
+def at_the_mark(mp: pytest.MonkeyPatch, w: World, meanwhile: Callable[[], None]) -> None:
+    """A lower stop has read the higher kill, and `meanwhile` is done before it leaves its mark on the kill folder."""
+    real = os.utime
+    done: list[bool] = []
+
+    def slow(path: Any, *a: Any, **k: Any) -> None:
+        if path == w.runtime.control_dir and not done:
+            done.append(True)
+            meanwhile()
+        real(path, *a, **k)
+
+    mp.setattr(os, "utime", slow)
+
+
+@pytest.mark.parametrize("who_reads", ["the api", "core"])
+@pytest.mark.parametrize(("kind", "there", "asked"), [("clear", 2, 1), ("lower", 3, 2)])
+def test_a_lower_stop_is_set_when_the_higher_kill_goes_before_its_mark(
+    night: World, monkeypatch: pytest.MonkeyPatch, kind: str, there: int, asked: int, who_reads: str
+) -> None:
+    """A whole clear between the stop's look at the file and its mark: neither sees the other, so the stop looks again."""
+    older(there)(night)
+    night.clock.advance(31)
+
+    def cleared() -> None:
+        assert clear(night, kind).status_code == 200
+
+    at_the_mark(monkeypatch, night, cleared)
+    if who_reads == "core":
+        monkeypatch.setattr(control, "_file_state", lambda _kf, _scope: (None, False))
+    r = night.control("kill", {"state": asked, "scope": "root"})
+    assert r.status_code == 200, r.text
+    assert json.loads(kill_files(night)["ROOT"])["state"] == asked
+    assert payload(rows(night, "kill")[-1])["record"]["state"] == asked
+
+
+def test_a_lower_stop_whose_second_try_cannot_be_written_disarms(night: World) -> None:
+    under_a_kill(night)
+    with pytest.MonkeyPatch.context() as mp:
+
+        def cleared_and_no_lock() -> None:
+            assert clear(night, "clear").status_code == 200
+            no_lock(mp)
+
+        at_the_mark(mp, night, cleared_and_no_lock)
+        r = night.control("kill", {"state": 1, "scope": "root"})
+    assert r.status_code == 500 and codes(r)[:2] == [NOT_WRITTEN, NONE_THERE] and len(rows(night, "disarm")) == 1
+
+
+@pytest.mark.parametrize("asked", [1, 2, 3])
+def test_a_stop_replaces_a_kill_file_that_core_does_not_trust(night: World, asked: int) -> None:
+    """The file says 3 and core reads 1: nothing higher is in force, whatever number stands there."""
+    older(3)(night)
+    file = night.runtime.control_dir / "ROOT"
+    file.write_text(json.dumps({**json.loads(file.read_text()), "actor": "NOT VALID"}))
+    root = control.kill_files(night.state, control.ROOT_PROBE)
+    assert (root.read().state, root.read().unreadable) == (1, True)
+    older(asked)(night)
+    assert (root.read().state, root.read().unreadable) == (asked, False)
+
+
 @pytest.mark.parametrize("where", [ENGINE, OTHER], ids=["options_clone", "gap_hunter"])
 def test_a_lower_stop_that_is_refused_ends_nothing_that_the_kill_had_not_ended(
     night: World, where: dict[str, str]

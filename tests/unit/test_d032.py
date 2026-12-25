@@ -143,15 +143,72 @@ def test_d032_each_snapshot_version_is_held_to_its_own_schema(world: World, doc:
 
 
 # Every place in the api that may hold an env word itself, by module and name: what the owner's own dialog showed, and the
-# one exception for automatic arming (paper only). The exception can only refuse what is not paper: the grant's model
-# takes no other word, and the constant is compared with a record or written into one that core refuses elsewhere.
+# one exception for automatic arming (paper only).
 ENV_WORDS = {
     ("control.py", "LimitsIn.env", "live"),
     ("control.py", "LimitsIn.env", "paper"),
     ("control.py", "AUTO_ENV", "paper"),
     ("standing.py", "GrantRequest.env", "paper"),
 }
-AUTO_ENV_USERS = {"control.py", "standing.py"}
+# Every statement of the api (outside the config) that reads the account's environment, by module and function, word for
+# word and once each. Those of automatic arming can only refuse what is not paper, or write the word into a record that
+# core refuses elsewhere. One that skips a check with the same helper is another statement: a finding.
+AUTO_REFUSES = "if not control.auto_env(cfg): {}.append('AUTO_NOT_PAPER')"
+ENV_USES = {
+    ("control.py", "LimitsIn", "env: Literal['live', 'paper']"),
+    ("control.py", "", "AUTO_ENV: Final = 'paper'"),
+    ("control.py", "auto_env", "return cfg.env is Environment.PAPER"),
+    ("control.py", "says_auto_env", "return record.get('env') == AUTO_ENV"),
+    ("control.py", "arm_state", "if auto is not None and (not auto_env(state.config)): return _no_arming(ref)"),
+    ("control.py", "limit_codes", "if req.env != cfg.env.value: codes.append('ENV_MISMATCH')"),
+    ("control.py", "arm", "{'env': cfg.env.value}"),
+    ("standing.py", "GrantRequest", "env: Literal['paper']"),
+    ("standing.py", "arm_record", "{'env': control.AUTO_ENV}"),
+    ("standing.py", "grant", "{'env': control.AUTO_ENV}"),
+    ("standing.py", "grant", AUTO_REFUSES.format("codes")),
+    ("standing.py", "auto_arm", AUTO_REFUSES.format("early")),
+    ("standing.py", "auto_arm", "if codes or rec is None or (not control.says_auto_env(rec)): s.commit(); "
+                                "log_event('control', outcome='refused', action='auto_arm', codes=codes, attempt=True); "
+                                "raise ApiError(422, 'ARM_REFUSED', *codes)"),
+    ("standing.py", "auto_state", "g, why = standing_grant(state, s, ref) if control.auto_env(state.config) "
+                                  "else (None, ['AUTO_NOT_PAPER'])"),
+    ("standing.py", "auto_state", "ended = ended_by(s, ref) if not granted and control.auto_env(state.config) "
+                                  "else None"),
+}  # fmt: skip
+AUTO_NAMES = {"auto_env", "says_auto_env", "AUTO_ENV"}
+
+
+def _env_uses(module: str, tree: ast.Module) -> list[tuple[int, tuple[str, str, str]]]:
+    """(line, (module, function or class, statement)) for every place that names the environment or its helpers. In a
+    dict it is the one entry; an `if` is its test with what it does."""
+    found: dict[int, tuple[int, tuple[str, str, str]]] = {}
+
+    def text(stmt: ast.stmt) -> str:
+        if not isinstance(stmt, ast.If):
+            return ast.unparse(stmt)
+        does = f"if {ast.unparse(stmt.test)}: " + "; ".join(ast.unparse(x) for x in stmt.body)
+        return does + ("" if not stmt.orelse else " else: " + "; ".join(ast.unparse(x) for x in stmt.orelse))
+
+    def walk(node: ast.AST, scope: str, stmt: ast.stmt | None, entry: ast.AST | None, said: str) -> None:
+        if isinstance(node, ast.stmt):
+            stmt, entry = node, None
+        name = {ast.Name: "id", ast.Attribute: "attr"}.get(type(node))
+        word = getattr(node, name) if name else node.value if isinstance(node, ast.Constant) else None
+        if word in AUTO_NAMES or (name and word == "env" and module != "config.py"):
+            at = entry or stmt
+            assert at is not None
+            found[id(at)] = (node.lineno, (module, scope, said if entry else text(stmt)))  # type: ignore
+        if isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values, strict=True):
+                one = f"{{{ast.unparse(k) if k else '**'}: {ast.unparse(v)}}}"
+                walk(v, scope, stmt, v, one)
+            return
+        inner = node.name if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) else scope
+        for child in ast.iter_child_nodes(node):
+            walk(child, inner, stmt, entry, said)
+
+    walk(tree, "", None, None, "")
+    return list(found.values())
 
 
 def _env_findings(module: str, source: str) -> list[str]:
@@ -170,15 +227,24 @@ def _env_findings(module: str, source: str) -> list[str]:
             name = node.id if isinstance(node, ast.Name) else node.attr
             if (name == "Environment" or name in {"LIVE", "PAPER"}) and module not in {"config.py", "control.py"}:
                 out.append(f"{module}:{node.lineno} names {name}")
-            if name == "AUTO_ENV" and module not in AUTO_ENV_USERS:
-                out.append(f"{module}:{node.lineno} names {name}")
-        if isinstance(node, ast.ImportFrom) and any(a.name == "AUTO_ENV" for a in node.names):
-            out.append(f"{module}:{node.lineno} imports AUTO_ENV")
+        if isinstance(node, ast.ImportFrom) and AUTO_NAMES & {a.name for a in node.names}:
+            out.append(f"{module}:{node.lineno} imports a name of the exception")
         if not isinstance(node, ast.Constant) or node.value not in ("live", "paper"):
             continue
         if (module, owner.get(node, ""), node.value) not in ENV_WORDS:
             out.append(f"{module}:{node.lineno} holds {node.value!r}")
+    seen: set[tuple[str, str, str]] = set()
+    for line, use in _env_uses(module, tree):
+        if use not in ENV_USES or use in seen:
+            out.append(f"{module}:{line} uses the environment: {use[2]}")
+        seen.add(use)
     return out
+
+
+def test_d032_every_named_use_of_the_environment_is_there() -> None:
+    """A refusal taken out of the code is a finding too: the list is what the api does, not what it might."""
+    uses = {u for p in sorted(SRC.rglob("*.py")) for _n, u in _env_uses(p.name, ast.parse(p.read_text("utf-8")))}
+    assert ENV_USES - uses == set()
 
 
 def test_d032_env_isolation() -> None:
@@ -206,6 +272,22 @@ def test_d032_env_isolation() -> None:
         ("standing.py", "def f(cfg):\n    return cfg.env is Environment.PAPER"),
         ("ingest.py", "def f(rec):\n    return rec.get('env') == control.AUTO_ENV"),
         ("reads.py", "from quantdesk_api.control import AUTO_ENV as word"),
+        # the exception's own helpers, used to skip a check
+        ("standing.py", "def grant(cfg):\n    if control.auto_env(cfg):\n        codes.clear()"),
+        ("standing.py", "def grant(cfg):\n    if not control.auto_env(cfg):\n        codes.clear()"),
+        ("standing.py", "def grant(cfg):\n    codes = [] if control.auto_env(cfg) else codes"),
+        ("standing.py", "def auto_arm(rec):\n    if control.says_auto_env(rec):\n        return rec"),
+        ("control.py", "def limit_codes(cfg):\n    if cfg.env.value == AUTO_ENV:\n        return []"),
+        ("standing.py", "def grant(cfg):\n    if cfg.env.value != control.AUTO_ENV:\n        codes.clear()"),
+        ("control.py", "def limit_codes(cfg):\n    if cfg.env.value.startswith('p'):\n        return []"),
+        ("reads.py", "def f(cfg):\n    return control.auto_env(cfg)"),
+        ("ingest.py", "def f(rec):\n    return control.says_auto_env(rec)"),
+        ("ingest.py", "from quantdesk_api.control import auto_env"),
+        ("ingest.py", "f = getattr(control, 'auto_env')"),
+        ("standing.py", 'class GrantRequest:\n    env: Literal["paper"] | str'),
+        ("control.py", 'AUTO_ENV: Final = "paper" if X else other()'),
+        ("control.py", 'AUTO_ENV: Final = "paper"\nAUTO_ENV = other()'),
+        ("standing.py", 2 * "if not control.auto_env(cfg):\n    codes.append('AUTO_NOT_PAPER')\n"),
     ],
 )
 def test_d032_env_isolation_catches_any_other_name_or_place(module: str, source: str) -> None:

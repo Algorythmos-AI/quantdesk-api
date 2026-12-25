@@ -120,12 +120,15 @@ does not know is refused whole, so add `metrics` to `scopes.json` only once this
 until he has: it needs the scope names below in his `scopes.json`, the requesting key, the decisions folder on the host, and
 his standing yes. Until then every arming is the owner's own `POST /control/arm`, as before.
 
-For the paper account only (`paper` is a literal on this path: an api whose own account is another refuses every step with
-`AUTO_NOT_PAPER`, and the record that is written says `paper` whatever any file or request says).
+For the paper account only. `paper` is a literal on this path: an api whose own account is another refuses the standing yes and
+the nightly request with `AUTO_NOT_PAPER`, and the record that is written says `paper` whatever any file or request says. The
+steps that only end or report something are not refused there: a revoke is accepted, `auto_suspended` is held, and an
+`arm_taken` finds no arming (`NO_SUCH_ARMING`).
 
 1. **The standing yes.** `POST /control/standing_grant` (owner, Access and a fresh TOTP code) takes the same limits as an arm
    (`account_ref`, `env: "paper"`, budgets, the three loss limits, `max_positions`, `max_gross_usd`) and no end time. It is
-   checked like an arm (ceilings, no kill in force) and stored as one audit row `standing_grant` with the limits and their
+   checked like an arm (ceilings, no kill in force; `ARM_TOO_LONG` when `max_arm_hours` is shorter than 09:48 to 16:00 New York,
+   the longest a night can need) and stored as one audit row `standing_grant` with the limits and their
    `figures_sha256` (sha256 of the six figures in core's canonical JSON). It arms nothing. A new one while one stands is accepted
    and is the one that counts. `POST /control/standing_revoke` `{account_ref}` (the signed-in owner, no code: off is easier than on; with no `account_ref`
    it ends every standing yes there is, one audit row each, and a wrong one is `422`) ends it, is accepted
@@ -176,10 +179,10 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
 4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` and `grant_figures`, the
    six figures the yes was given for (null when no yes stands), `figures_match` and
    `figures_checked_at`. `figures_match` compares them with what the server holds: `true` when the `figures_sha256` of the
-   newest night decision that can be read (tonight's or an earlier one, red or green) is the yes's own and `api.json` still
-   allows the figures; `false` when that hash differs, `api.json` refuses them or is no longer what this process loaded, or they no
+   newest night decision that can be read (tonight's or an earlier one, red or green, whatever account it names; only the ten
+   newest files up to today are tried) is the yes's own and `api.json` still allows the figures; `false` when that hash differs, `api.json` refuses them or is no longer what this process loaded, or they no
    longer give the stored hash; null when
-   no yes stands, no decision can be read yet or a hash cannot be read. `figures_checked_at` is that decision's time, or null.
+   no yes stands, none of those ten can be read or a hash cannot be read. `figures_checked_at` is that decision's time, or null.
    It is for the owner's page: the nightly request is held to tonight's decision as in 2. Also
    `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`: `pending`,
    `taken` or `did_not_arm`. A night that was taken and then let go by execution stays `taken` with `night.armed` false; when
@@ -197,8 +200,29 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    A report older by its `ts` than the one held is `409 older`; one for another account is `422`. The last report is held
    in the running api's memory: after a restart the state is `not_known` until the next report.
 
-`control`, `auto_arm`, `arm_taken` and `auto_suspended` are scope names this version introduces. A scopes file that names a field or a word the
+The key field `control` with its word `auto_arm`, and the `ingest` words `arm_taken` and `auto_suspended`, are scope names this
+version introduces (the `read` word `control` is older). A scopes file that names a field or a word the
 running api does not know is refused whole, so add them to `scopes.json` only once this version is the one running.
+
+**Limit: the audit lock.** `auto_arm` checks the chain from the standing yes on while it holds the audit chain's lock, so every
+other writer of an audit row waits that long: about 1 s at 27,000 rows, and longer as the rows after the yes grow in number. A
+new yes starts the count again.
+
+### Going back to the version before automatic arming
+
+The version before this one knows no withdrawal: it reads the newest `arm` or `disarm` row, so it would serve an automatic arming
+that was withdrawn as `armed: true` again until its end. And it refuses every machine call with `503` while `scopes.json` holds
+the words above. So, in this order, each step done before the next:
+
+1. **Withdraw the yes**: `POST /control/standing_revoke` with no `account_ref`. `/control/state` says `auto.granted: false`.
+2. **Disarm**: `POST /control/disarm` for the account, also when the state already says not armed. The newest row is then a
+   `disarm`, which both versions read as not armed. This ends an arming of the owner's own too.
+3. **Take the new words out of `scopes.json`**: the field `control` (with `auto_arm`) of the requesting key, and `arm_taken` and
+   `auto_suspended` under `ingest`. Leave the word `control` under `read`: the old version knows it, and execution reads the
+   state with it. From here on this version refuses those requests and reports; the other machine calls go on.
+4. **Only then start the old image.** Check that `/control/state` says `armed: false` and that a machine call is answered.
+
+No table was changed, so there is no migration to undo. The audit rows of the new kinds stay in the chain, which still verifies.
 
 ## Clock skew
 

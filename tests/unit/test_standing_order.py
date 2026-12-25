@@ -1115,6 +1115,239 @@ def test_in_the_queue_a_request_behind_a_written_kill_is_refused_at_its_first_lo
     assert served(night)["armed"] is False and auto(night)["granted"] is False
 
 
+# ---- a clear that he sent before a stop, and that is held up until after it ------------------------------------------
+CLEARS = {"clear": {"reason_code": "DONE"}, "lower": {"reason_code": "DONE", "lower_to": 1}}
+both_clears = pytest.mark.parametrize("kind", CLEARS)
+
+
+def clear(w: World, kind: str, code: str = "") -> Any:
+    return w.control("kill_clear", {"scope": "root", **CLEARS[kind]}, code=code)
+
+
+def kill_files(w: World) -> dict[str, str]:
+    return {p.name: p.read_text() for p in w.runtime.control_dir.iterdir() if not p.name.startswith(".")}
+
+
+def under_a_kill(w: World) -> None:
+    """A kill 2 for the whole desk and a code that no one has used: what he then sends would clear it."""
+    older(2)(w)
+    w.clock.advance(31)
+
+
+class Held:
+    """A clear that is held up at one place while `stopped` is done and answered."""
+
+    def __init__(self, w: World, kind: str, stopped: Callable[[World], None], where: str) -> None:
+        self.w, self.spent, self.code = w, t.counter(w), w.code()
+        self.after_the_stop: dict[str, str] = {}
+
+        def stop(x: World) -> None:
+            stopped(x)
+            self.after_the_stop = kill_files(x)
+
+        send: Callable[[World], Any] = lambda x: clear(x, kind, self.code)  # noqa: E731
+        self.r = after_the_commit(w, send, stop) if where == "commit" else held_up(w, send, stop, where)
+
+    def refused(self, *, code_spent: bool) -> None:
+        w, r = self.w, self.r
+        assert r.status_code == 422 and r.json()["error"] == "KILL_CLEAR_REFUSED" and codes(r) == [SINCE], r.text
+        assert kill_files(w) == self.after_the_stop
+        assert [payload(x)["codes"] for x in rows(w, "kill_clear_refused")] == [[SINCE]]
+        assert len(rows(w, "step_up_used")) == code_spent and (t.counter(w) != self.spent) == code_spent
+        with w.state.session_factory() as s:
+            assert audit.verify(s) == []
+
+
+def after_the_commit(w: World, send: Callable[[World], Any], meanwhile: Callable[[World], None]) -> Any:
+    """`send`'s clear has spent its code, and `meanwhile` is done and answered before the kill file is touched."""
+    real = audit.append
+    step: list[str] = []
+
+    def noted(s: Session, **k: Any) -> Any:
+        if k["action"] == "step_up_used":
+            step.append("used")
+        return real(s, **k)
+
+    def committed(_s: Session) -> None:
+        if step == ["used"]:
+            step.append("stopped")
+            meanwhile(w)
+
+    event.listen(Session, "after_commit", committed)
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(audit, "append", noted)
+            r = send(w)
+    finally:
+        event.remove(Session, "after_commit", committed)
+    assert step == ["used", "stopped"]
+    return r
+
+
+def killed_with_the_folders_time_put_back(w: World) -> None:
+    """Only the row tells of it."""
+    kept = w.runtime.control_dir.stat()
+    older(3)(w)
+    os.utime(w.runtime.control_dir, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+
+
+def audit_error(mp: pytest.MonkeyPatch) -> None:
+    def lost(*_a: Any, **_k: Any) -> Any:
+        raise audit.AuditError("lost")
+
+    mp.setattr(audit, "append", lost)
+
+
+STOPPED = {
+    "kill 3": older(3), "the same kill again": older(2), "kill of an engine": older(3, **ENGINE),
+    "host kill": host_killed, "host kill and clear": host_killed_and_cleared,
+    "kill with the folder's time put back": killed_with_the_folders_time_put_back, "failed kill": failed_kill,
+    "disarm": owner_disarmed, "a service's disarm": service_disarmed, "another account's disarm": other_account_disarmed,
+}  # fmt: skip
+
+
+@both_clears
+@pytest.mark.parametrize("how", STOPPED)
+def test_a_clear_held_up_while_he_stops_takes_nothing_of_the_stop_away(night: World, how: str, kind: str) -> None:
+    under_a_kill(night)
+    Held(night, kind, STOPPED[how], "_consume_step_up").refused(code_spent=False)
+
+
+@both_clears
+def test_a_clear_held_up_while_another_clears_leaves_what_that_one_left(night: World, kind: str) -> None:
+    """Two windows, two codes that are both good: the one held up has the later code."""
+    under_a_kill(night)
+    first = night.code()
+    night.clock.advance(30)
+
+    spent: list[int] = []
+
+    def cleared(w: World) -> None:
+        assert clear(w, "lower", first).status_code == 200
+        spent.append(t.counter(w))
+
+    r = held_up(night, lambda w: clear(w, kind), cleared)
+    assert r.status_code == 422 and codes(r) == [SINCE], r.text
+    assert json.loads(kill_files(night)["ROOT"])["state"] == 1 and [t.counter(night)] == spent
+
+
+@both_clears
+def test_the_first_look_is_the_first_thing_a_clear_does(night: World, kind: str) -> None:
+    under_a_kill(night)
+    Held(night, kind, older(3), "_verify_step_up").refused(code_spent=False)
+
+
+@both_clears
+@pytest.mark.parametrize("how", ["kill 3", "the same kill again", "kill of an engine", "host kill"])
+def test_a_kill_between_the_spent_code_and_the_clear_stays(night: World, how: str, kind: str) -> None:
+    under_a_kill(night)
+    held = Held(night, kind, STOPPED[how], "commit")
+    held.refused(code_spent=True)
+    again = clear(night, kind, held.code)
+    assert again.status_code == 403 and codes(again) == ["STEP_UP_REUSED"]
+    night.clock.advance(31)
+    assert clear(night, kind).status_code == 200  # the kill he has now seen
+
+
+def test_the_code_of_the_clear_that_was_refused_clears_when_he_asks_again(night: World) -> None:
+    under_a_kill(night)
+    held = Held(night, "clear", older(3), "_consume_step_up")
+    held.refused(code_spent=False)
+    assert clear(night, "clear", held.code).status_code == 200 and kill_files(night) == {}
+
+
+@both_clears
+@pytest.mark.parametrize(("where", "code_spent"), [("_consume_step_up", False), ("commit", True)])
+def test_a_clear_is_refused_when_the_folders_time_can_no_longer_be_read(
+    night: World, monkeypatch: pytest.MonkeyPatch, kind: str, where: str, code_spent: bool
+) -> None:
+    def lost(_w: World) -> None:
+        monkeypatch.setattr(standing_yes, "folder_time", lambda _state: None)
+
+    under_a_kill(night)
+    Held(night, kind, lost, where).refused(code_spent=code_spent)
+
+
+def test_a_clear_is_refused_when_the_folders_time_could_never_be_read(
+    night: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    under_a_kill(night)
+    before = kill_files(night)
+    monkeypatch.setattr(standing_yes, "folder_time", lambda _state: None)
+    r = clear(night, "clear")
+    assert r.status_code == 422 and codes(r) == [SINCE] and kill_files(night) == before
+
+
+@both_clears
+@pytest.mark.parametrize("lost", [no_row, audit_error])
+def test_a_refusal_after_the_code_was_spent_is_said_also_when_it_takes_no_row(
+    night: World, caplog: pytest.LogCaptureFixture, kind: str, lost: Fault
+) -> None:
+    under_a_kill(night)
+    before = len(rows(night, "kill_clear_refused"))
+    with pytest.MonkeyPatch.context() as mp:
+
+        def stop(w: World) -> None:
+            older(3)(w)
+            lost(mp)
+
+        r = after_the_commit(night, lambda w: clear(w, kind), stop)
+    assert r.status_code == 422 and codes(r) == [SINCE], r.text
+    assert json.loads(kill_files(night)["ROOT"])["state"] == 3 and len(rows(night, "kill_clear_refused")) == before
+    assert "kill_clear_not_recorded" in caplog.text
+
+
+@both_clears
+def test_a_clear_that_cannot_have_the_folders_lock_leaves_the_kill_and_says_so(
+    night: World, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    under_a_kill(night)
+    before = kill_files(night)
+    with pytest.MonkeyPatch.context() as mp:
+        no_lock(mp)
+        r = clear(night, kind)
+    assert r.status_code == 500 and r.json()["error"] == "KILL_CLEAR_FAILED", r.text
+    assert kill_files(night) == before and rows(night, "kill_clear") == [] and len(rows(night, "step_up_used")) == 1
+    assert "kill_clear_failed" in caplog.text
+    night.clock.advance(31)
+    assert clear(night, kind).status_code == 200
+
+
+@pytest.mark.parametrize("before", [nothing_given, owner_disarmed, killed, older(3, **OTHER)])
+@pytest.mark.parametrize(("kind", "there"), [("clear", None), ("lower", 1)])
+def test_a_clear_with_no_stop_since_he_asked_clears_and_lowers_as_ever(
+    night: World, before: Callable[[World], None], kind: str, there: int | None
+) -> None:
+    before(night)
+    under_a_kill(night)
+    r = held_up(night, lambda w: clear(w, kind), nothing_given)
+    assert r.status_code == 200, r.text
+    root = kill_files(night).get("ROOT")
+    assert (root and json.loads(root)["state"]) == there and rows(night, "kill_clear_refused") == []
+    written = [x.action for x in rows(night, "step_up_used", "kill_clear", "kill")]
+    assert written[-3 if there else -2 :] == ["step_up_used", "kill_clear", *(["kill"] if there else [])]
+
+
+@pytest.mark.postgres
+@both_clears
+def test_in_the_queue_a_clear_ahead_of_a_kills_row_sees_the_kills_file(night: World, kind: str) -> None:
+    under_a_kill(night)
+    spent = t.counter(night)
+    got = in_turn(night, ("clear", lambda w: clear(w, kind)), ("stop", _stop("kill", STOP)))
+    assert got["stop"].status_code == 200 and codes(got["clear"]) == [SINCE], got["clear"].text
+    assert json.loads(kill_files(night)["ROOT"])["state"] == 3 and t.counter(night) == spent
+
+
+@pytest.mark.postgres
+@both_clears
+def test_in_the_queue_a_clear_behind_a_disarm_is_refused(night: World, kind: str) -> None:
+    under_a_kill(night)
+    before, spent = kill_files(night), t.counter(night)
+    got = in_turn(night, ("stop", ROWED["disarm"]), ("clear", lambda w: clear(w, kind)))
+    assert got["stop"].status_code == 200 and codes(got["clear"]) == [SINCE], got["clear"].text
+    assert kill_files(night) == before and t.counter(night) == spent
+
+
 # ---- what no test held ----------------------------------------------------------------------------------------------
 def _no_block(doc: dict[str, Any]) -> str | None:
     doc.pop("auto")

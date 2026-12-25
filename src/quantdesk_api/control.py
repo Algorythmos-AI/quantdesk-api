@@ -10,7 +10,8 @@ Effects:
              be written, so nothing is armed without a record. The record is the control contract's `arm`, with
              `issued_at` and `actor` set here, never taken from the request.
   * kill     a core kill file under the control directory (fsynced), then the audit row. A failed audit never undoes
-             a kill: it is logged, paged and spooled to a local chained file, and the response says so.
+             a kill: it is logged, paged and spooled to a local chained file, and the response says so. A kill file
+             that cannot be written is `KILL_WRITE_FAILED`, and the standing yes is ended (`standing.kill`).
   * disarm   the audit row; execution sees it in the state.
   * kill_clear  the step-up code is consumed together with a `step_up_used` audit row, committed first; then core
              removes (or lowers) the kill file; then the `kill_clear` audit row. A request that would be refused
@@ -56,6 +57,7 @@ LOCKOUT_FAILS: Final = 5
 LOCKOUT_WINDOW: Final = dt.timedelta(minutes=10)
 FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
+KILL_NOT_WRITTEN: Final = "KILL_WRITE_FAILED"  # no kill is in force: the disk is full, or the folder is not writable
 MIN_LIMIT_USD: Final = Decimal(1)  # the smallest option contract: a 0.01 premium x 100
 AUTO_ACTOR: Final = "auto.standing"  # the actor of an automatic arming; never the owner's label
 AUTO_LOOKBACK: Final = 8  # a take report may name one of the newest automatic armings, no older one
@@ -602,7 +604,7 @@ def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[st
         if "KILL_WOULD_LOWER" in e.codes:
             raise ApiError(409, "KILL_WOULD_LOWER") from e
         log_event("control", outcome="kill_not_written", level=logging.CRITICAL)
-        raise ApiError(500, "KILL_WRITE_FAILED") from e
+        raise ApiError(500, KILL_NOT_WRITTEN) from e
     entry = _record_kill(state, s, owner, "kill", rec, now)
     log_event("control", outcome="kill", state=req.state, scope=req.scope, audited=entry is not None)
     return {"record": rec, "audit": entry}

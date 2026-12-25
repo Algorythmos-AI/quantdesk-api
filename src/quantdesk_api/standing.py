@@ -6,7 +6,8 @@ grant     the owner (Access) and a step-up code, exactly as an arming is protect
 revoke    the signed-in owner (Access) and nothing more: off is easier than on, so no step-up code is asked for or
           looked at. Accepted and audited (one row) whether or not anything was granted; the answer says which. With
           no account named it ends every standing yes there is, one row each. A
-          machine key is refused first. A disarm or a kill, which need no code either, also stop a standing yes.
+          machine key is refused first. A disarm or a kill, which need no code either, also stop a standing yes; so
+          does a kill whose file could not be written (`kill`), by a revoke in the same request.
 
 auto_arm  one machine key scope, no owner. The request carries no limit: account, New York day and the hash of the
           figures the host holds. It is answered inside 09:48 to 09:55 New York only; outside, it is refused and the
@@ -65,6 +66,7 @@ with the one constant `control.AUTO_ENV`, and an api whose own account is not th
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -112,6 +114,7 @@ ITEMS: Final = ("session_today", "previous_reconcile_ok", "no_reconcile_block", 
                 "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
                 "arm_window_check_passed", "pipeline_check_passed", "account_flat", "no_working_order",
                 "figures_match", "images_approved", "deploy_lock_free", "disk_ok", "clock_ok")  # fmt: skip
+YES_STANDS: Final = "no kill is in force and the standing yes still stands: Disarm ends it, once it is accepted"
 _SHA: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _DECISION_NAME: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", re.ASCII)  # never the `.confirm.json` beside it
 
@@ -232,10 +235,13 @@ def _granted_refs(s: Session) -> list[str]:
     return sorted(ref for ref, row in found if row is not None and row.action == "standing_grant")
 
 
-def revoke(state: AppState, s: Session, owner: Owner, req: RevokeRequest) -> dict[str, Any]:
+def revoke(
+    state: AppState, s: Session, owner: Owner, req: RevokeRequest, *, cause: str | None = None
+) -> dict[str, Any]:
     """The owner's word that the standing yes is over. Off is easier than on: the signed-in owner is enough, no code is
     asked for or looked at, and it is accepted and audited whether or not anything was granted (`was_granted`). With no
-    account named it ends every standing yes there is, one row each, all or none; the answer is the api's own account's."""
+    account named it ends every standing yes there is, one row each, all or none; the answer is the api's own account's.
+    `cause` is kept beside the record when it was not the revoke route he called."""
     now, own = state.now(), state.config.account_refs[0]
     if req.account_ref is not None and req.account_ref not in state.config.account_refs:
         raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
@@ -252,10 +258,10 @@ def revoke(state: AppState, s: Session, owner: Owner, req: RevokeRequest) -> dic
                 "actor": owner.actor,
                 "ts": to_utc_iso(now),
             }
+            payload = {"record": rec, "via": "access", **({"cause": cause} if cause is not None else {})}
             row = audit.append(
-                s, now=now, actor=owner.actor, action="standing_revoke", payload={"record": rec, "via": "access"},
-                account_ref=ref,
-            )  # fmt: skip
+                s, now=now, actor=owner.actor, action="standing_revoke", payload=payload, account_ref=ref
+            )
         s.commit()
     except audit.AuditError as e:
         s.rollback()
@@ -267,6 +273,34 @@ def revoke(state: AppState, s: Session, owner: Owner, req: RevokeRequest) -> dic
         "audit": {"seq": row.seq, "hash": row.hash},
         "was_granted": not set(refs).isdisjoint(granted),
     }
+
+
+def kill(state: AppState, s: Session, owner: Owner, req: control.KillRequest) -> dict[str, Any]:
+    """The owner's kill (`control.kill`). When its file cannot be written, no kill is in force; he pressed Stop all the
+    same, so the standing yes is ended in the same request, as his revoke would. The answer is still the kill's failure
+    and says beside it what became of the yes."""
+    try:
+        return control.kill(state, s, owner, req)
+    except ApiError as e:
+        if e.code != control.KILL_NOT_WRITTEN:
+            raise
+        code = _end_the_yes(state, s, owner)
+        said = [YES_STANDS] if code == "STANDING_YES_NOT_ENDED" else None
+        raise ApiError(e.status, e.code, e.code, *([code] if code is not None else []), errors=said) from e
+
+
+def _end_the_yes(state: AppState, s: Session, owner: Owner) -> str | None:
+    """What became of the standing yes; None when there was none to end. Never raises."""
+    try:
+        if not _granted_refs(s):
+            return None
+        revoke(state, s, owner, RevokeRequest(), cause=control.KILL_NOT_WRITTEN)
+    except Exception:  # noqa: BLE001 — the kill has failed already: whatever it is, the owner must hear that the yes stands
+        with contextlib.suppress(SQLAlchemyError):
+            s.rollback()
+        log_event("control", outcome="standing_yes_not_ended", level=logging.CRITICAL)
+        return "STANDING_YES_NOT_ENDED" if control.auto_env(state.config) else None
+    return "STANDING_YES_ENDED"
 
 
 # ---- the night's decision, read by the api itself ------------------------------------------------------------------

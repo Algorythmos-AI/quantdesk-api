@@ -6,7 +6,8 @@ digest equals the installed core's, so core and this api never disagree about a 
 runs against these vendored files, so what is vendored is exactly what is enforced.
 
 `schemas/report.schema.json` is quantdesk-research's report contract (tca, attribution, drift, replay_parity), copied unchanged;
-`schemas/research_report.schema.json` is the api-local gate report. Neither is part of the core bundle.
+`schemas/research_report.schema.json` is the api-local gate report; `schemas/arm_taken.schema.json` is the api-local
+take report of an automatic arming. None of the three is part of the core bundle.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import Any, Final
 from jsonschema import Draft202012Validator
 from quantdesk_core import contracts as core_contracts
 
-LOCAL_NAMES: Final = ("research_report", "report")
+LOCAL_NAMES: Final = ("research_report", "report", "arm_taken")
 _LOCAL_DIR: Final = Path(__file__).resolve().parent / "schemas"
 
 

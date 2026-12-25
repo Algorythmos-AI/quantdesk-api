@@ -20,6 +20,18 @@ auto_arm  one machine key scope, no owner. The request carries no limit: account
           transaction. An attempt, refused or not, is the night's only one: a second request, a replay or a lost
           answer never arms again.
 
+arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scope word `arm_taken`): taken, or refused
+          and why. Until 09:59 New York the arming is served as armed and the night is `pending`. A "taken" report
+          before 09:59 keeps it to the session's close. A refusal withdraws it at once and silence withdraws it at
+          09:59: `/control/state` then serves no arm record, the owner's own arm is not blocked and the standing yes
+          stands. A withdrawal is read from the chain and the clock (`control.auto_take`), so it holds whether or
+          not anything could be written; its record is one `auto_withdrawn` row, never a `disarm`, written by the
+          first of: the refusal's own transaction, a read of `/control/state`, the next arming request.
+
+`/control/state` carries `auto`: whether a standing yes stands, since when and on which figures hash; tonight's
+`night` (`attempted`, `refused`, `armed`, `taken`, and `judged` from 09:59 New York on); and the `outcome`, one of
+`pending`, `taken`, `did_not_arm`.
+
 A standing yes stops counting at the first disarm, kill or kill_clear row after it, and at any change of the kill
 folder after it: a kill cleared on the host leaves no file and no audit row, only the folder's own time of last change.
 
@@ -47,6 +59,7 @@ from quantdesk_core.errors import FailClosedError
 from quantdesk_core.ids import canonical_json
 from quantdesk_core.safety import ArmingError, ArmingRecord
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, contracts, control, desk
@@ -58,7 +71,7 @@ from quantdesk_api.models import AuditRow
 from quantdesk_api.security import Owner
 from quantdesk_api.state import AppState
 
-ACTOR: Final = "auto.standing"  # the actor of an automatic arming; never the owner's label
+ACTOR: Final = control.AUTO_ACTOR
 FIGURES: Final = ("budgets", "per_trade_max_loss_usd", "per_day_max_loss_usd", "per_week_max_loss_usd",
                   "max_positions", "max_gross_usd")  # fmt: skip
 GRANT_SCHEMA: Final = "quantdesk-api/standing_grant@1"
@@ -383,6 +396,91 @@ def attempt_of(s: Session, ref: str, day: dt.date) -> AuditRow | None:
         return row
 
 
+# ---- after the arming: the withdrawal's record, and what the night came to ----------------------------------------
+
+
+def _automatic(s: Session, ref: str) -> AuditRow | None:
+    """The newest automatic arming of `ref`, whatever the owner did after it."""
+    q = select(AuditRow).where(AuditRow.account_ref == ref, AuditRow.action == "arm", AuditRow.actor == ACTOR)
+    return s.execute(q.order_by(AuditRow.seq.desc()).limit(1)).scalar_one_or_none()
+
+
+def _unrecorded(state: AppState, s: Session, now: dt.datetime) -> list[control.Take]:
+    out = []
+    for ref in state.config.account_refs:
+        row = _automatic(s, ref)
+        take = control.auto_take(s, row, now) if row is not None else None
+        if take is not None and take.withdrawn and not take.recorded:
+            out.append(take)
+    return out
+
+
+def record_withdrawals(state: AppState, s: Session, now: dt.datetime) -> None:
+    """One `auto_withdrawn` row for a withdrawn automatic arming that has none yet, inside the caller's transaction
+    and under the audit chain's lock, which the caller holds."""
+    for take in _unrecorded(state, s, now):
+        payload = {"arm_seq": take.arm_seq, "ny_date": take.ny_date, "codes": [take.reason],
+                   "withdrawn_at": to_utc_iso(take.at) if take.at is not None else None}  # fmt: skip
+        ref = s.get_one(AuditRow, take.arm_seq).account_ref
+        audit.append(s, now=now, actor=ACTOR, action="auto_withdrawn", payload=payload, account_ref=ref)
+
+
+def settle(state: AppState, s: Session, now: dt.datetime) -> None:
+    """Record a withdrawal that is due. Nothing served waits for it: a row that cannot be written is logged and tried
+    again by the next reader, and the arming is served as withdrawn all the same."""
+    try:
+        if not _unrecorded(state, s, now):
+            return
+        lock(s, "audit")  # then look again: a "taken" report that held the lock first may have been in time
+        record_withdrawals(state, s, now)
+        s.commit()
+    except (audit.AuditError, SQLAlchemyError):
+        s.rollback()
+        log_event("control", outcome="auto_withdrawn_not_recorded", level=logging.ERROR)
+
+
+def auto_state(state: AppState, s: Session, now: dt.datetime) -> dict[str, Any]:
+    """`auto` of `/control/state`: the standing yes as it stands, and tonight."""
+    ny = now.astimezone(ET)
+    day = ny.date()
+    night = {"ny_date": day.isoformat(), "attempted": False, "refused": False, "armed": False, "taken": False,
+             "judged": ny.time() >= control.AUTO_TAKE_BY_ET}  # fmt: skip
+    out: dict[str, Any] = {"granted": False, "granted_at": None, "grant_figures_sha256": None, "night": night}
+    ref = state.config.account_refs[0]
+    g, why = standing_grant(state, s, ref) if control.auto_env(state.config) else (None, ["AUTO_NOT_PAPER"])
+    if g is not None and not why and (held := _held(g, ref)) is not None:
+        ts = json.loads(g.payload)["record"].get("ts")
+        if isinstance(ts, str):
+            out.update(granted=True, granted_at=ts, grant_figures_sha256=held[1])
+    outcome = "did_not_arm" if night["judged"] else "pending"
+    attempt = attempt_of(s, ref, day)
+    if attempt is not None:
+        night["attempted"] = True
+        arm = s.execute(
+            select(AuditRow)
+            .where(AuditRow.seq > attempt.seq, AuditRow.action == "arm", AuditRow.actor == ACTOR)
+            .order_by(AuditRow.seq)
+            .limit(1)
+        ).scalar_one_or_none()
+        take = control.auto_take(s, arm, now) if arm is not None else None
+        if arm is None or take is None or (control.auto_of(arm) or {}).get("attempt_seq") != attempt.seq:
+            night["refused"] = True  # the attempt left no arming behind
+            outcome = "did_not_arm"
+        else:
+            cur = control.arm_state(s, ref, now)
+            night["armed"] = bool(cur["armed"]) and cur["seq"] == arm.seq
+            night["taken"] = take.taken
+            outcome = "taken" if take.taken else "did_not_arm" if take.withdrawn else "pending"
+    return {**out, "outcome": outcome}
+
+
+def state_of(state: AppState, s: Session) -> dict[str, Any]:
+    """`GET /control/state`. A withdrawal that is due is recorded first, so the answer and the chain agree."""
+    now = state.now()
+    settle(state, s, now)
+    return {**control.control_state(state, s), "auto": auto_state(state, s, now)}
+
+
 def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> dict[str, Any]:
     now, cfg, ref = state.now(), state.config, req.account_ref
     ny = now.astimezone(ET)
@@ -408,6 +506,11 @@ def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> d
     lock(s, "audit")  # before the first read of the api's own state: a second request waits here, then sees the first
     if attempt_of(s, ref, day) is not None:
         raise _turned_away(s, now, key_id, ref, ["ALREADY_ATTEMPTED"], 409)
+    try:
+        record_withdrawals(state, s, now)  # last night's, if nobody read the state since: before tonight's rows
+    except audit.AuditError as e:
+        s.rollback()
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
     if control.any_kill(state):
         codes.append("KILL_IN_FORCE")
     if control.arm_state(s, ref, now)["armed"]:

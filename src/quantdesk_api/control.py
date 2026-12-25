@@ -28,6 +28,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Final, Literal
 
@@ -55,6 +56,8 @@ LOCKOUT_WINDOW: Final = dt.timedelta(minutes=10)
 FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
 MIN_LIMIT_USD: Final = Decimal(1)  # the smallest option contract: a 0.01 premium x 100
+AUTO_ACTOR: Final = "auto.standing"  # the actor of an automatic arming; never the owner's label
+AUTO_TAKE_BY_ET: Final = dt.time(9, 59)  # New York: an automatic arming nobody reported as taken by then is withdrawn
 
 
 class _Req(BaseModel):
@@ -125,9 +128,79 @@ def _record_of(row: AuditRow) -> dict[str, Any]:
     return rec if isinstance(rec, dict) else {}
 
 
+@dataclass(frozen=True)
+class Take:
+    """What became of one automatic arming. It is served as armed only until the order service's word on it: a "taken"
+    report before 09:59 New York keeps it, a refusal withdraws it at once, and silence withdraws it at 09:59. A
+    withdrawal is final: no later report brings the arming back."""
+
+    arm_seq: int
+    ny_date: str | None
+    taken: bool
+    withdrawn: bool
+    recorded: bool  # an `auto_withdrawn` row names this arming
+    reason: str | None
+    at: dt.datetime | None  # when the withdrawal took effect
+
+
+def auto_of(row: AuditRow | None) -> dict[str, Any] | None:
+    """The `auto` block of an automatic arming's row; None for any other row, the owner's arming included. A row that
+    says it is automatic and carries no such block gives an empty one, which no night matches."""
+    if row is None or row.action != "arm":
+        return None
+    try:
+        payload = json.loads(row.payload)
+        auto, actor = payload.get("auto"), payload["record"].get("actor")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {} if row.actor == AUTO_ACTOR else None
+    if isinstance(auto, dict):
+        return auto
+    return {} if AUTO_ACTOR in (row.actor, actor) or auto is not None else None
+
+
+def auto_take(s: Session, row: AuditRow, now: dt.datetime) -> Take | None:
+    """The take of the automatic arming in `row`, read from the chain and the clock alone; None when the arming is
+    not automatic. Whatever cannot be read counts against the arming."""
+    auto = auto_of(row)
+    if auto is None:
+        return None
+    try:
+        day = dt.date.fromisoformat(auto["ny_date"])
+    except (KeyError, TypeError, ValueError):
+        return Take(row.seq, None, False, True, False, "AUTO_UNREADABLE", None)
+    deadline = dt.datetime.combine(day, AUTO_TAKE_BY_ET, tzinfo=ET)
+    later = s.execute(
+        select(AuditRow)
+        .where(AuditRow.seq > row.seq, AuditRow.action.in_(("arm_taken", "auto_withdrawn")))
+        .order_by(AuditRow.seq)
+    ).scalars()
+    in_time, recorded, refused_at = False, False, None
+    for r in later:
+        try:
+            p = json.loads(r.payload)
+            if r.action == "auto_withdrawn":
+                recorded = recorded or p["arm_seq"] == row.seq
+                continue
+            rec = p["record"]
+            if rec["arm_id"] != row.seq:
+                continue
+            seen = dt.datetime.fromisoformat(r.ts)
+            if rec["taken"] is True and seen < deadline:
+                in_time = True
+            elif rec["taken"] is not True and refused_at is None:
+                refused_at = seen
+        except (ValueError, KeyError, TypeError):
+            refused_at = refused_at or deadline  # a row about armings that cannot be read keeps none of them
+    late = now >= deadline and not in_time
+    reason = "TAKE_REFUSED" if refused_at is not None else "NOT_TAKEN_BY_DEADLINE" if late else None
+    withdrawn = recorded or reason is not None
+    at = refused_at if refused_at is not None else deadline if late else None
+    return Take(row.seq, day.isoformat(), in_time and not withdrawn, withdrawn, recorded, reason, at)
+
+
 def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
     """`{"account_ref", "armed", "record"}`: armed only when the newest arm/disarm row for the account is an arm whose
-    window has not ended."""
+    window has not ended. An automatic arming that was withdrawn (`auto_take`) is served as no arming at all."""
     row = s.execute(
         select(AuditRow)
         .where(AuditRow.account_ref == ref, AuditRow.action.in_(("arm", "disarm")))
@@ -135,6 +208,8 @@ def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
         .limit(1)
     ).scalar_one_or_none()
     if row is None:
+        return {"account_ref": ref, "armed": False, "record": None, "seq": None}
+    if row.action == "arm" and (take := auto_take(s, row, now)) is not None and take.withdrawn:
         return {"account_ref": ref, "armed": False, "record": None, "seq": None}
     rec = _record_of(row)
     armed = False

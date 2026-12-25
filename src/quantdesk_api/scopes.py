@@ -22,7 +22,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Final
 
-DOCS: Final = ("radar", "options", "journal", "snapshot", "order_events", "health", "disarm", "research", "alerts")
+DOCS: Final = ("radar", "options", "journal", "snapshot", "order_events", "health", "disarm", "research", "alerts",
+               "arm_taken")  # fmt: skip
 READS: Final = (
     "focus",
     "edition",

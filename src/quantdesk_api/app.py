@@ -294,7 +294,7 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
 
     @app.get("/control/state")
     def get_control_state(request: Request) -> JSONResponse:
-        return _read(request, "control", lambda s: control.control_state(state, s))
+        return _read(request, "control", lambda s: standing.state_of(state, s))
 
     @app.get("/snapshot/{engine}")
     def get_snapshot(engine: str, request: Request) -> JSONResponse:

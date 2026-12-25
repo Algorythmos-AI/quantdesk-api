@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit, contracts, focus
+from quantdesk_api import audit, contracts, control, focus, standing
 from quantdesk_api.db import lock
 from quantdesk_api.denylist import find_denied
 from quantdesk_api.errors import ApiError
@@ -57,6 +57,7 @@ CONTRACT_OF: Final = {
     "health": "health",
     "disarm": "control",
     "research": "report",
+    "arm_taken": "arm_taken",
 }
 SCHEMA_OF: Final = {
     "radar": "stocksdelta/radar",
@@ -67,6 +68,7 @@ SCHEMA_OF: Final = {
     "health": "quantdesk/health@1",
     "disarm": "quantdesk/control@1",
     "research": "quantdesk/research-report",  # or the api-local gate report, "quantdesk/research_report@1"
+    "arm_taken": "quantdesk/arm_taken@1",  # api-local
 }
 GATE_SCHEMA: Final = "quantdesk/research_report@1"
 # For one release (core 0.4.0, D-032) an old execution's snapshot, without `env`, is taken too, against its own frozen
@@ -394,6 +396,39 @@ def _store_disarm(state: AppState, s: Session, data: dict[str, Any], key: Machin
     return Outcome(200, "stored", {"status": "stored", "audit_seq": row.seq})
 
 
+# ---- the take of an automatic arming ------------------------------------------------------------------------------
+
+
+def _store_arm_taken(state: AppState, s: Session, data: dict[str, Any], key: Machine) -> Outcome:
+    """The order service's word on one automatic arming, as a row of the audit chain. It is not a disarm and stops no
+    standing yes. A refusal withdraws the arming in the same transaction; a "taken" that comes at or after 09:59 New
+    York is kept as history and changes nothing."""
+    lock(s, "audit")  # before the clock is read: a report's time and its place in the chain cannot disagree
+    now = state.now()
+    arm = s.get(AuditRow, data["arm_id"])
+    auto = control.auto_of(arm)
+    if arm is None or auto is None or auto.get("ny_date") != data["ny_date"]:
+        raise ApiError(422, "NO_SUCH_ARMING")
+    if arm.account_ref not in state.config.account_refs:
+        raise ApiError(422, "NO_SUCH_ARMING")
+    payload = {"record": data, "via": key.key_id}
+    text = canonical_json(payload)
+    same = s.execute(
+        select(AuditRow.seq).where(AuditRow.action == "arm_taken", AuditRow.payload == text).limit(1)
+    ).scalar_one_or_none()
+    if same is not None:
+        return Outcome(200, "duplicate", {"status": "duplicate"})
+    try:
+        row = audit.append(
+            s, now=now, actor=key.key_id, action="arm_taken", payload=payload, account_ref=arm.account_ref
+        )
+        standing.record_withdrawals(state, s, now)
+        s.commit()
+    except audit.AuditError as e:
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    return Outcome(200, "stored", {"status": "stored", "audit_seq": row.seq})
+
+
 # ---- research reports ---------------------------------------------------------------------------------------------
 
 
@@ -464,6 +499,8 @@ def ingest(state: AppState, doc: str, body: bytes, key: Machine) -> Outcome:
             out = _store_health(state, s, data, key, now)
         elif doc == "disarm":
             out = _store_disarm(state, s, data, key, now)
+        elif doc == "arm_taken":
+            out = _store_arm_taken(state, s, data, key)
         else:
             out = _store_research(state, s, data, key, now)
     log_event("ingest", outcome=out.status, status=out.http, key_id=key.key_id, doc=doc, bytes=len(body))

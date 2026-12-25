@@ -22,6 +22,7 @@ from quantdesk_api.config import StartupError, load_config
 from tests.conftest import World
 from tests.unit import test_standing as t
 from tests.unit.test_standing import NIGHT, REF, arm_tonight, ask, at, at_ny, auto, codes, outcome, payload, rows, take
+from tests.unit.test_standing_figures import policy
 from tests.unit.test_standing_ground import (
     GONE,
     host_killed,
@@ -517,3 +518,12 @@ def test_a_late_take_after_a_kill_is_turned_away_and_the_noted_one_stays(night: 
     killed(night)
     late(night, take(night, arming, True), "ARMING_WITHDRAWN", noted=1)
     assert outcome(night) == "taken" and served(night) == GONE
+
+
+def test_ceilings_lowered_between_the_arming_and_its_take_leave_that_arming_alone(night: World) -> None:
+    """Stated in the README: the new ceilings count from the next arming on."""
+    arming = arm_tonight(night)
+    policy(night, per_day_max_loss_usd=1)
+    assert served(night)["armed"] is True and auto(night)["figures_match"] is False
+    assert take(night, arming, True).status_code == 200
+    assert served(night)["armed"] is True and outcome(night) == "taken"

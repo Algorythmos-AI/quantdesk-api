@@ -186,6 +186,16 @@ def test_both_edges_follow_the_wall_clock_over_both_daylight_saving_changes(firs
 
 
 # ---- in the hours ---------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize(("minutes", "want"), [(-30, SILENT), (30, LOUD)])  # around 07:00, the end of the hours
+def test_a_relayed_page_is_judged_by_the_hour_it_is_sent(
+    world: World, monkeypatch: pytest.MonkeyPatch, minutes: int, want: dict[str, Any]
+) -> None:
+    end = dt.datetime(2026, 12, 2, 7, 0, tzinfo=ZONE)
+    d = Desk(world, monkeypatch, at=end + dt.timedelta(minutes=minutes))
+    assert d.page(priority=5).status_code == 200
+    assert d.sounds() == want
+
+
 def test_a_relayed_urgent_page_makes_no_sound_on_either_channel_and_still_says_urgent(desk: Desk) -> None:
     r = desk.page(priority=5)
     assert r.status_code == 200 and r.json() == {

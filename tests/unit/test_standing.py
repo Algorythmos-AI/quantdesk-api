@@ -5,10 +5,14 @@ decision; the other `test_standing_*` modules use them by name."""
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
 import os
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -292,6 +296,24 @@ def known_hash(body: dict[str, Any]) -> str:
 
     six = {k: spell(body[k]) for k in FIGURES}
     return hashlib.sha256(json.dumps(six, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def in_time[T](p: Path, call: Callable[[], T], writer: int | None = None) -> T:
+    """`call()`, with a pipe at `p`, answers within 20 s. A reader the pipe holds is let go again, so that the test ends
+    and fails; `writer` is the test's own descriptor on the pipe, closed here."""
+    out: list[T] = []
+    th = threading.Thread(target=lambda: out.append(call()), daemon=True)
+    th.start()
+    th.join(20)
+    held = th.is_alive()
+    if writer is not None:
+        os.close(writer)
+    while th.is_alive():
+        with contextlib.suppress(OSError):
+            os.close(os.open(p, os.O_WRONLY | os.O_NONBLOCK))
+        time.sleep(0.05)
+    assert not held, "a pipe held the reader"
+    return out[0]
 
 
 # ---- the standing yes ----------------------------------------------------------------------------------------------

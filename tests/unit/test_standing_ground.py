@@ -4,7 +4,6 @@ the wait for the lock. Against the real app, audit chain and kill files."""
 
 from __future__ import annotations
 
-import contextlib
 import datetime as dt
 import json
 import os
@@ -118,7 +117,7 @@ def test_sa1_a_second_take_is_not_noted_once_the_yes_is_gone(night: World, stop:
     night.clock.advance(5)
     stop(night)
     late(night, take(night, arming, True), "ARMING_WITHDRAWN", noted=1)
-    assert served(night)["armed"] is True  # the first one stands
+    assert served(night)["armed"] is (stop is revoked)  # the first one stands, unless a kill ended the night
 
 
 # ---- an arming with no noted take is served only while its own yes stands ------------------------------------------
@@ -172,7 +171,7 @@ def test_sa2_a_refusal_is_still_noted_for_an_arming_no_longer_served(night: Worl
     assert [p["codes"] for p in withdrawn(night)] == [["TAKE_REFUSED"]] and outcome(night) == "did_not_arm"
 
 
-@pytest.mark.parametrize("stop", [revoked, killed, host_killed, host_killed_and_cleared, said_again])
+@pytest.mark.parametrize("stop", [revoked, said_again])  # a kill ends it: test_standing_order.py
 def test_sa2_an_arming_whose_take_was_noted_is_not_touched(night: World, stop: Callable[[World], None]) -> None:
     arming = arm_tonight(night)
     night.clock.advance(3)
@@ -240,9 +239,9 @@ def test_sa3_a_policy_file_that_is_not_the_loaded_one_arms_nothing(night: World,
     assert auto(night)["figures_match"] is True
     before = night.state.config
     change(night)
-    a = auto(night)
+    a = t.in_time(night.runtime.config_path, lambda: auto(night))
     assert a["granted"] is True and a["figures_match"] is False
-    r = ask(night)
+    r = t.in_time(night.runtime.config_path, lambda: ask(night))
     assert r.status_code == 422 and codes(r) == ["SETTINGS_CHANGED"], r.text
     assert payload(rows(night, "auto_attempt")[0])["codes"] == ["SETTINGS_CHANGED"] and rows(night, "arm") == []
     assert night.state.config is before  # never the new values without a restart
@@ -272,21 +271,11 @@ def test_sa4_a_pipe_in_the_decisions_place_holds_nobody(night: World, what: str)
     p = t.decision_path(night)
     p.unlink()
     os.mkfifo(p)
-    out: list[Any] = []
-    calls: dict[str, Callable[[], Any]] = {"ask": lambda: ask(night), "state": lambda: t.state(night)}
-    th = threading.Thread(target=lambda: out.append(calls[what]()), daemon=True)
-    th.start()
-    th.join(20)
-    held = th.is_alive()
-    while th.is_alive():  # let a held reader go, so that the test ends
-        with contextlib.suppress(OSError):
-            os.close(os.open(p, os.O_WRONLY | os.O_NONBLOCK))
-        time.sleep(0.05)
-    assert not held
     if what == "ask":
-        assert out[0].status_code == 422 and codes(out[0]) == ["NO_DECISION"]
+        r = t.in_time(p, lambda: ask(night))
+        assert r.status_code == 422 and codes(r) == ["NO_DECISION"]
     else:
-        assert out[0]["auto"]["figures_match"] is None
+        assert t.in_time(p, lambda: t.state(night))["auto"]["figures_match"] is None
 
 
 # ---- the kill folder as it was at the yes ---------------------------------------------------------------------------
@@ -365,7 +354,7 @@ def test_sa6_no_night_before_the_newest_attempt_is_asked_for(night: World) -> No
     at(night, NIGHT)
     t.ready(night)
     r = ask(night)
-    assert r.status_code == 409 and codes(r) == ["ALREADY_ATTEMPTED"] and rows(night, "arm") == []
+    assert r.status_code == 409 and codes(r) == ["ALREADY_ATTEMPTED", "ATTEMPT_AHEAD"] and rows(night, "arm") == []
     assert auto(night)["night"] == tonight(night) and outcome(night) == "pending"  # the state speaks of tonight only
 
 

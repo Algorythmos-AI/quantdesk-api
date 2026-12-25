@@ -95,11 +95,8 @@ def test_a_decision_that_comes_through_a_pipe_is_not_read(night: World) -> None:
     p.unlink()
     os.mkfifo(p)
     fd = os.open(p, os.O_RDWR | os.O_NONBLOCK)
-    try:
-        os.write(fd, doc)
-        r = ask(night)
-    finally:
-        os.close(fd)
+    os.write(fd, doc)
+    r = t.in_time(p, lambda: ask(night), writer=fd)
     assert r.status_code == 422 and codes(r) == ["NO_DECISION"]
 
 

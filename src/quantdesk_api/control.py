@@ -41,7 +41,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, contracts, totp
-from quantdesk_api.config import ACCOUNT_REF_FIELD, ENGINE_FIELD, SECRET_TOTP
+from quantdesk_api.config import ACCOUNT_REF_FIELD, ENGINE_FIELD, SECRET_TOTP, ApiConfig
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditRow, StepUpState
@@ -66,7 +66,9 @@ class BudgetIn(_Req):
     usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
 
 
-class ArmRequest(_Req):
+class LimitsIn(_Req):
+    """The account, the environment the dialog showed and the limits: what an arming and a standing yes both carry."""
+
     account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
     env: Literal["live", "paper"]  # what the owner's dialog showed (D-032); it must be the api's own `env`
     budgets: list[BudgetIn] = Field(min_length=1, max_length=16)
@@ -75,6 +77,9 @@ class ArmRequest(_Req):
     per_week_max_loss_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
     max_positions: int = Field(ge=0, le=100)
     max_gross_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
+
+
+class ArmRequest(LimitsIn):
     expires_at: AwareDatetime
 
 
@@ -219,10 +224,9 @@ def _consume_step_up(s: Session, counter: int, now: dt.datetime) -> bool:
     return bool(won.rowcount == 1)  # type: ignore[attr-defined]
 
 
-def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | None) -> dict[str, Any]:
-    now = state.now()
-    counter = _verify_step_up(state, s, owner, code, req.account_ref, now)
-    cfg, ceil = state.config, state.config.ceilings
+def limit_codes(cfg: ApiConfig, req: LimitsIn) -> list[str]:
+    """What the policy file's account, environment, engines and ceilings refuse in `req`."""
+    ceil = cfg.ceilings
     codes: list[str] = []
     if req.account_ref not in cfg.account_refs:
         codes.append("UNKNOWN_ACCOUNT_REF")
@@ -265,6 +269,14 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
         codes.append("ARM_ZERO_LIMIT")
     if req.max_positions < 1:
         codes.append("ARM_ZERO_LIMIT")
+    return codes
+
+
+def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | None) -> dict[str, Any]:
+    now = state.now()
+    counter = _verify_step_up(state, s, owner, code, req.account_ref, now)
+    cfg, ceil = state.config, state.config.ceilings
+    codes = limit_codes(cfg, req)
     issued = now.replace(microsecond=0)
     if req.expires_at <= now:
         codes.append("EXPIRES_IN_PAST")

@@ -4,8 +4,9 @@ Auth model, by route:
 
   machine key (HMAC)   POST /ingest/{doc}, POST /internal/alerts; and, when the key's scope
                        lists the read, every GET below
-  owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear} (a machine key on these is refused; arm and
-                       kill_clear also need the step-up code in `x-qd-step-up`); and every GET below
+  owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear,standing_grant,standing_revoke} (a machine key on
+                       these is refused; arm, kill_clear and the two standing routes also need the step-up code in
+                       `x-qd-step-up`); and every GET below
   nobody               GET /livez (the container health check; answers up or down and nothing else)
   machine key only     GET /metrics (scope `metrics`; the owner's token is not accepted)
 
@@ -32,7 +33,7 @@ from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from quantdesk_api import alerts_relay, audit, control, desk, health, ingest, metrics, migrate, reads, sse
+from quantdesk_api import alerts_relay, audit, control, desk, health, ingest, metrics, migrate, reads, sse, standing
 from quantdesk_api.alerts_flush import AlertsFlush
 from quantdesk_api.desk_watch import DeskWatch
 from quantdesk_api.errors import ApiError, unauthorized
@@ -189,6 +190,28 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
         def act() -> dict[str, Any]:
             with state.session_factory() as s:
                 return control.arm(state, s, owner, req, code)
+
+        return reply(200, await run_in_threadpool(act))
+
+    @app.post("/control/standing_grant")
+    async def control_standing_grant(request: Request) -> JSONResponse:
+        owner, req = await _owned(request, standing.GrantRequest)
+        code = request.headers.get("x-qd-step-up")
+
+        def act() -> dict[str, Any]:
+            with state.session_factory() as s:
+                return standing.grant(state, s, owner, req, code)
+
+        return reply(200, await run_in_threadpool(act))
+
+    @app.post("/control/standing_revoke")
+    async def control_standing_revoke(request: Request) -> JSONResponse:
+        owner, req = await _owned(request, standing.RevokeRequest)
+        code = request.headers.get("x-qd-step-up")
+
+        def act() -> dict[str, Any]:
+            with state.session_factory() as s:
+                return standing.revoke(state, s, owner, req, code)
 
         return reply(200, await run_in_threadpool(act))
 

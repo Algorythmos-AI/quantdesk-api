@@ -261,7 +261,7 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
 
         def act() -> dict[str, Any]:
             with state.session_factory() as s:
-                return standing.kill(state, s, owner, req)  # ends the yes when no kill file can be written
+                return standing.kill(state, s, owner, req)  # disarms when the kill file cannot be written
 
         return reply(200, await run_in_threadpool(act))
 

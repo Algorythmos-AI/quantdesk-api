@@ -111,6 +111,16 @@ def test_sa1_a_take_under_its_own_yes_is_noted(night: World) -> None:
     assert take(night, arming, True).status_code == 200 and served(night)["armed"] is True
 
 
+@pytest.mark.parametrize("stop", [revoked, host_killed])
+def test_sa1_a_second_take_is_not_noted_once_the_yes_is_gone(night: World, stop: Callable[[World], None]) -> None:
+    arming = arm_tonight(night)
+    assert take(night, arming, True).status_code == 200
+    night.clock.advance(5)
+    stop(night)
+    late(night, take(night, arming, True), "ARMING_WITHDRAWN", noted=1)
+    assert served(night)["armed"] is True  # the first one stands
+
+
 # ---- an arming with no noted take is served only while its own yes stands ------------------------------------------
 @pytest.mark.parametrize("stop", [*STOPS, said_again])
 def test_sa2_a_pending_arming_is_not_served_once_its_yes_is_gone(night: World, stop: Callable[[World], None]) -> None:
@@ -357,6 +367,17 @@ def test_sa6_no_night_before_the_newest_attempt_is_asked_for(night: World) -> No
     r = ask(night)
     assert r.status_code == 409 and codes(r) == ["ALREADY_ATTEMPTED"] and rows(night, "arm") == []
     assert auto(night)["night"] == tonight(night) and outcome(night) == "pending"  # the state speaks of tonight only
+
+
+def test_sa6_any_of_the_newest_attempts_counts_not_only_the_last(night: World) -> None:
+    assert ask(night, figures_sha256="0" * 64).status_code == 422
+    old = {**payload(rows(night, "auto_attempt")[0]), "ny_date": "2026-11-30"}
+    with night.state.session_factory() as s:
+        audit.append(s, now=night.clock.t, actor="auto.standing", action="auto_attempt", payload=old, account_ref=REF)
+        s.commit()
+    night.clock.advance(5)
+    assert ask(night).status_code == 409 and rows(night, "arm") == []
+    assert auto(night)["night"]["attempted"] is True
 
 
 def test_sa6_the_next_night_is_open_after_a_night_that_was_asked_for(night: World) -> None:

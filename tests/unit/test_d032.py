@@ -142,20 +142,79 @@ def test_d032_each_snapshot_version_is_held_to_its_own_schema(world: World, doc:
     assert world.post("/ingest/snapshot", doc).status_code == 422
 
 
+# Every place in the api that may hold an env word itself, by module and name: what the owner's own dialog showed, and the
+# one exception for automatic arming (paper only). The exception can only refuse what is not paper: the grant's model
+# takes no other word, and the constant is compared with a record or written into one that core refuses elsewhere.
+ENV_WORDS = {
+    ("control.py", "LimitsIn.env", "live"),
+    ("control.py", "LimitsIn.env", "paper"),
+    ("control.py", "AUTO_ENV", "paper"),
+    ("standing.py", "GrantRequest.env", "paper"),
+}
+AUTO_ENV_USERS = {"control.py", "standing.py"}
+
+
+def _env_findings(module: str, source: str) -> list[str]:
+    """What the source of one module does with the account's environment that it may not."""
+    tree, out = ast.parse(source), []
+    owner: dict[ast.AST, str] = {}  # the name each constant is written under: `Class.field`, `CONSTANT`, or none
+    for scope in ast.walk(tree):
+        if not isinstance(scope, ast.Module | ast.ClassDef):
+            continue
+        prefix = f"{scope.name}." if isinstance(scope, ast.ClassDef) else ""
+        for stmt in scope.body:
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                owner.update(dict.fromkeys(ast.walk(stmt), prefix + stmt.target.id))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name | ast.Attribute):
+            name = node.id if isinstance(node, ast.Name) else node.attr
+            if (name == "Environment" or name in {"LIVE", "PAPER"}) and module not in {"config.py", "control.py"}:
+                out.append(f"{module}:{node.lineno} names {name}")
+            if name == "AUTO_ENV" and module not in AUTO_ENV_USERS:
+                out.append(f"{module}:{node.lineno} names {name}")
+        if isinstance(node, ast.ImportFrom) and any(a.name == "AUTO_ENV" for a in node.names):
+            out.append(f"{module}:{node.lineno} imports AUTO_ENV")
+        if not isinstance(node, ast.Constant) or node.value not in ("live", "paper"):
+            continue
+        if (module, owner.get(node, ""), node.value) not in ENV_WORDS:
+            out.append(f"{module}:{node.lineno} holds {node.value!r}")
+    return out
+
+
 def test_d032_env_isolation() -> None:
-    """No api code outside the config and the arm handler names `Environment` or compares with an env word."""
-    allowed = {"config.py", "control.py"}
-    for path in sorted(SRC.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Name | ast.Attribute):
-                name = node.id if isinstance(node, ast.Name) else node.attr
-                if name == "Environment" or name in {"LIVE", "PAPER"}:
-                    assert path.name in allowed, f"{path.name}:{node.lineno} names {name}"
-            if isinstance(node, ast.Compare):
-                for side in (node.left, *node.comparators):
-                    if isinstance(side, ast.Constant) and side.value in {"live", "paper"}:
-                        pytest.fail(f"{path.name}:{node.lineno} compares with {side.value!r}")
+    """No api code outside the config and the arm handler names `Environment`, and none holds, or compares with, an env
+    word but at the named places."""
+    found = [
+        x for path in sorted(SRC.rglob("*.py")) for x in _env_findings(path.name, path.read_text(encoding="utf-8"))
+    ]
+    assert found == []
+
+
+@pytest.mark.parametrize(
+    ("module", "source"),
+    [
+        ("control.py", 'OTHER_ENV: Final = "paper"'),  # a second constant beside the named one
+        ("control.py", 'OTHER_ENV = "paper"'),
+        ("control.py", 'AUTO_ENV: Final = "live"'),
+        ("standing.py", 'AUTO_ENV: Final = "paper"'),
+        ("ingest.py", 'AUTO_ENV: Final = "paper"'),
+        ("standing.py", 'class RevokeRequest:\n    env: Literal["paper"]'),
+        ("standing.py", 'class GrantRequest:\n    env: Literal["paper", "live"]'),
+        ("standing.py", 'class GrantRequest:\n    def f(self):\n        return "paper"'),
+        ("standing.py", 'def f(rec):\n    return rec["env"] == "paper"'),
+        ("standing.py", 'def f(rec):\n    return rec["env"] in ("paper",)'),
+        ("standing.py", "def f(cfg):\n    return cfg.env is Environment.PAPER"),
+        ("ingest.py", "def f(rec):\n    return rec.get('env') == control.AUTO_ENV"),
+        ("reads.py", "from quantdesk_api.control import AUTO_ENV as word"),
+    ],
+)
+def test_d032_env_isolation_catches_any_other_name_or_place(module: str, source: str) -> None:
+    assert _env_findings(module, source) != []
+
+
+def test_d032_env_isolation_lets_the_named_places_be() -> None:
+    assert _env_findings("control.py", 'AUTO_ENV: Final = "paper"') == []
+    assert _env_findings("standing.py", 'class GrantRequest:\n    env: Literal["paper"]') == []
 
 
 def test_d032_a_former_accounts_rows_are_stored_and_not_served(world: World) -> None:

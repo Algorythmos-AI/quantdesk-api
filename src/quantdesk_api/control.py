@@ -354,8 +354,9 @@ def _consume_step_up(s: Session, counter: int, now: dt.datetime) -> bool:
     return bool(won.rowcount == 1)  # type: ignore[attr-defined]
 
 
-# The one environment a standing yes and an automatic arming exist for. A literal, never read from a file or a request:
-# with the config, this module is the only place in the api that names an environment (D-032).
+# The one environment a standing yes and an automatic arming exist for. A literal, never read from a file or a request.
+# It and the one word `standing.GrantRequest.env` takes are the named exception to D-032's rule that no api code holds an
+# environment: both can only refuse what is not paper. `test_d032_env_isolation` fails on any other name or place.
 AUTO_ENV: Final = "paper"
 
 

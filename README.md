@@ -160,8 +160,11 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    `NO_SUCH_ARMING`; `NOT_TAKEN_BY_DEADLINE` for any report that arrives at or after 09:59 New York of the arming's day;
    `ARMING_WITHDRAWN` before that, when the arming was refused or withdrawn, is no longer the one served, or, for a take, a
    kill is in force or no standing yes stands any more.
-4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` (null when no yes
-   stands), `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`:
+4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` and `grant_figures`, the
+   six figures the yes was given for (null when no yes stands), `figures_match` (`true` when an arming issued now would carry
+   exactly these figures; `false` when they no longer hash to `grant_figures_sha256` or the ceilings or engines of `api.json`
+   no longer allow them; null when no yes stands or its figures or hash cannot be read; it does not compare them with the host's own
+   figures file, which the api sees only as the hash in the night's decision), `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`:
    `pending`, `taken` or `did_not_arm`.
 
 5. **The switch.** Execution reports what its own suspended marker says on `POST /ingest/auto_suspended` (scope word

@@ -33,7 +33,8 @@ arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scop
           not anything could be written; its record is one `auto_withdrawn` row, never a `disarm`, written by the
           first of: the refusal's own transaction, a read of `/control/state`, the next arming request.
 
-`/control/state` carries `auto`: whether a standing yes stands, since when and on which figures hash; tonight's
+`/control/state` carries `auto`: whether a standing yes stands, since when, for which figures and their hash, and
+whether an arming issued now would carry them (`figures_match`); tonight's
 `night` (`attempted`, `refused`, `armed`, `taken`, and `judged` from 09:59 New York on); and the `outcome`, one of
 `pending`, `taken`, `did_not_arm`. `switch` is the whole in one word for the owner (`suspended.py`): `off`, `on`,
 `suspended` as the order service last reported its own marker, or `not_known` without a fresh report.
@@ -384,6 +385,21 @@ def _held(g: AuditRow, ref: str) -> tuple[GrantRequest, str] | None:
     return held, sha
 
 
+def _figures(limits: GrantRequest) -> dict[str, Any]:
+    """The six figures of a standing yes as an arming's record carries them."""
+    return {k: v for k, v in limits.model_dump(mode="json").items() if k in FIGURES}
+
+
+def figures_match(state: AppState, limits: GrantRequest, sha: str) -> bool | None:
+    """Whether an arming issued now would carry the figures the standing yes was given for: the figures it would carry
+    hash to the yes's own hash, and the policy file still allows them (`auto_arm` refuses on either, so there would be
+    no arming with them). None when the hash cannot be read. The host's own figures file is not seen here: it speaks
+    only through the night's decision, which the request is held to."""
+    if not _SHA.fullmatch(sha):
+        return None
+    return figures_hash(_figures(limits)) == sha and not control.limit_codes(state.config, limits)
+
+
 # ---- the one request a night ---------------------------------------------------------------------------------------
 
 
@@ -466,13 +482,15 @@ def auto_state(state: AppState, s: Session, now: dt.datetime) -> dict[str, Any]:
     day = ny.date()
     night = {"ny_date": day.isoformat(), "attempted": False, "refused": False, "armed": False, "taken": False,
              "judged": ny.time() >= control.AUTO_TAKE_BY_ET}  # fmt: skip
-    out: dict[str, Any] = {"granted": False, "granted_at": None, "grant_figures_sha256": None, "night": night}
+    out: dict[str, Any] = {"granted": False, "granted_at": None, "grant_figures_sha256": None, "grant_figures": None,
+                           "figures_match": None, "night": night}  # fmt: skip
     ref = state.config.account_refs[0]
     g, why = standing_grant(state, s, ref) if control.auto_env(state.config) else (None, ["AUTO_NOT_PAPER"])
     if g is not None and not why and (held := _held(g, ref)) is not None:
         ts = json.loads(g.payload)["record"].get("ts")
         if isinstance(ts, str):
-            out.update(granted=True, granted_at=ts, grant_figures_sha256=held[1])
+            out.update(granted=True, granted_at=ts, grant_figures_sha256=held[1], grant_figures=_figures(held[0]),
+                       figures_match=figures_match(state, *held))  # fmt: skip
     outcome = "did_not_arm" if night["judged"] else "pending"
     attempt = attempt_of(s, ref, day)
     if attempt is not None:
@@ -551,7 +569,7 @@ def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> d
             codes.append("GRANT_INVALID")
         else:
             limits, sha = held
-            figures = {k: v for k, v in limits.model_dump(mode="json").items() if k in FIGURES}
+            figures = _figures(limits)
             if req.figures_sha256 != sha or figures_hash(figures) != sha:
                 codes.append("FIGURES_CHANGED")
             if seen is not None and seen.figures_sha256 is not None and seen.figures_sha256 != sha:

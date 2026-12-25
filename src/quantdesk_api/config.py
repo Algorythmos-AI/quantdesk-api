@@ -1,8 +1,8 @@
 """Configuration: one policy file, one scopes file, secrets from `/run/secrets` files only.
 
 Nothing here reads a secret from the environment. The environment holds only non-secret locations (`QD_API_CONFIG`,
-`QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_PROXY_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`,
-`QD_DB_NAME`, `QD_DB_USER`). The database password is the secret file `qd_api_db_password`.
+`QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_API_ARM_DECISIONS`, `QD_PROXY_URL`, `QD_CONTROL_DIR`,
+`QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`, `QD_DB_USER`). The database password is the secret file `qd_api_db_password`.
 
 The policy file (`api.json`) is required and closed: a missing or malformed one stops the api from starting, because
 without it the owner's identity and the arming ceilings are unknown. Its ceilings have no defaults on purpose, and
@@ -148,6 +148,9 @@ class Runtime:
     proxy_url: str | None = None  # QD_PROXY_URL: core's HTTP clients ignore HTTPS_PROXY and take this explicitly
     readiness_path: Path = Path("/data/config/readiness.json")  # owner-maintained; absent means 404 NO_READINESS
     calendar_url: str = "http://market-data:8081/calendar"  # market-data on qd-internal; plain http, no credential
+    # The night's arming decisions, `<New York date>.json`, written by the host and mounted read-only: the api only
+    # ever reads there. Absent or unreadable means no automatic arming.
+    decisions_dir: Path = Path("/auto-arm/decisions")
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str]) -> Runtime:
@@ -159,6 +162,7 @@ class Runtime:
             proxy_url=environ.get("QD_PROXY_URL") or None,
             readiness_path=Path(environ.get("QD_API_READINESS", "/data/config/readiness.json")),
             calendar_url=environ.get("QD_API_CALENDAR_URL", "http://market-data:8081/calendar"),
+            decisions_dir=Path(environ.get("QD_API_ARM_DECISIONS", "/auto-arm/decisions")),
         )
 
 

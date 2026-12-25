@@ -4,6 +4,8 @@ Auth model, by route:
 
   machine key (HMAC)   POST /ingest/{doc}, POST /internal/alerts; and, when the key's scope
                        lists the read, every GET below
+  machine key only     POST /control/auto_arm (the key's `control` scope lists `auto_arm`; the owner's token is not
+                       accepted): the one request a night for the automatic paper arming, which carries no limit
   owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear,standing_grant,standing_revoke} (a machine key on
                        these is refused; arm, kill_clear and the two standing routes also need the step-up code in
                        `x-qd-step-up`); and every GET below
@@ -212,6 +214,25 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
         def act() -> dict[str, Any]:
             with state.session_factory() as s:
                 return standing.revoke(state, s, owner, req, code)
+
+        return reply(200, await run_in_threadpool(act))
+
+    @app.post("/control/auto_arm")
+    async def control_auto_arm(request: Request) -> JSONResponse:
+        """The nightly request for the automatic paper arming: a machine key with `auto_arm` in its `control` scope
+        and nothing else. The owner's token is not an entry here, and the body carries no limit."""
+        body = await read_body(request, SMALL_BODY)
+        if not has_machine_headers(request):
+            raise unauthorized()
+        key = await run_in_threadpool(machine_auth, state, request, body)
+        if "auto_arm" not in key.scope.control:
+            log_event("auth", outcome="refused", code="KEY_SCOPE", reason="auto_arm_not_in_scope", key_id=key.key_id)
+            raise ApiError(403, "KEY_SCOPE")
+        req = parse(standing.AutoArmRequest, body)
+
+        def act() -> dict[str, Any]:
+            with state.session_factory() as s:
+                return standing.auto_arm(state, s, key.key_id, req)
 
         return reply(200, await run_in_threadpool(act))
 

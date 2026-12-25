@@ -6,7 +6,24 @@ grant     the owner (Access) and a step-up code, exactly as an arming is protect
 revoke    the owner (Access) and a step-up code. One audit row. A disarm or a kill, which need no code, also stop a
           standing yes.
 
-`paper` is a literal on this path. The request model has no other word for the environment, the record is written
+auto_arm  one machine key scope, no owner. The request carries no limit: account, New York day and the hash of the
+          figures the host holds. It is answered inside 09:48 to 09:55 New York only; outside, it is refused and the
+          night's one attempt is not used. Inside, the api reads for itself, in this order:
+            1. tonight's decision, `<New York date>.json` in the decisions folder (the date is the api's own): it
+               must be there and readable, of the known schema, for this day, at most 15 minutes old and not from
+               the future, `green`, with exactly the twenty items and each exactly true, and name the session;
+            2. its own calendar: a session today, and the same close and kind as the decision names;
+            3. under the audit chain's lock, its own state: no attempt yet tonight, no kill, not armed, a standing
+               yes that still stands (no disarm, kill or kill clear after it, the kill folder unchanged since, the
+               chain intact from it), whose figures are the request's and the decision's and within the ceilings.
+          ONE attempt row is written with every reason found, or with none and the arm row beside it, in one
+          transaction. An attempt, refused or not, is the night's only one: a second request, a replay or a lost
+          answer never arms again.
+
+A standing yes stops counting at the first disarm, kill or kill_clear row after it, and at any change of the kill
+folder after it: a kill cleared on the host leaves no file and no audit row, only the folder's own time of last change.
+
+`paper` is a literal on this path. The request models have no other word for the environment, the record is written
 with the one constant `control.AUTO_ENV`, and an api whose own account is not the paper one refuses (`AUTO_NOT_PAPER`).
 """
 
@@ -14,20 +31,30 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import logging
+import os
+import re
+import stat
 from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final, Literal
 
 from pydantic import Field
-from quantdesk_core.clock import ET, to_utc_iso
+from quantdesk_core.clock import ET, parse_ts, to_utc_iso
+from quantdesk_core.errors import FailClosedError
 from quantdesk_core.ids import canonical_json
 from quantdesk_core.safety import ArmingError, ArmingRecord
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit, contracts, control
+from quantdesk_api import audit, contracts, control, desk
 from quantdesk_api.config import ACCOUNT_REF_FIELD
+from quantdesk_api.db import lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
+from quantdesk_api.models import AuditRow
 from quantdesk_api.security import Owner
 from quantdesk_api.state import AppState
 
@@ -37,7 +64,17 @@ FIGURES: Final = ("budgets", "per_trade_max_loss_usd", "per_day_max_loss_usd", "
 GRANT_SCHEMA: Final = "quantdesk-api/standing_grant@1"
 REVOKE_SCHEMA: Final = "quantdesk-api/standing_revoke@1"
 WINDOW_FROM_ET: Final = dt.time(9, 48)
+WINDOW_UNTIL_ET: Final = dt.time(9, 55)
 LATEST_END_ET: Final = dt.time(16, 0)
+STOPS: Final = ("disarm", "kill", "kill_clear")  # any of these after a standing yes ends it
+DECISION_SCHEMA: Final = "quantdesk-infra/arm-decision@1"
+DECISION_MAX_AGE: Final = dt.timedelta(minutes=15)
+DECISION_MAX_BYTES: Final = 256_000
+ITEMS: Final = ("session_today", "previous_reconcile_ok", "no_reconcile_block", "no_latch", "no_kill", "no_off_file",
+                "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
+                "arm_window_check_passed", "pipeline_check_passed", "account_flat", "no_working_order",
+                "figures_match", "images_approved", "deploy_lock_free", "disk_ok", "clock_ok")  # fmt: skip
+_SHA: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 
 class GrantRequest(control.LimitsIn):
@@ -46,6 +83,14 @@ class GrantRequest(control.LimitsIn):
 
 class RevokeRequest(control._Req):
     account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
+
+
+class AutoArmRequest(control._Req):
+    """What the nightly request may say. No limit, no environment, no time: those are the grant's and the api's."""
+
+    account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
+    ny_date: dt.date
+    figures_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 def figures_hash(limits: Mapping[str, Any]) -> str:
@@ -155,3 +200,255 @@ def revoke(state: AppState, s: Session, owner: Owner, req: RevokeRequest, code: 
         "ts": to_utc_iso(now),
     }
     return _record(s, now, owner, "standing_revoke", rec, counter)
+
+
+# ---- the night's decision, read by the api itself ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Decision:
+    """What the request needs of a decision file that could be read. Whether it allows an arming is in the codes."""
+
+    sha256: str  # of the file as read: the audit row names the very file the arming stood on
+    figures_sha256: str | None  # None: the file holds no hash
+    close: dt.datetime | None  # the session close it names; None: it names no session the api can read
+    half: bool
+
+
+class _RepeatedKeyError(Exception):
+    """A key twice in one object: `json.loads` would keep the last one silently."""
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise _RepeatedKeyError
+        out[k] = v
+    return out
+
+
+def _instant(value: object) -> dt.datetime | None:
+    """An ISO time with an offset, as an aware UTC time; None for anything else."""
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        return parse_ts(value).astimezone(dt.UTC)
+    except FailClosedError:
+        return None
+
+
+def read_decision(folder: Path, day: dt.date, now: dt.datetime) -> tuple[Decision | None, list[str]]:
+    """Tonight's decision and every reason it does not allow an arming (empty: it does). The file is found by `day`,
+    the api's own New York date, never by anything a request says. A link is not followed."""
+    try:
+        fd = os.open(folder / f"{day.isoformat()}.json", os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None, ["NO_DECISION"]
+            raw = fh.read(DECISION_MAX_BYTES + 1)
+        if len(raw) > DECISION_MAX_BYTES:
+            return None, ["NO_DECISION"]
+        doc = json.loads(raw, object_pairs_hook=_no_repeats)
+    except (OSError, ValueError, RecursionError, _RepeatedKeyError):
+        return None, ["NO_DECISION"]
+    if not isinstance(doc, dict) or doc.get("schema") != DECISION_SCHEMA:
+        return None, ["NO_DECISION"]
+    codes: list[str] = []
+    if doc.get("ny_date") != day.isoformat():
+        codes.append("DECISION_NOT_TODAY")
+    ts = _instant(doc.get("ts"))
+    if ts is None or not dt.timedelta(0) <= now - ts <= DECISION_MAX_AGE:
+        codes.append("DECISION_STALE")
+    items = doc.get("items")
+    green = (
+        doc.get("green") is True
+        and doc.get("red") == []
+        and isinstance(items, dict)
+        and set(items) == set(ITEMS)
+        and all(v is True for v in items.values())
+    )
+    kind, close = doc.get("session_kind"), _instant(doc.get("session_close"))
+    if isinstance(kind, str) and kind in ("full", "half") and close is not None:
+        if close.astimezone(ET).date() != day or close <= now:
+            close = None
+    else:
+        close = None
+    if not green or close is None:
+        codes.append("DECISION_RED")
+    sha = doc.get("figures_sha256")
+    figures = sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
+    if figures is None:
+        codes.append("DECISION_FIGURES_DIFFER")
+    return Decision(hashlib.sha256(raw).hexdigest(), figures, close, kind == "half"), codes
+
+
+def session_today(state: AppState, day: dt.date) -> tuple[dt.datetime | None, bool, list[str]]:
+    """(close, half day, reasons) of `day` in the api's own calendar. A calendar that cannot say is a refusal in its
+    own words; a day without a session is `NO_SESSION_TODAY`."""
+    try:
+        row = desk.calendar(state, day.isoformat(), day.isoformat())["days"][0]
+        opened, close, half = row["open"], _instant(row["close"]), row["half_day"]
+    except ApiError as e:
+        return None, False, list(e.codes)
+    except (KeyError, IndexError, TypeError):
+        return None, False, ["CALENDAR_UNAVAILABLE"]
+    if opened is None or close is None:
+        return None, False, ["NO_SESSION_TODAY"]
+    return close, half is True, []
+
+
+# ---- the standing yes, as it stands now ----------------------------------------------------------------------------
+
+
+def _newest(s: Session, ref: str, *actions: str) -> AuditRow | None:
+    q = select(AuditRow).where(AuditRow.account_ref == ref, AuditRow.action.in_(actions))
+    return s.execute(q.order_by(AuditRow.seq.desc()).limit(1)).scalar_one_or_none()
+
+
+def _kill_changed_since(state: AppState, t: dt.datetime) -> bool:
+    try:
+        return state.runtime.control_dir.stat().st_mtime > t.timestamp()
+    except OSError:
+        return True
+
+
+def standing_grant(state: AppState, s: Session, ref: str) -> tuple[AuditRow | None, list[str]]:
+    """The newest standing yes for `ref` and every reason it does not count (empty: it stands). None with `NO_GRANT`
+    when there is none or the newest word is a revoke."""
+    g = _newest(s, ref, "standing_grant", "standing_revoke")
+    if g is None or g.action != "standing_grant":
+        return None, ["NO_GRANT"]
+    codes: list[str] = []
+    stop = select(AuditRow.seq).where(
+        AuditRow.seq > g.seq,
+        AuditRow.action.in_(STOPS),
+        (AuditRow.account_ref == ref) | AuditRow.account_ref.is_(None),
+    )
+    if s.execute(stop.limit(1)).first() is not None:
+        codes.append("GRANT_STOPPED")
+    try:
+        changed = _kill_changed_since(state, dt.datetime.fromisoformat(g.ts))
+    except ValueError:
+        changed = True
+    if changed:
+        codes.append("KILL_SINCE_GRANT")
+    return g, codes
+
+
+def _held(g: AuditRow, ref: str) -> tuple[GrantRequest, str] | None:
+    """The limits a standing row holds, read through the same model a grant is made with, and its hash; None when the
+    row is not such a grant for `ref` (any environment but the literal is refused by the model)."""
+    try:
+        rec = json.loads(g.payload)["record"]
+        held = GrantRequest.model_validate({k: rec[k] for k in ("account_ref", "env", *FIGURES)})
+        sha = rec["figures_sha256"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if held.account_ref != ref or not isinstance(sha, str):
+        return None
+    return held, sha
+
+
+# ---- the one request a night ---------------------------------------------------------------------------------------
+
+
+def _append(s: Session, now: dt.datetime, action: str, ref: str | None, payload: dict[str, Any]) -> AuditRow:
+    try:
+        return audit.append(s, now=now, actor=ACTOR, action=action, payload=payload, account_ref=ref)
+    except audit.AuditError as e:
+        s.rollback()
+        log_event("control", outcome=f"{action}_not_recorded", level=logging.ERROR)
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+
+
+def _turned_away(
+    s: Session, now: dt.datetime, key_id: str, ref: str | None, codes: list[str], status: int = 422
+) -> ApiError:
+    """A refusal that is not the night's attempt: a row of its own kind, and the night stays open."""
+    _append(s, now, "auto_refused", ref, {"codes": codes, "via": key_id})
+    s.commit()
+    log_event("control", outcome="refused", action="auto_arm", codes=codes, attempt=False)
+    return ApiError(status, "ALREADY_ATTEMPTED" if status == 409 else "ARM_REFUSED", *codes)
+
+
+def attempt_of(s: Session, ref: str, day: dt.date) -> AuditRow | None:
+    """The night's attempt row. A newest attempt that cannot be read counts as tonight's: nothing arms past it."""
+    row = _newest(s, ref, "auto_attempt")
+    if row is None:
+        return None
+    try:
+        return row if json.loads(row.payload)["ny_date"] == day.isoformat() else None
+    except (ValueError, KeyError, TypeError):
+        return row
+
+
+def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> dict[str, Any]:
+    now, cfg, ref = state.now(), state.config, req.account_ref
+    ny = now.astimezone(ET)
+    day = ny.date()
+    known = ref in cfg.account_refs
+    early: list[str] = []
+    if not known:
+        early.append("UNKNOWN_ACCOUNT_REF")
+    if not control.auto_env(cfg):
+        early.append("AUTO_NOT_PAPER")
+    if not WINDOW_FROM_ET <= ny.time() <= WINDOW_UNTIL_ET or req.ny_date != day:
+        early.append("AUTO_WINDOW")
+    if early:  # not this account's night, not the paper account, or not the window: nothing is read, nothing is used
+        raise _turned_away(s, now, key_id, ref if known else None, early)
+
+    # What the api reads for itself, before the lock: a file and one call that has a timeout of its own.
+    seen, codes = read_decision(state.runtime.decisions_dir, day, now)
+    close, half, why = session_today(state, day)
+    codes += why
+    if seen is not None and seen.close is not None and close is not None and (seen.close != close or seen.half != half):
+        codes.append("DECISION_SESSION_DIFFERS")
+
+    lock(s, "audit")  # before the first read of the api's own state: a second request waits here, then sees the first
+    if attempt_of(s, ref, day) is not None:
+        raise _turned_away(s, now, key_id, ref, ["ALREADY_ATTEMPTED"], 409)
+    if control.any_kill(state):
+        codes.append("KILL_IN_FORCE")
+    if control.arm_state(s, ref, now)["armed"]:
+        codes.append("ALREADY_ARMED")
+    g, why = standing_grant(state, s, ref)
+    codes += why
+    rec: dict[str, Any] | None = None
+    if g is not None:
+        if audit.verify(s, start=g.seq):
+            codes.append("AUDIT_BROKEN")
+        held = _held(g, ref)
+        if held is None:
+            codes.append("GRANT_INVALID")
+        else:
+            limits, sha = held
+            figures = {k: v for k, v in limits.model_dump(mode="json").items() if k in FIGURES}
+            if req.figures_sha256 != sha or figures_hash(figures) != sha:
+                codes.append("FIGURES_CHANGED")
+            if seen is not None and seen.figures_sha256 is not None and seen.figures_sha256 != sha:
+                codes.append("DECISION_FIGURES_DIFFER")
+            codes += control.limit_codes(cfg, limits)
+            issued = now.replace(microsecond=0)
+            ends = dt.datetime.combine(day, LATEST_END_ET, tzinfo=ET)
+            if ends - issued > dt.timedelta(hours=cfg.ceilings.max_arm_hours):
+                codes.append("ARM_TOO_LONG")
+            rec = arm_record(ref, figures, issued, ends)
+            if not codes:
+                codes += record_codes(rec)
+    codes = sorted(set(codes))
+    grant_seq = g.seq if g is not None else None
+    decision_sha = seen.sha256 if seen is not None else None
+    tried = {"ny_date": day.isoformat(), "codes": codes, "grant_seq": grant_seq, "via": key_id,
+             "decision_sha256": decision_sha}  # fmt: skip
+    attempt = _append(s, now, "auto_attempt", ref, tried)
+    if codes or rec is None or not control.says_auto_env(rec):
+        s.commit()
+        log_event("control", outcome="refused", action="auto_arm", codes=codes, attempt=True)
+        raise ApiError(422, "ARM_REFUSED", *codes)
+    auto = {"ny_date": day.isoformat(), "grant_seq": grant_seq, "attempt_seq": attempt.seq,
+            "decision_sha256": decision_sha}  # fmt: skip
+    row = _append(s, now, "arm", ref, {"record": rec, "via": key_id, "auto": auto})
+    s.commit()  # the attempt and the arming together, or neither
+    log_event("control", outcome="auto_armed", audit_seq=row.seq)
+    return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}}

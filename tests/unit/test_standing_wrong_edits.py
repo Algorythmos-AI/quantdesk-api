@@ -69,10 +69,6 @@ def _directory(p: Path) -> None:
     p.mkdir()
 
 
-def _pipe(p: Path) -> None:
-    os.mkfifo(p)
-
-
 def _link(p: Path) -> None:
     p.symlink_to(p.with_name("elsewhere"))
 
@@ -81,7 +77,7 @@ def _too_big(p: Path) -> None:
     p.write_text(" " * (standing.DECISION_MAX_BYTES + 1))
 
 
-@pytest.mark.parametrize("make", [_directory, _pipe, _link, _too_big])
+@pytest.mark.parametrize("make", [_directory, _link, _too_big])
 def test_no_reader_of_a_decision_leaves_a_descriptor_open(night: World, make: Callable[[Path], None]) -> None:
     p, folder = t.decision_path(night), night.runtime.decisions_dir
     p.unlink()

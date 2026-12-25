@@ -61,7 +61,6 @@ import json
 import logging
 import os
 import re
-import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,7 +76,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, contracts, control, desk, suspended
-from quantdesk_api.config import ACCOUNT_REF_FIELD
+from quantdesk_api.config import ACCOUNT_REF_FIELD, read_regular
 from quantdesk_api.db import lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
@@ -287,28 +286,27 @@ def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _instant(value: object) -> dt.datetime | None:
-    """An ISO time with an offset, as an aware UTC time; None for anything else."""
+    """An ISO time with an offset, as an aware UTC time; None for anything else, one that UTC or New York time cannot
+    hold (the first and last hours of the calendar) included."""
     if not isinstance(value, str) or len(value) > 40:
         return None
     try:
-        return parse_ts(value).astimezone(dt.UTC)
-    except FailClosedError:
+        t = parse_ts(value).astimezone(dt.UTC)
+        t.astimezone(ET)
+    except (FailClosedError, OverflowError, ValueError):
         return None
+    return t
 
 
 def _decision_file(folder: Path, day: dt.date) -> tuple[bytes, dict[str, Any]] | None:
     """The bytes and the document of the decision named for `day`; None when there is none of the known schema that can
     be read. A link is not followed."""
+    raw = read_regular(folder / f"{day.isoformat()}.json", DECISION_MAX_BYTES, os.O_NOFOLLOW)
+    if raw is None:
+        return None
     try:
-        fd = os.open(folder / f"{day.isoformat()}.json", os.O_RDONLY | os.O_NOFOLLOW)
-        with os.fdopen(fd, "rb") as fh:
-            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return None
-            raw = fh.read(DECISION_MAX_BYTES + 1)
-        if len(raw) > DECISION_MAX_BYTES:
-            return None
         doc = json.loads(raw, object_pairs_hook=_no_repeats)
-    except (OSError, ValueError, RecursionError, _RepeatedKeyError):
+    except (ValueError, RecursionError, _RepeatedKeyError):
         return None
     if not isinstance(doc, dict) or doc.get("schema") != DECISION_SCHEMA:
         return None

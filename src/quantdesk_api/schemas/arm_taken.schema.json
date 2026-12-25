@@ -20,6 +20,8 @@
     },
     "ts": { "description": "The reporter's own clock. The api judges the 09:59 New York deadline by its own.", "$ref": "#/$defs/ts" }
   },
+  "if": { "properties": { "taken": { "const": true } } },
+  "then": { "properties": { "codes": { "maxItems": 0 } } },
   "$defs": {
     "ts": { "type": "string", "maxLength": 40, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])" }
   }

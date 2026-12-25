@@ -14,7 +14,9 @@ arming whose dialog showed another one (`ENV_MISMATCH`).
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -125,6 +127,25 @@ class StartupError(RuntimeError):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+def read_regular(path: Path, limit: int, flags: int = 0) -> bytes | None:
+    """The bytes of an ordinary file of at most `limit` bytes; None for anything else. It is opened without waiting, so
+    a pipe or a device in its place never holds a thread."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(limit + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return raw if len(raw) <= limit else None
 
 
 def load_config(path: Path) -> ApiConfig:

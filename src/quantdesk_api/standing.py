@@ -204,12 +204,10 @@ def grant(state: AppState, s: Session, owner: Owner, req: GrantRequest, code: st
     figures = {k: v for k, v in req.model_dump(mode="json").items() if k in FIGURES}
     if not codes:  # figures that could never arm (core's own rules) are refused now, not on some later night
         day = now.astimezone(ET).date()
-        trial = arm_record(
-            req.account_ref,
-            figures,
-            dt.datetime.combine(day, WINDOW_FROM_ET, tzinfo=ET),
-            dt.datetime.combine(day, LATEST_END_ET, tzinfo=ET),
-        )
+        opens, ends = (dt.datetime.combine(day, t, tzinfo=ET) for t in (WINDOW_FROM_ET, LATEST_END_ET))
+        if ends - opens > dt.timedelta(hours=cfg.ceilings.max_arm_hours):  # no full day could be armed under it
+            codes.append("ARM_TOO_LONG")
+        trial = arm_record(req.account_ref, figures, opens, ends)
         codes += record_codes(trial)
     if codes:
         raise _refuse(s, now, owner, sorted(set(codes)), req.account_ref)

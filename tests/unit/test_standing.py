@@ -9,15 +9,17 @@ import datetime as dt
 import hashlib
 import json
 import os
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from quantdesk_core.clock import ET
 from quantdesk_core.config import Environment
 from quantdesk_core.kill import KillFiles, KillState
 from sqlalchemy import select
 
-from quantdesk_api import audit
+from quantdesk_api import audit, scopes
 from quantdesk_api.models import AuditRow, StepUpState
 from tests.conftest import DEFAULT_SCOPES, World
 from tests.unit.test_d032 import _on
@@ -63,7 +65,8 @@ def setup(world: World, env: str = "paper", ref: str = REF) -> World:
     """A paper api with one account, a key for the nightly request and a decisions folder; the clock on the eve."""
     w = _on(world, env, [ref])
     gateway = {**DEFAULT_SCOPES["keys"]["gateway-1"]}
-    gateway["ingest"] = [*gateway["ingest"], "arm_taken"]
+    if "arm_taken" in scopes.DOCS:  # a word the api does not know voids the whole scopes file
+        gateway["ingest"] = [*gateway["ingest"], "arm_taken"]
     keys = {**DEFAULT_SCOPES["keys"], "gateway-1": gateway, "auto-arm": {"control": ["auto_arm"], "read": ["control"]}}
     w.runtime.scopes_path.write_text(json.dumps({"keys": keys}))
     w.keys["auto-arm"] = "k" * 48
@@ -108,6 +111,136 @@ def counter(w: World) -> int:
 
 def kf(w: World) -> KillFiles:
     return KillFiles(w.runtime.control_dir, "options_clone", engines=w.state.config.engines)
+
+
+# ---- a night on which everything the api reads for itself is green ---------------------------------------------------
+ITEMS = ("session_today", "previous_reconcile_ok", "no_reconcile_block", "no_latch", "no_kill", "no_off_file",
+         "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
+         "arm_window_check_passed", "pipeline_check_passed", "account_flat", "no_working_order", "figures_match",
+         "images_approved", "deploy_lock_free", "disk_ok", "clock_ok")  # fmt: skip
+DECISION_SCHEMA = "quantdesk-infra/arm-decision@1"
+HALF_DAYS = {dt.date(2026, 11, 27): dt.time(13, 0), dt.date(2026, 12, 24): dt.time(13, 0)}
+CLOSED = {dt.date(2026, 11, 26), dt.date(2026, 12, 25), dt.date(2026, 7, 3)}
+
+
+def today(w: World) -> dt.date:
+    return w.clock.t.astimezone(ET).date()
+
+
+def close_of(day: dt.date) -> dt.datetime:
+    return dt.datetime.combine(day, HALF_DAYS.get(day, dt.time(16, 0)), tzinfo=ET)
+
+
+def sessions(first: dt.date, last: dt.date) -> list[dict[str, Any]]:
+    out, d = [], first
+    while d <= last:
+        if d.weekday() < 5 and d not in CLOSED:
+            out.append(
+                {
+                    "date": d.isoformat(),
+                    "open": dt.datetime.combine(d, dt.time(9, 30), tzinfo=ET).isoformat(),
+                    "close": close_of(d).isoformat(),
+                    "half_day": d in HALF_DAYS,
+                }
+            )
+        d += dt.timedelta(days=1)
+    return out
+
+
+def market(w: World, answer: httpx.Response | None = None, **day: Any) -> list[httpx.Request]:
+    """market-data's calendar for the api: the sessions around the clock's day, or one fixed answer. `day` changes
+    fields of today's session. Returns the list the requests are added to."""
+    first, last = today(w) - dt.timedelta(days=15), today(w) + dt.timedelta(days=15)
+    rows = [{**x, **day} if x["date"] == today(w).isoformat() else x for x in sessions(first, last)]
+    body = {
+        "covers": {"start": first.isoformat(), "end": last.isoformat()},
+        "fetched_at": w.clock.t.isoformat(),
+        "sessions": rows,
+    }
+    seen: list[httpx.Request] = []
+
+    def handler(q: httpx.Request) -> httpx.Response:
+        seen.append(q)
+        return answer if answer is not None else httpx.Response(200, json=body)
+
+    object.__setattr__(w.state, "calendar_transport", httpx.MockTransport(handler))
+    return seen
+
+
+def decision(w: World, **over: Any) -> dict[str, Any]:
+    """Tonight's decision as root writes it, all green, eight minutes old (decided at 09:40, asked for at 09:48)."""
+    now, day = w.clock.t, today(w)
+    doc = {
+        "schema": DECISION_SCHEMA,
+        "ny_date": day.isoformat(),
+        "ts": (now - dt.timedelta(minutes=8)).isoformat(),
+        "green": True,
+        "red": [],
+        "items": dict.fromkeys(ITEMS, True),
+        "figures_sha256": w.scopes.get("sha", "0" * 64),
+        "session_kind": "half" if day in HALF_DAYS else "full",
+        "session_close": close_of(day).isoformat(),
+        "evidence": {name: {"value": "ok", "source": "a file", "age_s": 3} for name in ITEMS},
+    }
+    return {**doc, **over}
+
+
+def decision_path(w: World, day: dt.date | None = None) -> Path:
+    return w.runtime.decisions_dir / f"{(day or today(w)).isoformat()}.json"
+
+
+def decide(w: World, doc: dict[str, Any] | str | None, day: dt.date | None = None) -> None:
+    p = decision_path(w, day)
+    if doc is None:
+        p.unlink(missing_ok=True)
+    else:
+        p.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+
+
+def ready(w: World) -> None:
+    """Everything the api reads for itself is green at the clock's time."""
+    market(w)
+    decide(w, decision(w))
+
+
+def night_at(world: World, when: dt.datetime) -> World:
+    """The owner's yes at 10:00 the day before, then `when` with everything green."""
+    w = setup(world)
+    eve = (when - dt.timedelta(days=1)).replace(hour=10, minute=0, second=0)
+    touch(w, eve - dt.timedelta(days=1))  # the kill folder last changed before the yes
+    at(w, eve)
+    r = grant(w)
+    assert r.status_code == 200, r.text
+    w.scopes["sha"] = r.json()["record"]["figures_sha256"]
+    at(w, when)
+    ready(w)
+    return w
+
+
+def ask(w: World, key_id: str = "auto-arm", ts: int | None = None, **over: Any) -> Any:
+    body = {"account_ref": REF, "ny_date": today(w).isoformat(), "figures_sha256": w.scopes.get("sha", "0" * 64),
+            **over}  # fmt: skip
+    return w.post("/control/auto_arm", body, key_id, ts=ts)
+
+
+def state(w: World) -> dict[str, Any]:
+    """`/control/state` read with the requester's own key: what the host's unit has."""
+    r = w.get("/control/state", "auto-arm")
+    assert r.status_code == 200, r.text
+    out: dict[str, Any] = r.json()
+    return out
+
+
+def armed(w: World) -> bool:
+    return bool(state(w)["arms"][0]["armed"])
+
+
+def codes(r: Any) -> list[str]:
+    return list(r.json().get("codes") or [])
+
+
+def at_ny(w: World, hh: int, mm: int, ss: int = 0) -> None:
+    at(w, w.clock.t.astimezone(ET).replace(hour=hh, minute=mm, second=ss, microsecond=0))
 
 
 def known_hash(body: dict[str, Any]) -> str:

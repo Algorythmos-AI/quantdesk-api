@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
+import fcntl
 import json
+import logging
 import os
 import threading
 import time
@@ -20,8 +22,9 @@ from quantdesk_core.kill import KillFiles, KillState
 from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 
-from quantdesk_api import audit, contracts, control, desk_watch, standing
+from quantdesk_api import audit, contracts, control, desk_watch, standing, standing_yes
 from quantdesk_api.config import StartupError, load_config
+from quantdesk_api.timeutil import iso_utc
 from tests.conftest import World
 from tests.unit import test_standing as t
 from tests.unit.test_standing import NIGHT, REF, arm_tonight, ask, at, at_ny, auto, codes, outcome, payload, rows, take
@@ -33,7 +36,10 @@ from tests.unit.test_standing_ground import (
     killed,
     killed_and_cleared,
     new_yes,
+    owner_disarmed,
     revoked,
+    said_again,
+    service_disarmed,
 )
 from tests.unit.test_standing_take import late, served, tonight, withdrawn
 from tests.unit.test_standing_wrong_edits import write
@@ -217,6 +223,18 @@ def read_only(mp: pytest.MonkeyPatch) -> None:
     mp.setattr(os, "open", refused)
 
 
+def no_lock(mp: pytest.MonkeyPatch) -> None:
+    """The folder's lock cannot be had: core does not wrap this one."""
+    real = fcntl.flock
+
+    def refused(fd: int, op: int) -> None:
+        if op == fcntl.LOCK_EX:
+            raise OSError(errno.ENOLCK, "no locks")
+        real(fd, op)
+
+    mp.setattr(fcntl, "flock", refused)
+
+
 def no_space(mp: pytest.MonkeyPatch) -> None:
     """Core's temporary file is made, and then there is no space: it is taken away and the old file stays."""
 
@@ -245,7 +263,8 @@ def no_row(mp: pytest.MonkeyPatch) -> None:
 
 
 Fault = Callable[[pytest.MonkeyPatch], None]
-FAULTS: list[tuple[Fault, str]] = [(read_only, NONE_THERE), (no_space, NONE_THERE), (not_synced, "KILL_3_IN_FORCE")]
+CHANGED: list[tuple[Fault, str]] = [(no_space, NONE_THERE), (not_synced, "KILL_3_IN_FORCE")]  # the folder's time moves
+FAULTS: list[tuple[Fault, str]] = [(read_only, NONE_THERE), (no_lock, NONE_THERE), *CHANGED]
 
 
 def stop(w: World, *faults: Fault, **over: Any) -> Any:
@@ -355,11 +374,15 @@ def revoked_before_the_take(w: World) -> None:
 @pytest.mark.parametrize(
     "before", [revoked, killed_and_cleared, an_arming_that_is_over, killed_after_the_take, revoked_before_the_take]
 )
-def test_with_nothing_left_to_end_no_row_is_written(night: World, before: Callable[[World], None]) -> None:
+def test_with_nothing_left_to_end_the_disarm_is_written_and_nothing_said(
+    night: World, before: Callable[[World], None]
+) -> None:
+    """The row is for an arm or a yes that is still on its way (`STOP_SINCE_REQUEST`)."""
     before(night)
     r = stop(night, no_space)
     assert codes(r) == [NOT_WRITTEN, NONE_THERE] and "errors" not in r.json()
-    assert rows(night, "disarm") == []
+    (row,) = rows(night, "disarm")
+    assert row.account_ref == REF and payload(row)["cause"] == NOT_WRITTEN
 
 
 def test_a_revoked_yes_leaves_the_noted_arming_to_be_ended(night: World) -> None:
@@ -389,7 +412,7 @@ def test_with_no_row_and_nothing_changed_both_are_said_to_stand(night: World) ->
     assert auto(night)["granted"] is False and served(night)["armed"] is False
 
 
-@pytest.mark.parametrize(("fault", "there"), FAULTS[1:])
+@pytest.mark.parametrize(("fault", "there"), CHANGED)
 def test_with_no_row_the_change_of_the_kill_folder_ends_what_is_automatic(
     night: World, fault: Fault, there: str
 ) -> None:
@@ -438,19 +461,129 @@ def test_with_the_database_gone_nothing_is_said_to_have_ended(night: World) -> N
 def test_a_database_that_is_back_for_the_second_look_is_believed(night: World) -> None:
     """The first look failed, so nothing was written and nothing known; the second one finds both standing."""
     noted(night)
+    assert codes(broken_once(night, read_only)) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
+
+
+def broken_once(w: World, *faults: Fault, first: int = 1, last: int = 1) -> Any:
+    """He presses Stop, and the database fails for the statements `first` to `last` of the request."""
     n = [0]
 
-    def once(*_a: Any) -> None:
+    def some(*_a: Any) -> None:
         n[0] += 1
-        if n[0] == 1:
+        if first <= n[0] <= last:
             raise OperationalError("gone", {}, Exception("gone"))
 
-    event.listen(night.engine, "before_cursor_execute", once)
+    event.listen(w.engine, "before_cursor_execute", some)
     try:
-        r = stop(night, read_only)
+        return stop(w, *faults)
     finally:
-        event.remove(night.engine, "before_cursor_execute", once)
-    assert codes(r) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
+        event.remove(w.engine, "before_cursor_execute", some)
+
+
+def test_a_first_look_that_failed_and_nothing_there_now_is_silent(night: World) -> None:
+    """The second look says by the rows that there was none: then it is known."""
+    revoked(night)
+    assert codes(broken_once(night, read_only)) == [NOT_WRITTEN, NONE_THERE]
+    assert rows(night, "disarm") == []
+
+
+@pytest.mark.parametrize(("fault", "there"), CHANGED)
+def test_a_first_look_that_failed_is_made_good_by_the_second(night: World, fault: Fault, there: str) -> None:
+    """No row, but the change of the folder ended both: they were there by the rows, and the state says they are not."""
+    noted(night)
+    assert codes(broken_once(night, fault)) == [NOT_WRITTEN, there, YES_OVER, ARMING_OVER]
+    assert rows(night, "disarm") == [] and served(night)["armed"] is False
+
+
+def test_with_both_looks_failed_it_is_not_known_and_said_so(night: World) -> None:
+    revoked(night)
+    assert codes(broken_once(night, read_only, last=9999)) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
+
+
+def unlistable(mp: pytest.MonkeyPatch) -> None:
+    """The folder can be neither listed nor written; its time can still be read."""
+    read_only(mp)
+    mp.setattr(KillFiles, "_stray", lambda _self: True)
+
+
+def timeless(mp: pytest.MonkeyPatch) -> None:
+    """The folder's time cannot be read, the files can."""
+    read_only(mp)
+    for m in (standing, standing_yes):
+        mp.setattr(m, "folder_time", lambda _state: None)
+
+
+@pytest.mark.parametrize(("fault", "there"), [(unlistable, "KILL_UNREADABLE"), (timeless, NONE_THERE)])
+def test_with_no_row_a_folder_that_cannot_be_read_only_hides_what_is_automatic(
+    night: World, fault: Fault, there: str
+) -> None:
+    noted(night)
+    assert codes(stop(night, fault, no_row)) == [NOT_WRITTEN, there, YES_LEFT, ARMING_LEFT]
+    assert served(night)["armed"] is True and auto(night)["granted"] is True  # the folder is back, and so are they
+
+
+@pytest.mark.parametrize(("fault", "there"), [(unlistable, "KILL_UNREADABLE"), (timeless, NONE_THERE)])
+def test_with_the_row_a_folder_that_cannot_be_read_is_no_matter(night: World, fault: Fault, there: str) -> None:
+    noted(night)
+    assert codes(stop(night, fault)) == [NOT_WRITTEN, there, YES_OVER, ARMING_OVER]
+    assert served(night)["armed"] is False and auto(night)["granted"] is False
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_two_accounts_are_disarmed_both_or_neither(night: World, nth: int) -> None:
+    with night.engine.begin() as c:
+        c.execute(text("UPDATE audit SET account_ref='former-paper' WHERE action='standing_grant'"))
+    his_own_arming(night)
+    real, n = audit.append, [0]
+
+    def lost(mp: pytest.MonkeyPatch) -> None:
+        def some(*a: Any, **k: Any) -> Any:
+            n[0] += 1
+            if n[0] == nth:
+                raise OperationalError("lost", {}, Exception("lost"))
+            return real(*a, **k)
+
+        mp.setattr(audit, "append", some)
+
+    assert codes(stop(night, read_only, lost)) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
+    assert n[0] == nth and rows(night, "disarm") == [] and served(night)["armed"] is True
+
+
+def test_the_kill_is_read_after_the_disarm(night: World) -> None:
+    """A kill of the host's that comes while the disarm is written is in the answer."""
+    real = control.disarm_row
+
+    def meanwhile(mp: pytest.MonkeyPatch) -> None:
+        def row(*a: Any) -> Any:
+            rec = {"schema": "quantdesk/control@1", "type": "kill", "state": 2, "scope": "root", "engine": None,
+                   "actor": "host", "reason_code": "HOST", "ts": night.clock.t.isoformat()}  # fmt: skip
+            assert contracts.errors("control", rec) == []
+            (night.runtime.control_dir / "ROOT").write_text(json.dumps(rec))
+            return real(*a)
+
+        mp.setattr(control, "disarm_row", row)
+
+    assert codes(stop(night, read_only, meanwhile))[:2] == [NOT_WRITTEN, "KILL_2_IN_FORCE"]
+
+
+def test_an_arming_of_an_older_yes_is_not_said_to_have_been_there(night: World) -> None:
+    """A newer yes has ended the arming whose take was not noted; only the yes is left to end."""
+    arm_tonight(night)
+    said_again(night)
+    assert served(night)["armed"] is False
+    assert codes(stop(night, read_only)) == [NOT_WRITTEN, NONE_THERE, YES_OVER]
+
+
+def test_a_disarm_that_failed_is_a_critical_line_in_the_log(night: World, caplog: pytest.LogCaptureFixture) -> None:
+    def said() -> list[int]:
+        return [r.levelno for r in caplog.records if "not_disarmed_after_failed_kill" in str(vars(r))]
+
+    noted(night)
+    with caplog.at_level(logging.DEBUG):
+        stop(night, read_only, no_row)
+        assert said() == [logging.CRITICAL]
+        stop(night, read_only)
+        assert said() == [logging.CRITICAL]
 
 
 def second_look_fails(mp: pytest.MonkeyPatch) -> None:
@@ -729,6 +862,213 @@ def test_an_owners_label_that_looks_automatic_is_refused_at_the_start(world: Wor
     with pytest.raises(StartupError) as e:
         load_config(p)
     assert e.value.code == "CONFIG_INVALID"
+
+
+# ---- an arm or a yes that he sent before a stop, and that is held up until after it ----------------------------------
+SINCE = "STOP_SINCE_REQUEST"
+
+
+def arm_now(w: World) -> Any:
+    return w.arm(account_ref=REF, env="paper", expires_at=NIGHT.replace(hour=16, minute=0).isoformat())
+
+
+def failed_kill(w: World) -> None:
+    with pytest.MonkeyPatch.context() as mp:
+        read_only(mp)
+        r = w.control("kill", STOP)
+    assert r.status_code == 500 and codes(r)[0] == NOT_WRITTEN, r.text
+
+
+def without_a_yes(w: World) -> None:
+    revoked(w)
+    w.clock.advance(1)
+
+
+def held_up(w: World, send: Callable[[World], Any], meanwhile: Callable[[World], None]) -> Any:
+    """`send`'s request has looked once and is held; `meanwhile` is done and answered; then the request goes on."""
+    real = control._consume_step_up
+    done: list[bool] = []
+
+    def slow(*a: Any) -> bool:
+        if not done:
+            done.append(True)
+            if w.engine.dialect.name == "sqlite":  # what it read there is one snapshot, and no row can follow another's
+                a[0].rollback()
+            meanwhile(w)
+        return real(*a)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(control, "_consume_step_up", slow)
+        r = send(w)
+    assert done
+    return r
+
+
+def refused_as_stopped(w: World, r: Any, spent: int, kind: str) -> None:
+    error, refusal, row = {"arm": ("ARM_REFUSED", "arm_refused", "arm"),
+                           "yes": ("GRANT_REFUSED", "grant_refused", "standing_grant")}[kind]  # fmt: skip
+    assert r.status_code == 422 and r.json()["error"] == error and codes(r) == [SINCE], r.text
+    assert [payload(x)["codes"] for x in rows(w, refusal)] == [[SINCE]]
+    assert t.counter(w) == spent  # the code is not spent
+    assert [x for x in rows(w, row) if x.ts >= iso_utc(NIGHT)] == []
+    assert served(w)["armed"] is False and auto(w)["granted"] is False
+    with w.state.session_factory() as s:
+        assert audit.verify(s) == []
+
+
+HELD = [owner_disarmed, service_disarmed, killed, host_killed, host_killed_and_cleared, failed_kill]
+
+
+@pytest.mark.parametrize("before", [nothing_given, without_a_yes], ids=["yes", "no yes"])
+@pytest.mark.parametrize("stopped", HELD)
+def test_an_arm_held_up_while_he_stops_does_not_go_into_force_after_it(
+    night: World, stopped: Callable[[World], None], before: Callable[[World], None]
+) -> None:
+    before(night)
+    spent = t.counter(night)
+    refused_as_stopped(night, held_up(night, arm_now, stopped), spent, "arm")
+
+
+@pytest.mark.parametrize("stopped", [*HELD, revoked])
+def test_a_yes_held_up_while_he_stops_does_not_stand_after_it(night: World, stopped: Callable[[World], None]) -> None:
+    without_a_yes(night)
+    spent = t.counter(night)
+    refused_as_stopped(night, held_up(night, t.grant, stopped), spent, "yes")
+
+
+@pytest.mark.parametrize("stopped", [owner_disarmed, failed_kill])
+def test_the_code_of_the_arm_that_was_refused_arms_when_he_asks_again(
+    night: World, stopped: Callable[[World], None]
+) -> None:
+    code = night.code()
+    assert codes(held_up(night, arm_now, stopped)) == [SINCE]
+    r = night.arm(code, account_ref=REF, env="paper")
+    assert r.status_code == 200 and served(night)["armed"] is True
+
+
+def test_a_kill_there_at_the_second_look_refuses_the_arm_whatever_the_folders_time_says(night: World) -> None:
+    kept = night.runtime.control_dir.stat()
+
+    def no_trace(w: World) -> None:
+        host_killed(w)
+        os.utime(w.runtime.control_dir, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+
+    spent = t.counter(night)
+    refused_as_stopped(night, held_up(night, arm_now, no_trace), spent, "arm")
+
+
+def test_a_folder_whose_time_cannot_be_read_at_the_second_look_refuses_the_arm(
+    night: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def lost(_w: World) -> None:
+        monkeypatch.setattr(standing_yes, "folder_time", lambda _state: None)
+
+    r = held_up(night, arm_now, lost)
+    monkeypatch.undo()
+    assert codes(r) == [SINCE] and rows(night, "arm") == []
+
+
+def other_account_disarmed(w: World) -> None:
+    with w.state.session_factory() as s:
+        audit.append(s, now=w.clock.t, actor="owner", action="disarm", payload={"record": {}}, account_ref="other-main")
+        s.commit()
+
+
+@pytest.mark.parametrize("meanwhile", [nothing_given, other_account_disarmed, revoked])
+def test_an_arm_with_no_stop_of_its_own_in_between_is_accepted(
+    night: World, meanwhile: Callable[[World], None]
+) -> None:
+    """A stop before he asked is no matter either, nor a revoke: that is about the yes."""
+    owner_disarmed(night)
+    assert held_up(night, arm_now, meanwhile).status_code == 200
+    assert served(night)["armed"] is True and rows(night, "arm_refused") == []
+
+
+@pytest.mark.parametrize("meanwhile", [nothing_given, other_account_disarmed])
+def test_a_yes_with_no_stop_of_its_own_in_between_is_accepted(night: World, meanwhile: Callable[[World], None]) -> None:
+    owner_disarmed(night)
+    without_a_yes(night)
+    assert held_up(night, t.grant, meanwhile).status_code == 200
+    assert auto(night)["granted"] is True and rows(night, "grant_refused") == []
+
+
+def in_turn(w: World, *sent: tuple[str, Callable[[World], Any]]) -> dict[str, Any]:
+    """The requests wait for the audit chain's lock in this order, and then it is given back."""
+    if w.engine.dialect.name != "postgresql":
+        pytest.skip("two writers at once are Postgres's")
+    got: dict[str, Any] = {}
+
+    def one(name: str, send: Callable[[World], Any]) -> threading.Thread:
+        return threading.Thread(target=lambda: got.update({name: send(w)}))
+
+    threads = [one(*x) for x in sent]
+    with w.engine.connect() as c:
+        c.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": zlib.crc32(b"audit") - 2**31})
+        try:
+            for n, th in enumerate(threads, 1):
+                th.start()
+                waiting(w, n)
+        finally:
+            c.rollback()
+    for th in threads:
+        th.join(60)
+    assert len(got) == len(sent)
+    return got
+
+
+def _stop(action: str, body: dict[str, Any]) -> Callable[[World], Any]:
+    return lambda w: w.control(action, body)
+
+
+ASKS = {"arm": arm_now, "yes": t.grant}
+ROWED = {"disarm": _stop("disarm", {"account_ref": REF}), "failed": _stop("kill", STOP), "revoke": t.revoke}
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("ahead", ["stop", "ask"])
+@pytest.mark.parametrize(
+    ("kind", "how"), [("arm", "disarm"), ("arm", "failed"), ("yes", "disarm"), ("yes", "failed"), ("yes", "revoke")]
+)
+def test_in_the_queue_nothing_he_asked_for_outlives_his_stop(
+    night: World, monkeypatch: pytest.MonkeyPatch, kind: str, how: str, ahead: str
+) -> None:
+    """With no yes before it. Stop first: the request behind it is refused. The request first: his stop ends it, and a
+    kill that failed says that it was there, since it looked only when its turn had come."""
+    without_a_yes(night)
+    spent = t.counter(night)
+    read_only(monkeypatch)
+    both = [("stop", ROWED[how]), ("ask", ASKS[kind])]
+    got = in_turn(night, *(both if ahead == "stop" else both[::-1]))
+    monkeypatch.undo()
+    assert got["stop"].status_code == (500 if how == "failed" else 200), got["stop"].text
+    if ahead == "stop":
+        refused_as_stopped(night, got["ask"], spent, kind)
+    else:
+        assert got["ask"].status_code == 200, got["ask"].text
+        assert served(night)["armed"] is False and auto(night)["granted"] is False
+    if how == "failed":
+        over = {"arm": ARMING_OVER, "yes": YES_OVER}[kind]
+        assert codes(got["stop"]) == [NOT_WRITTEN, NONE_THERE, *([over] if ahead == "ask" else [])]
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("kind", ["arm", "yes"])
+def test_in_the_queue_a_written_kill_refuses_the_request_ahead_of_its_row(night: World, kind: str) -> None:
+    """The kill file is there at once, its row only in its turn: the request ahead of that row sees the file."""
+    without_a_yes(night)
+    spent = t.counter(night)
+    got = in_turn(night, ("ask", ASKS[kind]), ("stop", _stop("kill", STOP)))
+    assert got["stop"].status_code == 200, got["stop"].text
+    refused_as_stopped(night, got["ask"], spent, kind)
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("kind", ["arm", "yes"])
+def test_in_the_queue_a_request_behind_a_written_kill_is_refused_at_its_first_look(night: World, kind: str) -> None:
+    without_a_yes(night)
+    got = in_turn(night, ("stop", _stop("kill", STOP)), ("ask", ASKS[kind]))
+    assert got["stop"].status_code == 200 and codes(got["ask"]) == ["KILL_IN_FORCE"]
+    assert served(night)["armed"] is False and auto(night)["granted"] is False
 
 
 # ---- what no test held ----------------------------------------------------------------------------------------------

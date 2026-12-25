@@ -86,7 +86,7 @@ from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, contracts, control, desk, suspended
 from quantdesk_api.config import ACCOUNT_REF_FIELD, read_regular, same_on_disk
-from quantdesk_api.db import lock
+from quantdesk_api.db import lock, try_lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditRow
@@ -544,12 +544,14 @@ def record_withdrawals(state: AppState, s: Session, now: dt.datetime) -> None:
 
 
 def settle(state: AppState, s: Session, now: dt.datetime) -> None:
-    """Record a withdrawal that is due. Nothing served waits for it: a row that cannot be written is logged and tried
-    again by the next reader, and the arming is served as withdrawn all the same."""
+    """Record a withdrawal that is due. Nothing served waits for it: while another holds the audit chain's lock, or when
+    the row cannot be written (which is logged), it is left to the next reader, and the arming is served as withdrawn
+    all the same. A "taken" report that came before 09:59 and holds the lock at that moment is not seen yet: a read
+    right after the deadline may say withdrawn until that report is written down, a moment later, and stands."""
     try:
-        if not _unrecorded(state, s, now):
+        if not _unrecorded(state, s, now) or not try_lock(s, "audit"):
             return
-        lock(s, "audit")  # then look again: a "taken" report that held the lock first may have been in time
+        # The lock is held: look again, a "taken" report that held it first may have been in time.
         record_withdrawals(state, s, now)
         s.commit()
     except (audit.AuditError, SQLAlchemyError):
@@ -599,7 +601,8 @@ def auto_state(state: AppState, s: Session, now: dt.datetime) -> dict[str, Any]:
 
 
 def state_of(state: AppState, s: Session) -> dict[str, Any]:
-    """`GET /control/state`. A withdrawal that is due is recorded first, so the answer and the chain agree."""
+    """`GET /control/state`. A withdrawal that is due is recorded first when that needs no wait; the answer does not
+    depend on it."""
     now = state.now()
     settle(state, s, now)
     return {**control.control_state(state, s), "auto": auto_state(state, s, now)}

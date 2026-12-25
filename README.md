@@ -226,7 +226,7 @@ running api does not know is refused whole, so add them to `scopes.json` only on
 |---|---|---|
 | `api.json` edited, the api not restarted | the night's request is refused (`SETTINGS_CHANGED`) and the night is used up; the yes stands | restart the api after every edit, before the night |
 | any file or folder made, renamed or removed in the kill folder, also core's own `.lock`, which the first kill or clear makes | the yes ends for good, and tonight's automatic arming with it, taken or not, also when the file is gone again; a name core does not know is a kill while it is there | leave the folder alone; give a new yes afterwards |
-| a kill set, and cleared again, by the api or on the host | the yes ends for good, and tonight's automatic arming with it, taken or not | give a new yes after the clear; it counts from the next night |
+| a kill set, and cleared again, by the api or on the host | the yes ends for good, and tonight's automatic arming with it, taken or not | give a new yes after the clear |
 | a new yes after tonight's arming and before its take is noted | tonight's arming is gone and the night is used up; the new yes counts from the next night | give it before 09:48 New York, or after the take |
 | the budgets of the figures written in another order | the hash is another one (`figures_sha256` covers the order of the list), so the night's request is refused (`FIGURES_CHANGED`) | keep one order on the page and on the host; after a change give a new yes |
 | a database put back to an earlier time | a yes that was ended after that time stands again, for the row that ended it is gone | after ANY restore first revoke, then give a new yes |

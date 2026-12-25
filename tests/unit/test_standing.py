@@ -65,8 +65,9 @@ def setup(world: World, env: str = "paper", ref: str = REF) -> World:
     """A paper api with one account, a key for the nightly request and a decisions folder; the clock on the eve."""
     w = _on(world, env, [ref])
     gateway = {**DEFAULT_SCOPES["keys"]["gateway-1"]}
-    if "arm_taken" in scopes.DOCS:  # a word the api does not know voids the whole scopes file
-        gateway["ingest"] = [*gateway["ingest"], "arm_taken"]
+    for word in ("arm_taken", "auto_suspended"):
+        if word in scopes.DOCS:  # a word the api does not know voids the whole scopes file
+            gateway["ingest"] = [*gateway["ingest"], word]
     keys = {**DEFAULT_SCOPES["keys"], "gateway-1": gateway, "auto-arm": {"control": ["auto_arm"], "read": ["control"]}}
     w.runtime.scopes_path.write_text(json.dumps({"keys": keys}))
     w.keys["auto-arm"] = "k" * 48

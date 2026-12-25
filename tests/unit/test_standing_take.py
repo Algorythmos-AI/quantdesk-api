@@ -465,8 +465,8 @@ def test_state_without_a_grant(world: World) -> None:
     w = t.setup(world)
     at(w, NIGHT)
     off = {"state": "off", "reason_code": None, "since": None, "reported_at": None}
-    assert auto(w) == {"granted": False, "granted_at": None, "grant_figures_sha256": None, "night": tonight(w),
-                       "outcome": "pending", "switch": off}  # fmt: skip
+    assert auto(w) == {"granted": False, "granted_at": None, "grant_figures_sha256": None, "grant_figures": None,
+                       "figures_match": None, "night": tonight(w), "outcome": "pending", "switch": off}  # fmt: skip
     assert w.client.get("/control/state", headers=w.owner()).json()["auto"] == auto(w)
 
 

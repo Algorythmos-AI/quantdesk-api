@@ -28,7 +28,8 @@ auto_arm  one machine key scope, no owner. The request carries no limit: account
           (`SETTINGS_CHANGED`), and its new values count only after a restart.
           ONE attempt row is written with every reason found, or with none and the arm row beside it, in one
           transaction. An attempt, refused or not, is the night's only one: a second request, a replay or a lost
-          answer never arms again, and neither does a clock that went on and came back.
+          answer never arms again, and neither does a clock that went on and came back. An attempt that cannot be
+          read, or is dated ahead, shuts the nights with a code of its own until the owner gives a new yes after it.
 
 arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scope word `arm_taken`): taken, or refused
           and why. It names the arming as it was served: the account, the day and the record's `issued_at`. A
@@ -50,7 +51,8 @@ arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scop
 `/control/state` carries `auto`: whether a standing yes stands, since when, for which figures and their hash, and
 whether they are the ones the server holds (`figures_match`, from the host's newest readable decision, whose time is
 `figures_checked_at`, and the policy file); tonight's
-`night` (`attempted`, `refused`, `armed`, `taken`, and `judged` from 09:59 New York on); and the `outcome`, one of
+`night` (`attempted`, `refused`, `armed`, `taken`, and `judged` from 09:59 New York on); `attempt_code`, why the night is
+shut without a readable attempt of its own (`ATTEMPT_UNREADABLE`, `ATTEMPT_AHEAD`), or null; and the `outcome`, one of
 `pending`, `taken`, `did_not_arm`. A night whose take was noted and that the order service let go afterwards stays `taken`,
 with `night.armed` false; it is `did_not_arm` when the refusal says the take was never confirmed (`AUTO_UNCONFIRMED`).
 `switch` is the whole in one word for the owner (`suspended.py`): `off`, `on`,
@@ -531,22 +533,36 @@ def _attempts(s: Session, ref: str) -> list[tuple[AuditRow, dt.date | None]]:
     return out
 
 
-def attempt_of(s: Session, ref: str, day: dt.date) -> AuditRow | None:
-    """The night's attempt row. A newest attempt that cannot be read counts as tonight's."""
-    tried = _attempts(s, ref)
-    if tried and tried[0][1] is None:
-        return tried[0][0]
-    return next((row for row, night in tried if night == day), None)
+@dataclass(frozen=True)
+class Tried:
+    """What the newest attempts say of one night. `row`: its own attempt, or one that cannot be read and so may be."""
+
+    row: AuditRow | None = None
+    code: str | None = None  # why the night is shut without a readable attempt of its own
+
+    @property
+    def shut(self) -> bool:
+        return self.row is not None or self.code is not None
 
 
-def _night_is_used(s: Session, ref: str, day: dt.date) -> bool:
-    """An attempt was made for `day`, or the newest one is for a later day: a clock that went on and came back opens no
-    night again. A newest attempt that cannot be read counts as `day`'s: nothing arms past it."""
-    tried = _attempts(s, ref)
-    if not tried:
-        return False
-    last = tried[0][1]
-    return last is None or last > day or any(night == day for _, night in tried)
+def tried(state: AppState, s: Session, ref: str, day: dt.date) -> Tried:
+    """An attempt for `day` that can be read always counts. So does one that cannot be read (`ATTEMPT_UNREADABLE`: it
+    may be `day`'s) or is for a later day (`ATTEMPT_AHEAD`: a clock that went on and came back opens no night again),
+    but only until the owner gives a new yes after it: rows older than the yes in force that are either count no more."""
+    found = _attempts(s, ref)
+    own = next((row for row, night in found if night == day), None)
+    if own is not None or not found:
+        return Tried(own)
+    g, why = standing_grant(state, s, ref)
+    since = g.seq if g is not None and not why else 0
+    for row, night in found:
+        if row.seq < since:
+            break
+        if night is None:
+            return Tried(row, "ATTEMPT_UNREADABLE")
+        if night > day:
+            return Tried(None, "ATTEMPT_AHEAD")
+    return Tried()
 
 
 # ---- after the arming: the withdrawal's record, and what the night came to ----------------------------------------
@@ -612,7 +628,8 @@ def auto_state(state: AppState, s: Session, now: dt.datetime) -> dict[str, Any]:
                        figures_match=figures_match(state, *held, server),
                        figures_checked_at=to_utc_iso(checked_at) if checked_at is not None else None)  # fmt: skip
     outcome = "did_not_arm" if night["judged"] else "pending"
-    attempt = attempt_of(s, ref, day)
+    found = tried(state, s, ref, day)
+    attempt, out["attempt_code"] = found.row, found.code
     if attempt is not None:
         night["attempted"] = True
         arm = s.execute(
@@ -622,7 +639,8 @@ def auto_state(state: AppState, s: Session, now: dt.datetime) -> dict[str, Any]:
             .limit(1)
         ).scalar_one_or_none()
         take = control.auto_take(s, arm, now) if arm is not None else None
-        if arm is None or take is None or (control.auto_of(arm) or {}).get("attempt_seq") != attempt.seq:
+        made = control.auto_of(arm) or {}
+        if arm is None or take is None or (made.get("attempt_seq"), made.get("ny_date")) != (attempt.seq, str(day)):
             night["refused"] = True  # the attempt left no arming behind
             outcome = "did_not_arm"
         else:
@@ -681,8 +699,10 @@ def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> d
         codes.append("DECISION_STALE")
     if not same_on_disk(state.runtime.config_path, cfg):
         codes.append("SETTINGS_CHANGED")
-    if _night_is_used(s, ref, day):
-        raise _turned_away(s, now, key_id, ref, ["ALREADY_ATTEMPTED"], 409)
+    before = tried(state, s, ref, day)
+    if before.shut:
+        codes = ["ALREADY_ATTEMPTED", *([before.code] if before.code is not None else [])]
+        raise _turned_away(s, now, key_id, ref, codes, 409)
     try:
         record_withdrawals(state, s, now)  # last night's, if nobody read the state since: before tonight's rows
     except audit.AuditError as e:
@@ -720,9 +740,9 @@ def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> d
     codes = sorted(set(codes))
     grant_seq = g.seq if g is not None else None
     decision_sha = seen.sha256 if seen is not None else None
-    tried = {"ny_date": day.isoformat(), "codes": codes, "grant_seq": grant_seq, "via": key_id,
+    asked = {"ny_date": day.isoformat(), "codes": codes, "grant_seq": grant_seq, "via": key_id,
              "decision_sha256": decision_sha}  # fmt: skip
-    attempt = _append(s, now, "auto_attempt", ref, tried)
+    attempt = _append(s, now, "auto_attempt", ref, asked)
     if codes or rec is None or not control.says_auto_env(rec):
         s.commit()
         log_event("control", outcome="refused", action="auto_arm", codes=codes, attempt=True)

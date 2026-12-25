@@ -400,31 +400,62 @@ def _store_disarm(state: AppState, s: Session, data: dict[str, Any], key: Machin
 
 
 def _store_arm_taken(state: AppState, s: Session, data: dict[str, Any], key: Machine) -> Outcome:
-    """The order service's word on one automatic arming, as a row of the audit chain. It is not a disarm and stops no
-    standing yes. A refusal withdraws the arming in the same transaction; a "taken" that comes at or after 09:59 New
-    York is kept as history and changes nothing. That deadline is judged by this api's clock, never by the report's."""
+    """The order service's word on one automatic arming. A noted report is a row of the audit chain and is answered
+    200; it is not a disarm and stops no standing yes, and a noted refusal withdraws the arming in the same
+    transaction. A report the api does not note is answered 422 and leaves no `arm_taken` row, so the order service
+    never reads a take as noted that the api does not hold:
+
+        NO_SUCH_ARMING         no automatic arming of that account, day and `issued_at`
+        NOT_TAKEN_BY_DEADLINE  it arrived at or after 09:59 New York of the arming's day, by this api's clock (never
+                               the report's), whatever was noted before
+        ARMING_WITHDRAWN       before that, for an arming the api no longer lets stand: it was refused or withdrawn,
+                               it is not the arming served now (a disarm or the owner's own arm came after it), or,
+                               for a take, a kill is in force or no standing yes stands any more (a revoke, a
+                               disarm, a kill or a kill clear after it, a change of the kill folder)
+    """
     ref = _need_account(state, data["account_ref"])
     lock(s, "audit")  # before the clock is read: a report's time and its place in the chain cannot disagree
     now = state.now()
     if is_ahead(data["ts"], now, SERVICE_AHEAD):
         raise ApiError(422, "AHEAD_OF_CLOCK", errors=["/ts: is ahead of the server's clock"])
     arm = control.automatic_arming(s, ref, data["ny_date"], data["issued_at"])
-    if arm is None:
+    take = control.auto_take(s, arm, now) if arm is not None else None
+    if arm is None or take is None:
         raise ApiError(422, "NO_SUCH_ARMING")
     payload = {"record": data, "via": key.key_id, "arm_seq": arm.seq}
     text = canonical_json(payload)
-    same = s.execute(
-        select(AuditRow.seq).where(AuditRow.action == "arm_taken", AuditRow.payload == text).limit(1)
-    ).scalar_one_or_none()
-    if same is not None:
-        return Outcome(200, "duplicate", {"status": "duplicate"})
     try:
-        row = audit.append(s, now=now, actor=key.key_id, action="arm_taken", payload=payload, account_ref=ref)
-        standing.record_withdrawals(state, s, now)
+        why = _not_noted(state, s, ref, arm, take, data["taken"] is True, now)
+        if why is None:
+            same = s.execute(
+                select(AuditRow.seq).where(AuditRow.action == "arm_taken", AuditRow.payload == text).limit(1)
+            ).scalar_one_or_none()
+            if same is not None:
+                return Outcome(200, "duplicate", {"status": "duplicate"})
+            row = audit.append(s, now=now, actor=key.key_id, action="arm_taken", payload=payload, account_ref=ref)
+        standing.record_withdrawals(state, s, now)  # the refusal's own, or one that was due and not yet recorded
         s.commit()
     except audit.AuditError as e:
         raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    if why is not None:
+        raise ApiError(422, why)
     return Outcome(200, "stored", {"status": "stored", "audit_seq": row.seq})
+
+
+def _not_noted(
+    state: AppState, s: Session, ref: str, arm: AuditRow, take: control.Take, taken: bool, now: dt.datetime
+) -> str | None:
+    """Why the api does not note a report about `arm`; None when it does."""
+    if take.deadline is None:
+        return "ARMING_WITHDRAWN"
+    if now >= take.deadline:
+        return "NOT_TAKEN_BY_DEADLINE"
+    served = control.arm_state(s, ref, now)
+    if take.withdrawn or not served["armed"] or served["seq"] != arm.seq:
+        return "ARMING_WITHDRAWN"
+    if taken and (control.any_kill(state) or standing.standing_grant(state, s, ref)[1]):
+        return "ARMING_WITHDRAWN"
+    return None
 
 
 # ---- research reports ---------------------------------------------------------------------------------------------

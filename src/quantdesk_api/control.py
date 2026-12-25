@@ -142,6 +142,7 @@ class Take:
     recorded: bool  # an `auto_withdrawn` row names this arming
     reason: str | None
     at: dt.datetime | None  # when the withdrawal took effect
+    deadline: dt.datetime | None = None  # 09:59 New York of the arming's day; None when the day cannot be read
 
 
 def auto_of(row: AuditRow | None) -> dict[str, Any] | None:
@@ -223,7 +224,7 @@ def auto_take(s: Session, row: AuditRow, now: dt.datetime) -> Take | None:
     reason = "TAKE_REFUSED" if refused_at is not None else "NOT_TAKEN_BY_DEADLINE" if late else None
     withdrawn = recorded or reason is not None
     at = refused_at if refused_at is not None else deadline if late else None
-    return Take(row.seq, day.isoformat(), in_time and not withdrawn, withdrawn, recorded, reason, at)
+    return Take(row.seq, day.isoformat(), in_time and not withdrawn, withdrawn, recorded, reason, at, deadline)
 
 
 def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:

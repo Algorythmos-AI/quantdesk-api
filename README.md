@@ -154,6 +154,10 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    at once, silence withdraws it at 09:59, and no later report brings it back: `/control/state` then serves no arm record, the
    owner's own arm is not blocked and the standing yes stands. A withdrawal is one audit row `auto_withdrawn`
    (`NOT_TAKEN_BY_DEADLINE` or `TAKE_REFUSED`), never a `disarm`. The owner's own arming needs no report.
+   A report the api notes is answered `200`. One it does not note is answered `422` and leaves no `arm_taken` row:
+   `NO_SUCH_ARMING`; `NOT_TAKEN_BY_DEADLINE` for any report that arrives at or after 09:59 New York of the arming's day;
+   `ARMING_WITHDRAWN` before that, when the arming was refused or withdrawn, is no longer the one served, or, for a take, a
+   kill is in force or no standing yes stands any more.
 4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` (null when no yes
    stands), `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`:
    `pending`, `taken` or `did_not_arm`.

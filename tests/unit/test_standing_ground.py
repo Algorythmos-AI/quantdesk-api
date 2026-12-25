@@ -174,6 +174,16 @@ def test_sa2_an_arming_whose_take_was_noted_is_not_touched(night: World, stop: C
     assert withdrawn(night) == []
 
 
+def test_sa2_a_kill_in_force_hides_a_pending_arming_whatever_the_folders_time_says(night: World) -> None:
+    arming = arm_tonight(night)
+    before = night.runtime.control_dir.stat()
+    t.kf(night).set(KillState.NO_ENTRIES, "root", "host", "HOST", night.clock.t)
+    os.utime(night.runtime.control_dir, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert auto(night)["granted"] is True  # the yes alone does not see it
+    assert served(night) == GONE
+    late(night, take(night, arming, True), "ARMING_WITHDRAWN")
+
+
 def test_sa2_the_owners_own_arming_needs_no_yes(world: World) -> None:
     w = t.setup(world)
     at(w, NIGHT)
@@ -444,7 +454,7 @@ def test_sa8_a_time_that_overflows_is_no_time(night: World, field: str, want: st
 def test_sa9_a_take_that_carries_a_reason_is_invalid(night: World) -> None:
     arming = arm_tonight(night)
     r = take(night, arming, True, "AUTO_STALE")
-    assert r.status_code == 422 and r.json()["error"] == "SCHEMA_INVALID", r.text
+    assert r.status_code == 422 and r.json()["error"] == "INVALID", r.text
     assert rows(night, "arm_taken") == [] and outcome(night) == "pending" and served(night)["armed"] is True
     assert take(night, arming, True).status_code == 200
 

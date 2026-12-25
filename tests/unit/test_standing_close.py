@@ -135,13 +135,14 @@ def test_the_reader_gives_no_close_for_one_past_the_limit() -> None:
     from quantdesk_api import standing
 
     day, now = dt.date(2026, 12, 1), dt.datetime(2026, 12, 1, 9, 48, tzinfo=ET)
-    doc = {"schema": standing.DECISION_SCHEMA, "ny_date": "2026-12-01", "ts": (now - dt.timedelta(minutes=8)).isoformat(),
+    doc = {"schema": standing.DECISION_SCHEMA, "ny_date": "2026-12-01", "account_ref": t.REF,
+           "ts": (now - dt.timedelta(minutes=8)).isoformat(),
            "green": True, "red": [], "items": dict.fromkeys(standing.ITEMS, True), "figures_sha256": "a" * 64,
            "session_kind": "full"}  # fmt: skip
     with tempfile.TemporaryDirectory() as tmp:
         for close, ok in (("2026-12-01T16:00:00-05:00", True), ("2026-12-01T16:00:01-05:00", False)):
             (Path(tmp) / "2026-12-01.json").write_text(json.dumps({**doc, "session_close": close}))
-            seen, codes = standing.read_decision(Path(tmp), day, now)
+            seen, codes = standing.read_decision(Path(tmp), day, now, t.REF)
             assert seen is not None and (seen.close is not None) is ok and (codes == []) is ok, (close, codes)
             assert ok or codes == ["DECISION_RED"]
 

@@ -174,6 +174,7 @@ def decision(w: World, **over: Any) -> dict[str, Any]:
     doc = {
         "schema": DECISION_SCHEMA,
         "ny_date": day.isoformat(),
+        "account_ref": REF,
         "ts": (now - dt.timedelta(minutes=8)).isoformat(),
         "green": True,
         "red": [],

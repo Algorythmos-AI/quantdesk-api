@@ -355,7 +355,7 @@ def test_a_refused_take_after_a_take_withdraws_the_arming(night: World) -> None:
     assert served(night)["armed"] is True and outcome(night) == "taken"
     night.clock.advance(5)
     assert take(night, arming, False, "AUTO_STALE").status_code == 200
-    assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
+    assert served(night)["armed"] is False and outcome(night) == "taken"  # it was taken, and then let go
     assert [p["codes"] for p in withdrawn(night)] == [["TAKE_REFUSED"]]
 
 

@@ -557,12 +557,42 @@ def test_a_decision_whose_figures_hash_is_no_hash_differs(night: World, sha: Any
     refused(night, "DECISION_FIGURES_DIFFER")
 
 
+@pytest.mark.parametrize("ref", [None, "", 7, True, [REF], "other-main", REF.upper(), f"{REF} "])
+def test_a_decision_that_does_not_name_the_requests_account_is_refused(night: World, ref: Any) -> None:
+    decide(night, decision(night, account_ref=ref))
+    refused(night, "DECISION_ACCOUNT_DIFFERS")
+
+
+def test_a_decision_that_names_no_account_is_refused_and_uses_the_attempt(night: World) -> None:
+    doc = decision(night)
+    del doc["account_ref"]
+    decide(night, doc)
+    r = ask(night)
+    assert r.status_code == 422 and codes(r) == ["DECISION_ACCOUNT_DIFFERS"], r.text
+    (attempt,) = rows(night, "auto_attempt")
+    assert payload(attempt)["codes"] == ["DECISION_ACCOUNT_DIFFERS"] and rows(night, "arm") == []
+    decide(night, decision(night))  # a decision that names it, a moment later: the night is spent
+    assert ask(night).status_code == 409
+
+
+def test_only_the_one_account_field_of_a_decision_is_judged(night: World) -> None:
+    decide(night, decision(night, account="other-main", accounts=["other-main"], broker_account_ref=None))
+    assert ask(night).status_code == 200
+
+
 def test_every_reason_is_recorded_at_once(night: World) -> None:
     doc = decision(night, ny_date="2026-11-30", green=False, figures_sha256="f" * 64, ts="2026-11-30T09:40:00-05:00")
+    doc["account_ref"] = "other-main"
     decide(night, doc)
     r = ask(night)
     assert r.status_code == 422
-    want = {"DECISION_NOT_TODAY", "DECISION_STALE", "DECISION_RED", "DECISION_FIGURES_DIFFER"}
+    want = {
+        "DECISION_NOT_TODAY",
+        "DECISION_STALE",
+        "DECISION_RED",
+        "DECISION_FIGURES_DIFFER",
+        "DECISION_ACCOUNT_DIFFERS",
+    }
     assert want <= set(codes(r)) and codes(r) == sorted(codes(r))
 
 

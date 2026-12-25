@@ -243,6 +243,34 @@ def at_ny(w: World, hh: int, mm: int, ss: int = 0) -> None:
     at(w, w.clock.t.astimezone(ET).replace(hour=hh, minute=mm, second=ss, microsecond=0))
 
 
+TAKE_SCHEMA = "quantdesk/arm_taken@1"
+
+
+def arm_tonight(w: World) -> dict[str, Any]:
+    """Tonight's automatic arming, as the request's answer gives it: the record and the arming's id (`audit.seq`)."""
+    r = ask(w)
+    assert r.status_code == 200, r.text
+    out: dict[str, Any] = r.json()
+    return out
+
+
+def take(w: World, arming: dict[str, Any] | int, taken: bool, *why: str, key_id: str = "gateway-1", **over: Any) -> Any:
+    """The order service's report that it took, or refused, the arming."""
+    arm_id = arming if isinstance(arming, int) else arming["audit"]["seq"]
+    body = {"schema": TAKE_SCHEMA, "ny_date": today(w).isoformat(), "arm_id": arm_id, "taken": taken,
+            "codes": list(why), **over}  # fmt: skip
+    return w.post("/ingest/arm_taken", body, key_id)
+
+
+def auto(w: World) -> dict[str, Any]:
+    out: dict[str, Any] = state(w)["auto"]
+    return out
+
+
+def outcome(w: World) -> Any:
+    return auto(w)["outcome"]
+
+
 def known_hash(body: dict[str, Any]) -> str:
     """The hash of the six figures as the host spells them: plain `json.dumps`, sorted keys, no spaces, an integral
     amount written as an integer. Written out here, not taken from the api."""

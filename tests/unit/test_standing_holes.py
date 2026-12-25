@@ -20,6 +20,7 @@ import httpx
 import pytest
 from quantdesk_core.clock import ET
 
+from quantdesk_api import audit
 from tests.conftest import World
 from tests.unit import test_standing as proto
 
@@ -32,6 +33,7 @@ DECISION_NOT_TODAY = "DECISION_NOT_TODAY"  # its `ny_date` is not this New York 
 DECISION_RED = "DECISION_RED"  # an item is not exactly true, or is missing
 DECISION_FIGURES = "DECISION_FIGURES_DIFFER"  # its figures hash is not the grant's
 NO_SESSION = "NO_SESSION_TODAY"
+CONFIRM_BY = dt.time(9, 59)  # New York: with no "taken" report by then, the night did not arm
 
 
 @pytest.fixture
@@ -122,3 +124,51 @@ def test_hole_e_a_request_outside_the_window_does_not_use_up_the_night(world: Wo
     r = proto.ask(w)
     assert r.status_code == 200, r.text
     assert len(proto.rows(w, "arm")) == 1 and proto.armed(w)
+
+
+# ---- hole C2: the api and the take ------------------------------------------------------------------------------------
+def test_hole_c2_an_arming_execution_refused_does_not_read_armed_after_the_deadline(night: World) -> None:
+    arming = proto.arm_tonight(night)
+    night.clock.advance(61)  # the order service read it too late and refused it
+    assert proto.take(night, arming, False, "AUTO_STALE").status_code == 200
+    proto.at_ny(night, CONFIRM_BY.hour, CONFIRM_BY.minute, 1)
+    assert not proto.armed(night)
+    assert proto.outcome(night) == "did_not_arm"
+    proto.at_ny(night, 12, 0)
+    assert not proto.armed(night) and proto.outcome(night) == "did_not_arm"
+
+
+def test_hole_c2_an_arming_execution_took_reads_armed_and_says_so(night: World) -> None:
+    arming = proto.arm_tonight(night)
+    assert proto.outcome(night) == "pending"
+    night.clock.advance(4)
+    r = proto.take(night, arming, True)
+    assert r.status_code == 200, r.text
+    assert proto.armed(night) and proto.outcome(night) == "taken"
+    proto.at_ny(night, 10, 30)
+    assert proto.armed(night) and proto.outcome(night) == "taken"
+    with night.state.session_factory() as s:
+        assert audit.verify(s) == []
+
+
+def test_hole_c2_no_take_report_by_the_deadline_is_not_armed_and_the_outcome_is_readable(night: World) -> None:
+    proto.arm_tonight(night)
+    proto.at_ny(night, CONFIRM_BY.hour, CONFIRM_BY.minute, 1)
+    st = proto.state(night)  # read with the requesting key's own `control` scope: what the host's unit has
+    assert st["arms"][0]["armed"] is False
+    assert st["auto"]["outcome"] == "did_not_arm"
+    with night.state.session_factory() as s:
+        assert audit.verify(s) == []
+
+
+def test_hole_c2_a_not_taken_night_neither_blocks_the_owners_arm_nor_stops_the_grant(night: World) -> None:
+    proto.arm_tonight(night)
+    proto.at_ny(night, 10, 5)
+    r = night.arm(account_ref=proto.REF, env="paper")  # the owner, by hand, the same day: no disarm first
+    assert r.status_code == 200, r.text
+    assert proto.state(night)["arms"][0]["record"]["actor"] == "owner"
+    assert proto.rows(night, "disarm") == []
+    proto.at(night, NIGHT + dt.timedelta(days=1))
+    proto.ready(night)
+    nxt = proto.ask(night)
+    assert nxt.status_code == 200, nxt.text  # the grant still stands the next night

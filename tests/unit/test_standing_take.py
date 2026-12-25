@@ -1,0 +1,402 @@
+"""After the automatic arming: the order service's take report, the withdrawal at 09:59 New York when no "taken" report
+came, the audit row of a withdrawal, and `auto` in `/control/state`. Against the real app and audit chain."""
+
+from __future__ import annotations
+
+import datetime as dt
+from typing import Any
+
+import pytest
+from quantdesk_core.clock import ET
+
+from quantdesk_api import audit, control
+from tests.conftest import World
+from tests.unit import test_standing as t
+from tests.unit.test_d032 import _on
+from tests.unit.test_standing import NIGHT, REF, arm_tonight, at, at_ny, auto, outcome, payload, rows, take
+
+
+@pytest.fixture
+def night(world: World) -> World:
+    return t.night_at(world, NIGHT)
+
+
+def served(w: World) -> dict[str, Any]:
+    out: dict[str, Any] = t.state(w)["arms"][0]
+    return out
+
+
+def tonight(w: World, **flags: bool) -> dict[str, Any]:
+    base = {"attempted": False, "refused": False, "armed": False, "taken": False, "judged": False}
+    return {"ny_date": t.today(w).isoformat(), **base, **flags}
+
+
+def withdrawn(w: World) -> list[dict[str, Any]]:
+    return [payload(r) for r in rows(w, "auto_withdrawn")]
+
+
+# ---- the report ----------------------------------------------------------------------------------------------------
+def test_a_take_report_is_one_chained_row_and_no_disarm(night: World) -> None:
+    arming = arm_tonight(night)
+    night.clock.advance(3)
+    r = take(night, arming, True)
+    assert r.status_code == 200 and r.json()["status"] == "stored", r.text
+    (row,) = rows(night, "arm_taken")
+    assert r.json()["audit_seq"] == row.seq and row.account_ref == REF and row.actor == "gateway-1"
+    assert payload(row) == {
+        "record": {"schema": t.TAKE_SCHEMA, "ny_date": "2026-12-01", "arm_id": arming["audit"]["seq"], "taken": True,
+                   "codes": []},
+        "via": "gateway-1",
+    }  # fmt: skip
+    assert rows(night, "disarm", "auto_withdrawn") == []
+    with night.state.session_factory() as s:
+        assert audit.verify(s) == []
+
+
+def test_the_same_report_again_is_a_duplicate(night: World) -> None:
+    arming = arm_tonight(night)
+    assert take(night, arming, True).json()["status"] == "stored"
+    night.clock.advance(2)
+    again = take(night, arming, True)
+    assert again.status_code == 200 and again.json()["status"] == "duplicate"
+    assert len(rows(night, "arm_taken")) == 1
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"schema": "quantdesk/control@1"},
+        {"schema": None},
+        {"taken": "true"},
+        {"taken": 1},
+        {"taken": None},
+        {"arm_id": "7"},
+        {"arm_id": 0},
+        {"arm_id": True},
+        {"ny_date": "1 Dec"},
+        {"codes": "AUTO_STALE"},
+        {"codes": ["not a code"]},
+        {"codes": ["A"] * 17},
+        {"env": "live"},
+        {"account_ref": REF},
+        {"record": {}},
+    ],
+)
+def test_a_report_of_another_shape_is_refused(night: World, over: dict[str, Any]) -> None:
+    arming = arm_tonight(night)
+    body = {"schema": t.TAKE_SCHEMA, "ny_date": "2026-12-01", "arm_id": arming["audit"]["seq"], "taken": True,
+            "codes": []}  # fmt: skip
+    r = night.post("/ingest/arm_taken", {**body, **over})
+    assert r.status_code == 422 and r.json()["error"] == "INVALID", r.text
+    assert rows(night, "arm_taken") == []
+
+
+@pytest.mark.parametrize("missing", ["schema", "ny_date", "arm_id", "taken", "codes"])
+def test_a_report_needs_every_field(night: World, missing: str) -> None:
+    arming = arm_tonight(night)
+    body = {"schema": t.TAKE_SCHEMA, "ny_date": "2026-12-01", "arm_id": arming["audit"]["seq"], "taken": True,
+            "codes": []}  # fmt: skip
+    del body[missing]
+    r = night.post("/ingest/arm_taken", body)
+    assert r.status_code == 422 and r.json()["error"] == "INVALID" and rows(night, "arm_taken") == []
+
+
+def test_only_a_key_with_the_word_may_report(night: World) -> None:
+    arming = arm_tonight(night)
+    for key in ("auto-arm", "console", "engine-alerts", "routine"):
+        r = take(night, arming, True, key_id=key)
+        assert r.status_code == 403 and r.json()["error"] == "KEY_SCOPE", (key, r.text)
+    assert take(night, arming, True, key_id="nobody").status_code == 401
+    body = {"schema": t.TAKE_SCHEMA, "ny_date": "2026-12-01", "arm_id": arming["audit"]["seq"], "taken": True,
+            "codes": []}  # fmt: skip
+    assert night.client.post("/ingest/arm_taken", json=body, headers=night.owner()).status_code == 401
+    assert rows(night, "arm_taken") == [] and outcome(night) == "pending"
+
+
+def test_a_report_about_no_automatic_arming_is_refused(night: World) -> None:
+    arming = arm_tonight(night)
+    seq = arming["audit"]["seq"]
+    (attempt,) = rows(night, "auto_attempt")
+    (grant,) = rows(night, "standing_grant")
+    for arm_id in (seq + 50, attempt.seq, grant.seq):
+        r = take(night, arm_id, True)
+        assert r.status_code == 422 and r.json()["error"] == "NO_SUCH_ARMING", r.text
+    other_day = take(night, arming, True, ny_date="2026-11-30")
+    assert other_day.status_code == 422 and other_day.json()["error"] == "NO_SUCH_ARMING"
+    assert rows(night, "arm_taken") == [] and outcome(night) == "pending"
+
+
+def test_a_report_about_the_owners_own_arming_is_refused(world: World) -> None:
+    w = t.setup(world)
+    at(w, NIGHT)
+    r = w.arm(account_ref=REF, env="paper")
+    assert r.status_code == 200, r.text
+    got = take(w, r.json()["audit"]["seq"], False, "AUTO_STALE")
+    assert got.status_code == 422 and got.json()["error"] == "NO_SUCH_ARMING"
+    assert served(w)["armed"] is True and rows(w, "arm_taken", "auto_withdrawn") == []
+
+
+# ---- the deadline --------------------------------------------------------------------------------------------------
+def test_until_the_deadline_an_unreported_arming_is_served_and_pending(night: World) -> None:
+    arming = arm_tonight(night)
+    at_ny(night, 9, 58, 59)
+    st = served(night)
+    assert st["armed"] is True and st["seq"] == arming["audit"]["seq"] and st["record"] == arming["record"]
+    assert auto(night)["night"] == tonight(night, attempted=True, armed=True)
+    assert outcome(night) == "pending" and withdrawn(night) == []
+
+
+def test_at_the_deadline_an_unreported_arming_is_withdrawn(night: World) -> None:
+    arming = arm_tonight(night)
+    at_ny(night, 9, 59, 0)
+    assert served(night) == {"account_ref": REF, "armed": False, "record": None, "seq": None}
+    assert auto(night)["night"] == tonight(night, attempted=True, judged=True)
+    assert outcome(night) == "did_not_arm"
+    (row,) = rows(night, "auto_withdrawn")
+    assert row.actor == "auto.standing" and row.account_ref == REF
+    assert payload(row) == {
+        "arm_seq": arming["audit"]["seq"],
+        "ny_date": "2026-12-01",
+        "codes": ["NOT_TAKEN_BY_DEADLINE"],
+        "withdrawn_at": "2026-12-01T14:59:00+00:00",
+    }
+    assert rows(night, "disarm") == []  # a withdrawal is a row of its own kind
+    night.clock.advance(30)
+    assert served(night)["armed"] is False and len(rows(night, "auto_withdrawn")) == 1  # written once
+    with night.state.session_factory() as s:
+        assert audit.verify(s) == []
+
+
+def test_a_take_one_second_before_the_deadline_keeps_the_arming(night: World) -> None:
+    arming = arm_tonight(night)
+    at_ny(night, 9, 58, 59)
+    assert take(night, arming, True).status_code == 200
+    at_ny(night, 9, 59, 0)
+    assert served(night)["armed"] is True and outcome(night) == "taken"
+    assert auto(night)["night"] == tonight(night, attempted=True, armed=True, taken=True, judged=True)
+    at_ny(night, 15, 59, 59)
+    assert served(night)["armed"] is True and withdrawn(night) == []
+
+
+def test_a_take_at_the_deadline_is_too_late(night: World) -> None:
+    arming = arm_tonight(night)
+    at_ny(night, 9, 59, 0)
+    r = take(night, arming, True)
+    assert r.status_code == 200 and r.json()["status"] == "stored"  # kept as history, and it changes nothing
+    assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
+    assert [p["codes"] for p in withdrawn(night)] == [["NOT_TAKEN_BY_DEADLINE"]]
+
+
+def test_a_late_take_never_brings_a_withdrawn_arming_back(night: World) -> None:
+    arming = arm_tonight(night)
+    at_ny(night, 9, 59, 30)
+    assert served(night)["armed"] is False
+    assert take(night, arming, True).status_code == 200
+    at_ny(night, 10, 15)
+    assert served(night) == {"account_ref": REF, "armed": False, "record": None, "seq": None}
+    assert outcome(night) == "did_not_arm" and len(withdrawn(night)) == 1
+
+
+def test_a_refused_take_withdraws_the_arming_at_once(night: World) -> None:
+    arming = arm_tonight(night)
+    night.clock.advance(20)
+    assert take(night, arming, False, "AUTO_STALE").status_code == 200
+    assert served(night) == {"account_ref": REF, "armed": False, "record": None, "seq": None}
+    assert outcome(night) == "did_not_arm"
+    assert auto(night)["night"] == tonight(night, attempted=True)  # before 09:59: not judged yet, and not armed
+    (w,) = withdrawn(night)
+    assert w["codes"] == ["TAKE_REFUSED"] and w["arm_seq"] == arming["audit"]["seq"]
+    assert w["withdrawn_at"] == "2026-12-01T14:48:20+00:00"
+    assert rows(night, "disarm") == []
+
+
+def test_a_take_after_a_refused_take_does_not_arm(night: World) -> None:
+    arming = arm_tonight(night)
+    assert take(night, arming, False, "KILL_IN_FORCE").status_code == 200
+    night.clock.advance(5)
+    assert take(night, arming, True).status_code == 200
+    assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
+    at_ny(night, 10, 0)
+    assert served(night)["armed"] is False and len(withdrawn(night)) == 1
+
+
+def test_a_refused_take_after_a_take_withdraws_the_arming(night: World) -> None:
+    arming = arm_tonight(night)
+    assert take(night, arming, True).status_code == 200
+    assert served(night)["armed"] is True and outcome(night) == "taken"
+    night.clock.advance(5)
+    assert take(night, arming, False, "AUTO_STALE").status_code == 200
+    assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
+    assert [p["codes"] for p in withdrawn(night)] == [["TAKE_REFUSED"]]
+
+
+def test_a_take_of_last_nights_arming_does_not_keep_tonights(night: World) -> None:
+    first = arm_tonight(night)
+    assert take(night, first, True).status_code == 200
+    at(night, NIGHT + dt.timedelta(days=1))
+    t.ready(night)
+    second = arm_tonight(night)
+    assert take(night, first, True, ny_date="2026-12-01", codes=["AGAIN"]).status_code == 200  # yesterday's, re-sent
+    assert take(night, first, True).status_code == 422  # yesterday's id under today's date
+    at_ny(night, 9, 59, 0)
+    assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
+    assert [p["arm_seq"] for p in withdrawn(night)] == [second["audit"]["seq"]]
+
+
+def test_the_deadline_is_new_yorks_in_summer_too(world: World) -> None:
+    w = t.night_at(world, dt.datetime(2026, 7, 7, 9, 48, tzinfo=ET))
+    arm_tonight(w)
+    at_ny(w, 9, 58, 59)
+    assert served(w)["armed"] is True
+    at_ny(w, 9, 59, 0)
+    assert served(w)["armed"] is False
+    assert withdrawn(w)[0]["withdrawn_at"] == "2026-07-07T13:59:00+00:00"
+
+
+def test_the_owners_own_arming_needs_no_take_report(world: World) -> None:
+    w = t.setup(world)
+    at(w, NIGHT)
+    assert w.arm(account_ref=REF, env="paper").status_code == 200
+    at_ny(w, 10, 30)
+    st = served(w)
+    assert st["armed"] is True and st["record"]["actor"] == "owner"
+    assert rows(w, "auto_withdrawn") == [] and outcome(w) == "did_not_arm"  # no automatic arming tonight
+
+
+def test_a_withdrawn_arming_reads_withdrawn_to_every_reader_of_the_armed_state(night: World) -> None:
+    arm_tonight(night)
+    with night.state.session_factory() as s:
+        assert control.arm_state(s, REF, NIGHT.replace(minute=58, second=59))["armed"] is True
+        late = control.arm_state(s, REF, NIGHT.replace(minute=59, second=0))  # no row written: the time alone decides
+        assert late == {"account_ref": REF, "armed": False, "record": None, "seq": None}
+    assert rows(night, "auto_withdrawn") == []
+
+
+def test_a_withdrawal_that_cannot_be_recorded_is_still_served(night: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    arm_tonight(night)
+    at_ny(night, 9, 59, 5)
+    real = audit.append
+
+    def broken(s: Any, **kw: Any) -> Any:
+        if kw["action"] == "auto_withdrawn":
+            raise audit.AuditError("x")
+        return real(s, **kw)
+
+    monkeypatch.setattr(audit, "append", broken)
+    assert served(night)["armed"] is False and outcome(night) == "did_not_arm" and withdrawn(night) == []
+    monkeypatch.setattr(audit, "append", real)
+    assert served(night)["armed"] is False and len(withdrawn(night)) == 1  # the next read records it
+
+
+def test_an_automatic_arming_the_owner_disarmed_is_recorded_as_not_taken(night: World) -> None:
+    arming = arm_tonight(night)
+    night.clock.advance(60)
+    assert night.control("disarm", {"account_ref": REF}).status_code == 200
+    at_ny(night, 9, 59, 1)
+    assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
+    assert [p["arm_seq"] for p in withdrawn(night)] == [arming["audit"]["seq"]]
+
+
+# ---- the owner and the grant after a night that did not arm --------------------------------------------------------
+def test_the_owner_arms_by_hand_after_a_withdrawal_and_the_grant_stands(night: World) -> None:
+    arm_tonight(night)
+    at_ny(night, 9, 59, 0)
+    assert served(night)["armed"] is False
+    r = night.arm(account_ref=REF, env="paper")
+    assert r.status_code == 200, r.text
+    assert served(night)["record"]["actor"] == "owner" and outcome(night) == "did_not_arm"
+    assert auto(night)["night"]["armed"] is False and auto(night)["granted"] is True
+    assert rows(night, "disarm") == []
+    at(night, NIGHT + dt.timedelta(days=1))
+    t.ready(night)
+    assert t.ask(night).status_code == 200  # the owner's arming of yesterday has ended, and the grant still stands
+
+
+def test_until_the_deadline_the_owners_arm_meets_the_automatic_one(night: World) -> None:
+    arm_tonight(night)
+    night.clock.advance(60)
+    r = night.arm(account_ref=REF, env="paper")
+    assert r.status_code == 422 and "ALREADY_ARMED" in r.json()["codes"]
+
+
+def test_a_take_report_does_not_stop_the_grant(night: World) -> None:
+    arming = arm_tonight(night)
+    assert take(night, arming, False, "AUTO_STALE").status_code == 200
+    assert auto(night)["granted"] is True
+    at(night, NIGHT + dt.timedelta(days=1))
+    t.ready(night)
+    assert t.ask(night).status_code == 200
+
+
+# ---- `auto` in /control/state --------------------------------------------------------------------------------------
+def test_state_without_a_grant(world: World) -> None:
+    w = t.setup(world)
+    at(w, NIGHT)
+    assert auto(w) == {"granted": False, "granted_at": None, "grant_figures_sha256": None, "night": tonight(w),
+                       "outcome": "pending"}  # fmt: skip
+    assert w.client.get("/control/state", headers=w.owner()).json()["auto"] == auto(w)
+
+
+def test_state_names_the_grant(night: World) -> None:
+    (g,) = rows(night, "standing_grant")
+    a = auto(night)
+    assert a["granted"] is True and a["grant_figures_sha256"] == payload(g)["record"]["figures_sha256"]
+    assert a["granted_at"] == payload(g)["record"]["ts"] == "2026-11-30T15:00:00+00:00"
+    assert a["night"] == tonight(night) and a["outcome"] == "pending"
+
+
+def test_a_new_standing_yes_while_one_stands_gets_a_new_granted_at(night: World) -> None:
+    before = auto(night)
+    night.clock.advance(120)
+    r = t.grant(night, max_positions=1)
+    assert r.status_code == 200, r.text
+    after = auto(night)
+    assert after["granted"] is True and after["granted_at"] == "2026-12-01T14:50:00+00:00" > before["granted_at"]
+    assert after["grant_figures_sha256"] == r.json()["record"]["figures_sha256"] != before["grant_figures_sha256"]
+    assert len(rows(night, "standing_grant")) == 2 and rows(night, "standing_revoke") == []
+
+
+@pytest.mark.parametrize("stop", ["revoke", "disarm", "kill"])
+def test_state_says_not_granted_once_the_yes_no_longer_stands(night: World, stop: str) -> None:
+    if stop == "revoke":
+        assert t.revoke(night).status_code == 200
+    elif stop == "disarm":
+        assert night.control("disarm", {"account_ref": REF}).status_code == 200
+    else:
+        assert night.control("kill", {"state": 1, "scope": "root"}).status_code == 200
+    a = auto(night)
+    assert (a["granted"], a["granted_at"], a["grant_figures_sha256"]) == (False, None, None)
+
+
+def test_state_on_a_live_api_never_says_granted(night: World) -> None:
+    lv = _on(night, "live", [REF])
+    a = lv.client.get("/control/state", headers=lv.owner()).json()["auto"]
+    assert (a["granted"], a["granted_at"], a["grant_figures_sha256"]) == (False, None, None)
+
+
+def test_state_of_a_refused_night(night: World) -> None:
+    assert t.ask(night, figures_sha256="0" * 64).status_code == 422
+    assert auto(night)["night"] == tonight(night, attempted=True, refused=True)
+    assert outcome(night) == "did_not_arm"
+    at_ny(night, 9, 59, 0)
+    assert auto(night)["night"] == tonight(night, attempted=True, refused=True, judged=True)
+    assert outcome(night) == "did_not_arm" and withdrawn(night) == []
+
+
+def test_state_of_a_night_nobody_asked(night: World) -> None:
+    at_ny(night, 9, 58, 59)
+    assert outcome(night) == "pending" and auto(night)["night"] == tonight(night)
+    at_ny(night, 9, 59, 0)
+    assert outcome(night) == "did_not_arm" and auto(night)["night"] == tonight(night, judged=True)
+
+
+def test_state_starts_each_new_york_day_afresh(night: World) -> None:
+    arming = arm_tonight(night)
+    assert take(night, arming, True).status_code == 200
+    at_ny(night, 16, 0, 0)
+    assert served(night)["armed"] is False and outcome(night) == "taken"  # the session is over; the night was taken
+    assert auto(night)["night"] == tonight(night, attempted=True, taken=True, judged=True)
+    at(night, dt.datetime(2026, 12, 2, 0, 0, 1, tzinfo=ET))
+    assert auto(night)["night"] == {"ny_date": "2026-12-02", "attempted": False, "refused": False, "armed": False,
+                                    "taken": False, "judged": False}  # fmt: skip
+    assert outcome(night) == "pending" and auto(night)["granted"] is True

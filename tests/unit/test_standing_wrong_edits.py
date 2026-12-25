@@ -103,6 +103,14 @@ def test_a_decision_that_comes_through_a_pipe_is_not_read(night: World) -> None:
     assert r.status_code == 422 and codes(r) == ["NO_DECISION"]
 
 
+@pytest.mark.parametrize(("over", "ok"), [(0, True), (1, False)])
+def test_a_decision_of_more_bytes_than_the_limit_is_not_read(night: World, over: int, ok: bool) -> None:
+    p = t.decision_path(night)
+    p.write_bytes(p.read_bytes().ljust(standing.DECISION_MAX_BYTES + over))  # the same document, then spaces
+    r = ask(night)
+    assert (r.status_code == 200) is ok and codes(r) == ([] if ok else ["NO_DECISION"])
+
+
 # ---- the yes --------------------------------------------------------------------------------------------------------
 def test_no_yes_stands_on_a_kill_folder_that_is_gone(night: World) -> None:
     shutil.rmtree(night.runtime.control_dir)

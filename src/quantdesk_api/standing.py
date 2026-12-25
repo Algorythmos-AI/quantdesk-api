@@ -21,9 +21,13 @@ auto_arm  one machine key scope, no owner. The request carries no limit: account
             3. under the audit chain's lock, its own state: no attempt yet tonight, no kill, not armed, a standing
                yes that still stands (no disarm, kill or kill clear after it, the kill folder unchanged since, the
                chain intact from it), whose figures are the request's and the decision's and within the ceilings.
+          The clock is read again once the lock is held: a request that waited out of its window, or whose decision
+          grew too old meanwhile, is refused as if it were asked then, and the arming is issued at that time. The
+          policy file is read again too: unless it still says what this process loaded, nothing is armed
+          (`SETTINGS_CHANGED`), and its new values count only after a restart.
           ONE attempt row is written with every reason found, or with none and the arm row beside it, in one
           transaction. An attempt, refused or not, is the night's only one: a second request, a replay or a lost
-          answer never arms again.
+          answer never arms again, and neither does a clock that went on and came back.
 
 arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scope word `arm_taken`): taken, or refused
           and why. It names the arming as it was served: the account, the day and the record's `issued_at`. A
@@ -80,7 +84,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, contracts, control, desk, suspended
-from quantdesk_api.config import ACCOUNT_REF_FIELD, read_regular
+from quantdesk_api.config import ACCOUNT_REF_FIELD, read_regular, same_on_disk
 from quantdesk_api.db import lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
@@ -100,6 +104,7 @@ LATEST_END_ET: Final = dt.time(16, 0)
 DECISION_SCHEMA: Final = "quantdesk-infra/arm-decision@1"
 DECISION_MAX_AGE: Final = dt.timedelta(minutes=15)
 DECISION_MAX_BYTES: Final = 256_000
+ATTEMPTS_BACK: Final = 30  # how many of the newest attempts are looked through for one of the night asked for
 DECISIONS_BACK: Final = 10  # how many of the newest decisions the state looks through for one that can be read
 ITEMS: Final = ("session_today", "previous_reconcile_ok", "no_reconcile_block", "no_latch", "no_kill", "no_off_file",
                 "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
@@ -275,6 +280,7 @@ class Decision:
     figures_sha256: str | None  # None: the file holds no hash
     close: dt.datetime | None  # the session close it names; None: it names no session the api can read
     half: bool
+    ts: dt.datetime | None  # when it was decided
 
 
 class _RepeatedKeyError(Exception):
@@ -348,6 +354,10 @@ def server_figures(folder: Path, now: dt.datetime) -> tuple[str | None, dt.datet
     return None
 
 
+def _fresh(ts: dt.datetime | None, now: dt.datetime) -> bool:
+    return ts is not None and dt.timedelta(0) <= now - ts <= DECISION_MAX_AGE
+
+
 def read_decision(folder: Path, day: dt.date, now: dt.datetime, ref: str) -> tuple[Decision | None, list[str]]:
     """Tonight's decision and every reason it does not allow an arming of `ref` (empty: it does). The file is found by
     `day`, the api's own New York date, never by anything a request says."""
@@ -361,7 +371,7 @@ def read_decision(folder: Path, day: dt.date, now: dt.datetime, ref: str) -> tup
     if doc.get("account_ref") != ref:  # absent, not a string, or another account's
         codes.append("DECISION_ACCOUNT_DIFFERS")
     ts = _instant(doc.get("ts"))
-    if ts is None or not dt.timedelta(0) <= now - ts <= DECISION_MAX_AGE:
+    if not _fresh(ts, now):
         codes.append("DECISION_STALE")
     items = doc.get("items")
     green = (
@@ -384,7 +394,7 @@ def read_decision(folder: Path, day: dt.date, now: dt.datetime, ref: str) -> tup
     figures = sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None
     if figures is None:
         codes.append("DECISION_FIGURES_DIFFER")
-    return Decision(hashlib.sha256(raw).hexdigest(), figures, close, kind == "half"), codes
+    return Decision(hashlib.sha256(raw).hexdigest(), figures, close, kind == "half", ts), codes
 
 
 def session_today(state: AppState, day: dt.date) -> tuple[dt.datetime | None, bool, list[str]]:
@@ -441,8 +451,11 @@ def _figures(limits: GrantRequest) -> dict[str, Any]:
 def figures_match(state: AppState, limits: GrantRequest, sha: str, server: str | None) -> bool | None:
     """Whether the figures of a standing yes are the ones the server holds: `server`, the hash the host wrote in its
     newest readable decision, is the yes's own, and the policy file still allows the figures. False when either is not
-    so, or when the stored figures no longer give the stored hash; None when the hash of the yes or the host's word is
+    so, when the policy file is no longer the one this process loaded (an arming would be refused, `SETTINGS_CHANGED`),
+    or when the stored figures no longer give the stored hash; None when the hash of the yes or the host's word is
     missing or cannot be read."""
+    if not same_on_disk(state.runtime.config_path, state.config):
+        return False
     if not _SHA.fullmatch(sha):
         return None
     if figures_hash(_figures(limits)) != sha or control.limit_codes(state.config, limits):
@@ -472,15 +485,34 @@ def _turned_away(
     return ApiError(status, "ALREADY_ATTEMPTED" if status == 409 else "ARM_REFUSED", *codes)
 
 
+def _attempts(s: Session, ref: str) -> list[tuple[AuditRow, dt.date | None]]:
+    """The newest attempts, newest first, each with its night; None for a row that cannot be read."""
+    q = select(AuditRow).where(AuditRow.account_ref == ref, AuditRow.action == "auto_attempt")
+    out: list[tuple[AuditRow, dt.date | None]] = []
+    for row in s.execute(q.order_by(AuditRow.seq.desc()).limit(ATTEMPTS_BACK)).scalars():
+        try:
+            out.append((row, dt.date.fromisoformat(json.loads(row.payload)["ny_date"])))
+        except (ValueError, KeyError, TypeError):
+            out.append((row, None))
+    return out
+
+
 def attempt_of(s: Session, ref: str, day: dt.date) -> AuditRow | None:
-    """The night's attempt row. A newest attempt that cannot be read counts as tonight's: nothing arms past it."""
-    row = newest(s, ref, "auto_attempt")
-    if row is None:
-        return None
-    try:
-        return row if json.loads(row.payload)["ny_date"] == day.isoformat() else None
-    except (ValueError, KeyError, TypeError):
-        return row
+    """The night's attempt row. A newest attempt that cannot be read counts as tonight's."""
+    tried = _attempts(s, ref)
+    if tried and tried[0][1] is None:
+        return tried[0][0]
+    return next((row for row, night in tried if night == day), None)
+
+
+def _night_is_used(s: Session, ref: str, day: dt.date) -> bool:
+    """An attempt was made for `day`, or the newest one is for a later day: a clock that went on and came back opens no
+    night again. A newest attempt that cannot be read counts as `day`'s: nothing arms past it."""
+    tried = _attempts(s, ref)
+    if not tried:
+        return False
+    last = tried[0][1]
+    return last is None or last > day or any(night == day for _, night in tried)
 
 
 # ---- after the arming: the withdrawal's record, and what the night came to ----------------------------------------
@@ -574,17 +606,21 @@ def state_of(state: AppState, s: Session) -> dict[str, Any]:
     return {**control.control_state(state, s), "auto": auto_state(state, s, now)}
 
 
+def _in_window(now: dt.datetime, req: AutoArmRequest) -> bool:
+    ny = now.astimezone(ET)
+    return WINDOW_FROM_ET <= ny.time() <= WINDOW_UNTIL_ET and req.ny_date == ny.date()
+
+
 def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> dict[str, Any]:
     now, cfg, ref = state.now(), state.config, req.account_ref
-    ny = now.astimezone(ET)
-    day = ny.date()
+    day = now.astimezone(ET).date()
     known = ref in cfg.account_refs
     early: list[str] = []
     if not known:
         early.append("UNKNOWN_ACCOUNT_REF")
     if not control.auto_env(cfg):
         early.append("AUTO_NOT_PAPER")
-    if not WINDOW_FROM_ET <= ny.time() <= WINDOW_UNTIL_ET or req.ny_date != day:
+    if not _in_window(now, req):
         early.append("AUTO_WINDOW")
     if early:  # not this account's night, not the paper account, or not the window: nothing is read, nothing is used
         raise _turned_away(s, now, key_id, ref if known else None, early)
@@ -601,7 +637,14 @@ def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> d
             session_end = close
 
     lock(s, "audit")  # before the first read of the api's own state: a second request waits here, then sees the first
-    if attempt_of(s, ref, day) is not None:
+    now = state.now()  # the wait may have been long: from here on the request is judged, and issued, by this time
+    if not _in_window(now, req):
+        raise _turned_away(s, now, key_id, ref, ["AUTO_WINDOW"])
+    if seen is not None and not _fresh(seen.ts, now):
+        codes.append("DECISION_STALE")
+    if not same_on_disk(state.runtime.config_path, cfg):
+        codes.append("SETTINGS_CHANGED")
+    if _night_is_used(s, ref, day):
         raise _turned_away(s, now, key_id, ref, ["ALREADY_ATTEMPTED"], 409)
     try:
         record_withdrawals(state, s, now)  # last night's, if nobody read the state since: before tonight's rows

@@ -34,6 +34,7 @@ ACCOUNT_REF_FIELD: Final = (
 )
 SERVICE_RE: Final = re.compile(r"[a-z][a-z0-9-]{1,39}")
 ACTOR_RE: Final = re.compile(r"[a-z][a-z0-9_.-]{1,31}")
+CONFIG_MAX_BYTES: Final = 1_000_000
 SECRET_INGEST_KEYS: Final = "qd_ingest_keys"  # noqa: S105 — a file name, not a value
 SECRET_TOTP: Final = "qd_totp_secret"  # noqa: S105 — a file name, not a value
 SECRET_TELEGRAM_TOKEN: Final = "qd_telegram_bot_token"  # noqa: S105 — a file name, not a value
@@ -155,6 +156,16 @@ def load_config(path: Path) -> ApiConfig:
         raise StartupError("CONFIG_UNREADABLE") from e
     except ValidationError as e:
         raise StartupError("CONFIG_INVALID") from e
+
+
+def same_on_disk(path: Path, loaded: ApiConfig) -> bool:
+    """The policy file still says what this process loaded. Unreadable, invalid or different is no; its new values are
+    never taken without a restart."""
+    raw = read_regular(path, CONFIG_MAX_BYTES)
+    try:
+        return raw is not None and ApiConfig.model_validate_json(raw) == loaded
+    except ValueError:  # pydantic's ValidationError is one
+        return False
 
 
 @dataclass(frozen=True)

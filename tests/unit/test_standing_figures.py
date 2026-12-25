@@ -65,11 +65,13 @@ def utc(ts: str) -> str:
 
 
 def policy(w: World, **over: Any) -> None:
-    """The owner's policy file as a new process would read it: other ceilings or engines."""
+    """The owner's policy file and the process that loaded it: other ceilings or engines."""
     cfg = w.state.config
     ceilings = {k: v for k, v in over.items() if k != "engines"}
     changed = {"ceilings": cfg.ceilings.model_copy(update=ceilings), "engines": over.get("engines", cfg.engines)}
-    object.__setattr__(w.state, "config", cfg.model_copy(update=changed))
+    new = cfg.model_copy(update=changed)
+    w.runtime.config_path.write_text(new.model_dump_json())
+    object.__setattr__(w.state, "config", new)
 
 
 def test_nothing_is_said_when_nothing_is_granted(world: World) -> None:

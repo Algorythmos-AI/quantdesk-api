@@ -197,6 +197,7 @@ class Runtime:
             readiness_path=Path(environ.get("QD_API_READINESS", "/data/config/readiness.json")),
             calendar_url=environ.get("QD_API_CALENDAR_URL", "http://market-data:8081/calendar"),
             decisions_dir=Path(environ.get("QD_API_ARM_DECISIONS", "/auto-arm/decisions")),
+            quiet_hours=environ.get("QD_QUIET_HOURS"),
         )
 
 

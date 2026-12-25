@@ -22,7 +22,7 @@ from quantdesk_core.hc import HealthChecks
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
-from quantdesk_api import alerts_relay, audit, contracts, jobs, logs, migrate, page_lost
+from quantdesk_api import alerts_relay, audit, contracts, jobs, logs, migrate, page_lost, quiet
 from quantdesk_api.alerts_flush import AlertsFlush
 from quantdesk_api.app import create_app
 from quantdesk_api.config import SECRET_HC, Runtime, StartupError, database_url, load_config
@@ -50,8 +50,12 @@ def _pagers(runtime: Runtime) -> tuple[Alerts | None, HealthChecks | None]:
     """The anchor and digest jobs' pager, under their own role (`jobs.ROLE`, core 0.3.1 `owner`), and dead-man."""
     alerts = hc = None
     try:
-        alerts = Alerts.from_secrets(
-            runtime.data_dir / "alerts", runtime.secrets_dir, proxy=runtime.proxy_url, owner=jobs.ROLE
+        alerts = quiet.on(
+            Alerts.from_secrets(
+                runtime.data_dir / "alerts", runtime.secrets_dir, proxy=runtime.proxy_url, owner=jobs.ROLE
+            ),
+            runtime.quiet_hours,
+            utcnow,
         )
     except ConfigError:
         logs.log_event("job", outcome="no_pager")

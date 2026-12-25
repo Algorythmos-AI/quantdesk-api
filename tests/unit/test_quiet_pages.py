@@ -320,6 +320,22 @@ def test_a_fault_in_the_rule_is_core_s_own_page_once(desk: Desk, monkeypatch: py
     assert desk.sounds() == LOUD
 
 
+def test_a_fault_of_ours_in_the_request_itself_is_core_s_own_page(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+    alerts = desk.job_alerts()
+    client: Any = alerts.channels[0].client  # type: ignore[attr-defined]
+    real, tries = client.post, [0]
+
+    def once(*a: Any, **k: Any) -> Any:
+        tries[0] += 1
+        if tries[0] == 1:
+            raise TypeError("a client that takes other arguments")
+        return real(*a, **k)
+
+    monkeypatch.setattr(client, "post", once)
+    assert alerts.fire("k", "Engine", "protect failed", 5)
+    assert desk.sounds() == {"pushover": "2", "telegram": True} and tries == [2]
+
+
 @pytest.mark.parametrize("change", ["quiet form", "post", "a channel we do not know"])
 def test_a_core_the_rule_does_not_fit_is_left_as_it_was_on_every_channel(
     desk: Desk, monkeypatch: pytest.MonkeyPatch, change: str

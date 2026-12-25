@@ -306,6 +306,25 @@ site without it brings back core 0.3.0's rule (claim every marker at 60 s) for t
   deadline. Either way the job logs `page_lost` and exits 1, so the host's `OnFailure` pages, the digest's existing
   rule for a lost page. A job never claims a relayed page's marker inside the grace.
 
+### Quiet hours (`QD_QUIET_HOURS`)
+
+In the owner's quiet hours no page of the api makes a sound: not its own (jobs, digest), not the engines' it relays, not
+core's notice that a channel did not take a page. A page may ring at night only for an open trade that cannot be protected or
+closed, and the order service raises those itself, on its own channels.
+
+- **The setting** is `HH:MM-HH:MM Area/City`, exactly: the start (in), the end (out) and an IANA time zone, for example
+  `22:00-07:00 Europe/Berlin`; the wall clock of that zone counts, over both daylight-saving changes. It has no default.
+  Missing, malformed, equal times or an unknown zone: every page is core's own request, byte for byte. It is the order
+  service's setting in the same form, and both the `api` and the `job` service need it. It is read at the start.
+- **Without sound** is Pushover priority -1, nothing repeated, and Telegram's `disable_notification`. The page still says
+  `URGENT` or `ALERT`; on Telegram after core's word for a silent message: `QuantDesk INFO: URGENT, sent without sound: ...`.
+- **Nothing else changes**: priority, latches, spool, the 60 s marker, a lost page and the answer to the engine (`PAGE_LOST`).
+  The hours are asked when a page is sent: one spooled in the night and sent in the morning goes as core sends it.
+- The log says `quiet_hours` with a `state` when a pager is built: `on`, `unset`, `unreadable`, or `not_set` (core's channels
+  could not take the rule: every page rings). Never the hours or the zone.
+- The desk watch below is not a page of the api: its checks reach the phone through healthchecks.io's own integrations, and
+  this setting does not touch them.
+
 ## Desk watch (dead-man checks)
 
 `serve` starts one watcher in its own thread (never on the event loop: core's `HealthChecks` is synchronous and the
@@ -359,7 +378,7 @@ then answers 503 with `EFFECT_APPLIED`, the kill file having been written; the a
 
 ## Configuration
 
-Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_API_ARM_DECISIONS`, `QD_PROXY_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
+Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_API_ARM_DECISIONS`, `QD_PROXY_URL`, `QD_QUIET_HOURS`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
 `QD_DB_USER`); **secrets only from files in `/run/secrets/`**:
 
 | File | What |

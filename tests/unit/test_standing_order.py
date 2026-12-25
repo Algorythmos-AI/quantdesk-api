@@ -1116,7 +1116,7 @@ def test_in_the_queue_a_request_behind_a_written_kill_is_refused_at_its_first_lo
 
 
 # ---- a clear that he sent before a stop, and that is held up until after it ------------------------------------------
-CLEARS = {"clear": {"reason_code": "DONE"}, "lower": {"reason_code": "DONE", "lower_to": 1}}
+CLEARS: dict[str, dict[str, Any]] = {"clear": {"reason_code": "DONE"}, "lower": {"reason_code": "DONE", "lower_to": 1}}
 both_clears = pytest.mark.parametrize("kind", CLEARS)
 
 
@@ -1160,7 +1160,7 @@ class Held:
 
 def after_the_commit(w: World, send: Callable[[World], Any], meanwhile: Callable[[World], None]) -> Any:
     """`send`'s clear has spent its code, and `meanwhile` is done and answered before the kill file is touched."""
-    real = audit.append
+    real, commit = audit.append, Session.commit
     step: list[str] = []
 
     def noted(s: Session, **k: Any) -> Any:
@@ -1168,18 +1168,16 @@ def after_the_commit(w: World, send: Callable[[World], Any], meanwhile: Callable
             step.append("used")
         return real(s, **k)
 
-    def committed(_s: Session) -> None:
+    def committed(s: Session) -> None:
+        commit(s)
         if step == ["used"]:
             step.append("stopped")
             meanwhile(w)
 
-    event.listen(Session, "after_commit", committed)
-    try:
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(audit, "append", noted)
-            r = send(w)
-    finally:
-        event.remove(Session, "after_commit", committed)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(audit, "append", noted)
+        mp.setattr(Session, "commit", committed)
+        r = send(w)
     assert step == ["used", "stopped"]
     return r
 
@@ -1278,6 +1276,15 @@ def test_a_clear_is_refused_when_the_folders_time_could_never_be_read(
     assert r.status_code == 422 and codes(r) == [SINCE] and kill_files(night) == before
 
 
+def test_with_the_kill_folder_gone_nothing_is_cleared_and_a_new_kill_opens_the_way(night: World) -> None:
+    under_a_kill(night)
+    folder = night.runtime.control_dir
+    folder.rename(folder.with_name("away"))
+    assert codes(clear(night, "clear")) == [SINCE] and not folder.exists()
+    older(3)(night)
+    assert clear(night, "clear").status_code == 200 and kill_files(night) == {}
+
+
 @both_clears
 @pytest.mark.parametrize("lost", [no_row, audit_error])
 def test_a_refusal_after_the_code_was_spent_is_said_also_when_it_takes_no_row(
@@ -1294,7 +1301,7 @@ def test_a_refusal_after_the_code_was_spent_is_said_also_when_it_takes_no_row(
         r = after_the_commit(night, lambda w: clear(w, kind), stop)
     assert r.status_code == 422 and codes(r) == [SINCE], r.text
     assert json.loads(kill_files(night)["ROOT"])["state"] == 3 and len(rows(night, "kill_clear_refused")) == before
-    assert "kill_clear_not_recorded" in caplog.text
+    assert "kill_clear_not_recorded" in str([vars(r) for r in caplog.records])
 
 
 @both_clears
@@ -1308,7 +1315,7 @@ def test_a_clear_that_cannot_have_the_folders_lock_leaves_the_kill_and_says_so(
         r = clear(night, kind)
     assert r.status_code == 500 and r.json()["error"] == "KILL_CLEAR_FAILED", r.text
     assert kill_files(night) == before and rows(night, "kill_clear") == [] and len(rows(night, "step_up_used")) == 1
-    assert "kill_clear_failed" in caplog.text
+    assert "kill_clear_failed" in str([vars(r) for r in caplog.records])
     night.clock.advance(31)
     assert clear(night, kind).status_code == 200
 

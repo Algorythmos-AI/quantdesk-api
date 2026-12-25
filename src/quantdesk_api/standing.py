@@ -97,7 +97,7 @@ from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditRow
 from quantdesk_api.security import Owner
-from quantdesk_api.standing_yes import FOLDER_TIME, folder_time, given, newest, standing_grant, stop_after
+from quantdesk_api.standing_yes import FOLDER_TIME, given, newest, standing_grant, stop_after
 from quantdesk_api.state import AppState
 
 ACTOR: Final = control.AUTO_ACTOR
@@ -180,36 +180,15 @@ def _refuse(s: Session, now: dt.datetime, owner: Owner, codes: list[str], ref: s
     return ApiError(422, "GRANT_REFUSED", *codes)
 
 
-def _record(
-    s: Session, now: dt.datetime, owner: Owner, action: str, rec: dict[str, Any], counter: int, beside: dict[str, Any]
-) -> dict[str, Any]:
-    """The code is consumed and the row written in ONE transaction: a failure leaves neither. `beside` is what the row
-    holds next to the record: for the api's own use, not part of what the owner said."""
-    ref = str(rec["account_ref"])
-    if not control._consume_step_up(s, counter, now):
-        s.rollback()
-        raise control._refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, ref)
-    try:
-        payload = {"record": rec, "via": "access", **beside}
-        row = audit.append(s, now=now, actor=owner.actor, action=action, payload=payload, account_ref=ref)
-        s.commit()
-    except audit.AuditError as e:
-        s.rollback()
-        log_event("control", outcome=f"{action}_not_recorded", level=logging.ERROR)
-        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
-    log_event("control", outcome=action, audit_seq=row.seq)
-    return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}}
-
-
 def grant(state: AppState, s: Session, owner: Owner, req: GrantRequest, code: str | None) -> dict[str, Any]:
+    first = control.first_look(state, s)  # before the kill files: a kill set and cleared from here on changes its time
     now = state.now()
     counter = control._verify_step_up(state, s, owner, code, req.account_ref, now)
     cfg = state.config
     codes = control.limit_codes(cfg, req)
     if not control.auto_env(cfg):
         codes.append("AUTO_NOT_PAPER")
-    folder = folder_time(state)  # before the kill files: a kill set and cleared after this read leaves another time
-    if folder is None or control.any_kill(state):  # a folder that cannot be read is a kill
+    if first.folder is None or control.any_kill(state):  # a folder that cannot be read is a kill
         codes.append("KILL_IN_FORCE")
     figures = {k: v for k, v in req.model_dump(mode="json").items() if k in FIGURES}
     if not codes:  # figures that could never arm (core's own rules) are refused now, not on some later night
@@ -231,7 +210,27 @@ def grant(state: AppState, s: Session, owner: Owner, req: GrantRequest, code: st
         "actor": owner.actor,
         "ts": to_utc_iso(now),
     }
-    return _record(s, now, owner, "standing_grant", rec, counter, {FOLDER_TIME: folder})
+    # The code is consumed and the row written in ONE transaction: a failure leaves neither.
+    if not control._consume_step_up(s, counter, now):
+        s.rollback()
+        raise control._refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, req.account_ref)
+    lock(s, "audit")  # then look again: he may have stopped or revoked since the first look
+    if control.stopped_since(state, s, req.account_ref, first, "standing_revoke"):
+        s.rollback()  # the code is not spent
+        raise _refuse(s, now, owner, [control.STOPPED_SINCE], req.account_ref)
+    try:
+        # the folder's time is for the api's own use beside the record, not part of what the owner said
+        payload = {"record": rec, "via": "access", FOLDER_TIME: first.folder}
+        row = audit.append(
+            s, now=now, actor=owner.actor, action="standing_grant", payload=payload, account_ref=req.account_ref
+        )
+        s.commit()
+    except audit.AuditError as e:
+        s.rollback()
+        log_event("control", outcome="standing_grant_not_recorded", level=logging.ERROR)
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    log_event("control", outcome="standing_grant", audit_seq=row.seq)
+    return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}}
 
 
 def _granted_refs(s: Session) -> list[str]:
@@ -280,8 +279,8 @@ def revoke(state: AppState, s: Session, owner: Owner, req: RevokeRequest) -> dic
 
 def kill(state: AppState, s: Session, owner: Owner, req: control.KillRequest) -> dict[str, Any]:
     """The owner's kill (`control.kill`). When its file could not be written he pressed Stop all the same, and nothing may
-    go on because a disk is full: whatever is armed is disarmed in the same request, as his Disarm would, and that ends
-    the standing yes too. The answer is still the kill's failure, with which kill is in force and what became of the
+    go on because a disk is full: the api disarms in the same request, as his Disarm would, and that ends the standing yes
+    too. The answer is still the kill's failure, with which kill is in force and what became of the
     yes and of the arming."""
     try:
         return control.kill(state, s, owner, req)
@@ -293,20 +292,25 @@ def kill(state: AppState, s: Session, owner: Owner, req: control.KillRequest) ->
         raise ApiError(e.status, e.code, e.code, control.kill_there(state, req.engine), *codes, errors=said) from e
 
 
+def _accounts(state: AppState, s: Session) -> list[str]:
+    """The api's own accounts, and every one with a standing yes that no revoke has ended."""
+    return sorted({*state.config.account_refs, *_granted_refs(s)})
+
+
 def _disarm_instead(state: AppState, s: Session, owner: Owner) -> list[str]:
-    """One `disarm` row for each account with an arming in force or a standing yes, all or none, and the codes that say
-    what became of them. Both are read from the state afterwards and never concluded from the row; what cannot be read
-    has not ended. Nothing is said of a yes or an arming that was not there. Never raises."""
+    """One `disarm` row for each of the api's own accounts, also with nothing armed (an arm or a yes still on its way is
+    refused behind it, `control.stopped_since`), and for any other with a standing yes or an arming in force: all or none.
+    Returns the codes that say what became of the yes and of the arming, read from the state afterwards and never
+    concluded from the row. Never raises."""
     yes: list[str] | None = None
     arming: list[str] | None = None
-    refs = list(state.config.account_refs)
     try:
         lock(s, "audit")  # before the first read: an arming made at the same moment is ended here, or refused after
         now = state.now()
-        refs = sorted({*refs, *_granted_refs(s)})
+        refs = _accounts(state, s)
         yes = [ref for ref in refs if given(s, ref) is not None]
         arming = [ref for ref in refs if control.in_force_by_the_rows(s, ref, now)]
-        for ref in sorted({*yes, *arming}):
+        for ref in sorted({*state.config.account_refs, *yes, *arming}):
             control.disarm_row(s, owner, ref, now, control.KILL_NOT_WRITTEN)
         s.commit()
     except Exception:  # noqa: BLE001 — the kill has failed already: whatever it is, the answer must say what still stands
@@ -315,22 +319,43 @@ def _disarm_instead(state: AppState, s: Session, owner: Owner) -> list[str]:
         log_event("control", outcome="not_disarmed_after_failed_kill", level=logging.CRITICAL)
     after = state.now()
     return [
-        *_became(s, "STANDING_YES", yes, lambda: any(not standing_grant(state, s, ref)[1] for ref in refs)),
-        *_became(s, "ARMING", arming, lambda: any(control.arm_state(state, s, ref, after)["armed"] for ref in refs)),
-    ]
+        *_became(
+            state, s, "STANDING_YES", yes,
+            lambda ref: given(s, ref) is not None,
+            lambda ref: not standing_grant(state, s, ref)[1],
+        ),
+        *_became(
+            state, s, "ARMING", arming,
+            lambda ref: control.in_force_by_the_rows(s, ref, after),
+            lambda ref: bool(control.arm_state(state, s, ref, after)["armed"]),
+        ),
+    ]  # fmt: skip
 
 
-def _became(s: Session, what: str, was: list[str] | None, stands: Callable[[], bool]) -> list[str]:
-    """`was`: the accounts that had one; None when that could not be read."""
+def _became(
+    state: AppState,
+    s: Session,
+    what: str,
+    was: list[str] | None,
+    by_the_rows: Callable[[str], bool],
+    stands: Callable[[str], bool],
+) -> list[str]:
+    """What became of the yes, or of the arming, in one code. `was`: the accounts that had one, None when that could not
+    be read; silent only when it is known that there was none. While no row has ended it, a kill folder that cannot be
+    read ends nothing: it only hides what is automatic until it can be read again."""
     if was == []:
         return []
     try:
-        left = stands()
+        refs = _accounts(state, s)
+        there = [ref for ref in refs if by_the_rows(ref)]
+        left = any(stands(ref) for ref in refs) or (bool(there) and control.kill_folder_unreadable(state))
     except Exception:  # noqa: BLE001 — not read is not ended
         with contextlib.suppress(SQLAlchemyError):
             s.rollback()
         return [f"{what}_NOT_ENDED"]
-    return [f"{what}_NOT_ENDED"] if left else [f"{what}_ENDED"] if was else []
+    if left:
+        return [f"{what}_NOT_ENDED"]
+    return [f"{what}_ENDED"] if was or there else []
 
 
 # ---- the night's decision, read by the api itself ------------------------------------------------------------------

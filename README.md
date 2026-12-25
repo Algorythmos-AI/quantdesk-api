@@ -50,7 +50,8 @@ owner-write route refuses any request that carries a machine-key header, before 
 
 **Arming** also needs `x-qd-step-up`: a 6-digit TOTP code from the secret `qd_totp_secret`, good once (and never an older
 step after a newer one), five failures in ten minutes lock it. The code and the arm record are written in one transaction, and
-arming is refused when the audit row cannot be written. `issued_at` and `actor` are set by the server. Kill and disarm are the
+arming is refused when the audit row cannot be written. `issued_at` and `actor` are set by the server. An arm
+that a stop overtook is refused with `STOP_SINCE_REQUEST` (see "Automatic paper arming"). Kill and disarm are the
 emergency exits and need the Access identity only; a kill takes effect even if the audit chain is down (it is then spooled to
 `/data/control-fallback.jsonl` and logged).
 
@@ -138,16 +139,24 @@ started again as another, also when the account has the same label.
    folder after it: the row keeps the folder's time of last change beside the record (`control_mtime_ns`), and a yes stands only
    while the folder's time is exactly that one and not later than the yes. A row without it does not stand.
    **A kill that cannot be written** (`500 KILL_WRITE_FAILED`: the disk is full, say) stops the desk all the same. In the same
-   request the api writes the owner's own disarm, one `disarm` row with `cause` beside the record, for each account with an arming
-   in force, automatic or his own, its take noted or not, or with a standing yes; a disarm ends both. The answer stays the
-   failure, whatever the kill's scope, and `codes` goes on with what is true after it, read again and not concluded:
+   request the api writes the owner's own disarm, one `disarm` row with `cause` beside the record, for its account, armed or not,
+   and for any other that still has a standing yes. It ends the yes and an arming in force, automatic or his own, its take noted
+   or not, and an arm or a yes still on its way is refused behind it (see "A stop overtakes"). The answer stays the failure, whatever the kill's scope, and `codes` goes on with what is true after it, read again and not concluded:
    - the kill in force for what he tried to stop, the whole desk or the engine he named: `KILL_1_IN_FORCE`, `KILL_2_IN_FORCE`,
      `KILL_3_IN_FORCE`, `NO_KILL_IN_FORCE` or `KILL_UNREADABLE` (counts as state 1). An older, lower kill may still be there; and
      when only the last sync of the folder failed, the new one is in place, though it may not outlive a power cut. A kill of one
      engine is not one of the desk: it is not named when he tried to stop the desk;
-   - `STANDING_YES_ENDED` or `STANDING_YES_NOT_ENDED`, and `ARMING_ENDED` or `ARMING_NOT_ENDED`, each only when there was one.
-     `NOT_ENDED` also means that it could not be read. `errors` then says that Disarm ends it, once accepted. When no row could be
-     written, a change of the kill folder may have ended what is automatic; his own arming goes on until a disarm.
+   - `STANDING_YES_ENDED` or `STANDING_YES_NOT_ENDED`, and `ARMING_ENDED` or `ARMING_NOT_ENDED`, each left out only when it is
+     known that there was none. `NOT_ENDED` also means that it could not be read. `errors` then says that Disarm ends it, once
+     accepted. When no row could be written, a change of the kill folder may have ended what is automatic; his own arming goes on
+     until a disarm. A folder that cannot be read ends nothing, it only hides what is automatic until it can be read again: with no
+     row that is `NOT_ENDED` too.
+
+   **A stop overtakes.** An arm or a standing yes that he sent before a stop and that was held up does not go into force after it.
+   `arm` and `standing_grant` look at the audit chain and the kill folder first of all, and again once they hold the audit
+   chain's lock. When a `disarm` of the account, a `kill` or a `kill_clear` came in between (for a yes also a `standing_revoke`),
+   when the kill folder has changed or cannot be read, or when a kill is there, the answer is `422` with `STOP_SINCE_REQUEST`, the
+   refusal is an audit row, and the step-up code is not spent. Ask again only if it is still wanted.
 2. **The one request a night.** `POST /control/auto_arm` `{account_ref, ny_date, figures_sha256}` from a machine key whose scope
    is `{"control": ["auto_arm"], "read": ["control"]}` and nothing else. Outside 09:48 to 09:55 New York, for another day or
    account, it is refused (`AUTO_WINDOW`, `UNKNOWN_ACCOUNT_REF`; audit row `auto_refused`) and the night stays open. Inside, the
@@ -261,6 +270,12 @@ running api does not know is refused whole, so add them to `scopes.json` only on
 - **A read in the very second after 09:59.** A take that came in time but is still being written down is not seen by it: such a read
   may say `did_not_arm` once, and the next one says `taken`.
 - **A revoke after a noted take** ends later nights only. To end tonight's, disarm.
+- **A failed kill waits for the audit lock.** When the kill file cannot be written, the disarm that takes its place waits for the
+  audit chain's lock as long as another request holds it, with no limit: giving up would leave the desk armed. The console stops
+  waiting after 15 s and says "Not confirmed". Then look at the state, and press Disarm.
+- **A request held up before its first look.** An arm or a yes that is held up on its way to the api, or that waits there for a
+  free thread or database connection, has not looked yet. A stop that is answered meanwhile is then an earlier one for it. The step-up
+  code sets the limit: it is good for at most 60 s from when it first shows.
 - **The audit lock.** `auto_arm` checks the chain from the standing yes on while it holds the audit chain's lock, so every
   other writer of an audit row waits that long: about 1 s at 27,000 rows, and longer as the rows after the yes grow in number.
   A new yes starts the count again.

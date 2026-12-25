@@ -64,6 +64,16 @@ def kill_row_after(s: Session, arm: AuditRow) -> bool:
     return s.execute(q).first() is not None
 
 
+def stop_row_since(s: Session, seq: int, ref: str, *also: str) -> bool:
+    """A stop of `ref` or of the whole desk came after the row `seq`, or one of the actions in `also`."""
+    q = select(AuditRow.seq).where(
+        AuditRow.seq > seq,
+        AuditRow.action.in_((*STOPS, *also)),
+        (AuditRow.account_ref == ref) | AuditRow.account_ref.is_(None),
+    )
+    return s.execute(q.limit(1)).first() is not None
+
+
 def given(s: Session, ref: str) -> AuditRow | None:
     """The standing yes for `ref` that no row has ended: neither a revoke nor a stop. Whether it counts is
     `standing_grant`, which looks at the kill folder too."""

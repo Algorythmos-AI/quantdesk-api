@@ -31,7 +31,7 @@ import json
 import logging
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, NamedTuple
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from quantdesk_core.clock import ET, to_utc_iso
@@ -58,6 +58,7 @@ LOCKOUT_FAILS: Final = 5
 LOCKOUT_WINDOW: Final = dt.timedelta(minutes=10)
 FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
+STOPPED_SINCE: Final = "STOP_SINCE_REQUEST"  # an arm or a standing yes that a stop overtook
 KILL_NOT_WRITTEN: Final = (
     "KILL_WRITE_FAILED"  # core says so also when the file is in place and only the last sync failed
 )
@@ -261,6 +262,27 @@ def _issued_by(row: AuditRow, now: dt.datetime) -> bool:
         return False
 
 
+class Look(NamedTuple):
+    """Where the audit chain and the kill folder stood when a request of the owner's was first looked at."""
+
+    seq: int
+    folder: int | None
+
+
+def first_look(state: AppState, s: Session) -> Look:
+    return Look(audit.head(s)[0], standing_yes.folder_time(state))
+
+
+def stopped_since(state: AppState, s: Session, ref: str, first: Look, *also: str) -> bool:
+    """He, or a service, stopped after `first`: a disarm, kill or kill clear has its row (or one of the actions in
+    `also`), the kill folder is not as it was, or a kill is there. Asked under the audit chain's lock, so that what he
+    sent before a stop and what was held up until after it never goes into force behind it."""
+    if standing_yes.stop_row_since(s, first.seq, ref, *also):
+        return True
+    folder = standing_yes.folder_time(state)
+    return folder is None or folder != first.folder or any_kill(state)
+
+
 def in_force_by_the_rows(s: Session, ref: str, now: dt.datetime) -> bool:
     """An arming, automatic or his own, that no row has ended yet, and for an automatic one no row about its yes or a
     kill. Without a look at the kill folder, whose time a kill that failed may have changed just now."""
@@ -336,6 +358,13 @@ def any_kill(state: AppState) -> bool:
         or k["root"]["unreadable"]
         or any(v["state"] or v["unreadable"] for v in k["engines"].values())
     )
+
+
+def kill_folder_unreadable(state: AppState) -> bool:
+    """The kill folder's time, the folder or a file in it cannot be read."""
+    k = kill_state(state)
+    bad = k["root"]["unreadable"] or any(v["unreadable"] for v in k["engines"].values())
+    return bool(bad) or standing_yes.folder_time(state) is None
 
 
 def control_state(state: AppState, s: Session) -> dict[str, Any]:
@@ -459,6 +488,7 @@ def limit_codes(cfg: ApiConfig, req: LimitsIn) -> list[str]:
 
 
 def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | None) -> dict[str, Any]:
+    first = first_look(state, s)  # before anything else: a stop from here on refuses this arm
     now = state.now()
     counter = _verify_step_up(state, s, owner, code, req.account_ref, now)
     cfg, ceil = state.config, state.config.ceilings
@@ -507,10 +537,16 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
     if not _consume_step_up(s, counter, now):
         s.rollback()
         raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, req.account_ref)
-    lock(s, "audit")  # then look again: the nightly request may have armed since the first look
+    lock(
+        s, "audit"
+    )  # then look again: he may have stopped, or the nightly request may have armed, since the first look
+    if stopped_since(state, s, req.account_ref, first):
+        codes.append(STOPPED_SINCE)
     if arm_state(state, s, req.account_ref, state.now())["armed"]:
+        codes.append("ALREADY_ARMED")
+    if codes:
         s.rollback()  # the code is not spent
-        raise _refuse(s, now, owner, "arm_refused", ["ALREADY_ARMED"], 422, req.account_ref)
+        raise _refuse(s, now, owner, "arm_refused", sorted(codes), 422, req.account_ref)
     try:
         row = audit.append(
             s,
@@ -636,8 +672,8 @@ def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[st
         raise ApiError(409, "KILL_WOULD_LOWER")  # clear it (with a reason) before setting a lower state
     try:
         rec = kf.set(KillState(req.state), req.scope, owner.actor, req.reason_code, now)
-    except KillError as e:
-        if "KILL_WOULD_LOWER" in e.codes:
+    except (KillError, OSError) as e:  # core wraps every OSError but that of the folder's lock itself
+        if isinstance(e, KillError) and "KILL_WOULD_LOWER" in e.codes:
             raise ApiError(409, "KILL_WOULD_LOWER") from e
         log_event("control", outcome="kill_not_written", level=logging.CRITICAL)
         raise ApiError(500, KILL_NOT_WRITTEN) from e

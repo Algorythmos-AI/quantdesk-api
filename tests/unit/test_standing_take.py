@@ -456,3 +456,107 @@ def test_state_starts_each_new_york_day_afresh(night: World) -> None:
     assert auto(night)["night"] == {"ny_date": "2026-12-02", "attempted": False, "refused": False, "armed": False,
                                     "taken": False, "judged": False}  # fmt: skip
     assert outcome(night) == "pending" and auto(night)["granted"] is True
+
+
+# ---- the read that records the withdrawal --------------------------------------------------------------------------
+def head(w: World) -> int:
+    with w.state.session_factory() as s:
+        return audit.head(s)[0]
+
+
+def test_a_read_before_the_deadline_writes_nothing(night: World) -> None:
+    arm_tonight(night)
+    before = head(night)
+    for hh, mm, ss in ((9, 48, 1), (9, 55, 0), (9, 58, 59)):
+        at_ny(night, hh, mm, ss)
+        assert served(night)["armed"] is True
+        assert night.client.get("/control/state", headers=night.owner()).json()["arms"][0]["armed"] is True
+    assert head(night) == before and rows(night, "auto_withdrawn") == []
+
+
+def test_a_read_of_a_taken_arming_never_writes(night: World) -> None:
+    arming = arm_tonight(night)
+    assert take(night, arming, True).status_code == 200
+    before = head(night)
+    for hh, mm in ((9, 59), (12, 0), (16, 0), (20, 0)):
+        at_ny(night, hh, mm)
+        t.state(night)
+    assert head(night) == before and rows(night, "auto_withdrawn") == []
+
+
+@pytest.mark.parametrize("round_", range(5))
+def test_reads_at_the_same_moment_write_one_withdrawal(night: World, round_: int) -> None:
+    import threading
+
+    arming = arm_tonight(night)
+    at_ny(night, 9, 59, 0)
+    n, got = 8, []
+    gate = threading.Barrier(n)
+
+    def go(i: int) -> None:
+        gate.wait()
+        r = night.get("/control/state", "auto-arm", ts=night.clock.ts + i)
+        got.append((r.status_code, r.json()["arms"][0]["armed"], r.json()["auto"]["outcome"]))
+
+    threads = [threading.Thread(target=go, args=(i,)) for i in range(n)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert got == [(200, False, "did_not_arm")] * n  # every reader is told the same, whoever wrote the row
+    assert [p["arm_seq"] for p in withdrawn(night)] == [arming["audit"]["seq"]]
+    assert len(withdrawn(night)) == 1 and served(night)["armed"] is False
+    with night.state.session_factory() as s:
+        assert audit.verify(s) == []
+
+
+def test_a_read_and_a_refused_take_at_the_same_moment_write_one_withdrawal(night: World) -> None:
+    import threading
+
+    arming = arm_tonight(night)
+    at_ny(night, 9, 59, 0)
+    gate, got = threading.Barrier(4), []
+
+    def read(i: int) -> None:
+        gate.wait()
+        got.append(night.get("/control/state", "auto-arm", ts=night.clock.ts + i).status_code)
+
+    def report() -> None:
+        gate.wait()
+        got.append(take(night, arming, False, "AUTO_STALE").status_code)
+
+    threads = [threading.Thread(target=read, args=(i,)) for i in range(3)] + [threading.Thread(target=report)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    if night.engine.dialect.name == "postgresql":  # the unit double has one writer at a time and may turn one away
+        assert got == [200] * 4
+    assert len(withdrawn(night)) == 1 and served(night)["armed"] is False
+    with night.state.session_factory() as s:
+        assert audit.verify(s) == []
+
+
+def test_the_withdrawal_is_written_once_across_a_restart(night: World) -> None:
+    arming = arm_tonight(night)
+    at_ny(night, 9, 59, 5)
+    assert served(night)["armed"] is False and len(withdrawn(night)) == 1
+    again = _on(night, "paper", [REF])  # a new process on the same database
+    again.clock.advance(60)
+    st = again.client.get("/control/state", headers=again.owner()).json()
+    assert st["arms"][0] == {"account_ref": REF, "armed": False, "record": None, "seq": None}
+    assert st["auto"]["outcome"] == "did_not_arm"
+    assert [p["arm_seq"] for p in withdrawn(again)] == [arming["audit"]["seq"]]
+
+
+def test_a_restart_before_the_first_read_still_writes_it_once(night: World) -> None:
+    arming = arm_tonight(night)
+    again = _on(night, "paper", [REF])  # the process ended before 09:59 and nobody had read the state
+    at_ny(again, 9, 59, 5)
+    for _ in range(3):
+        st = again.client.get("/control/state", headers=again.owner()).json()
+        assert st["arms"][0]["armed"] is False and st["auto"]["outcome"] == "did_not_arm"
+        again.clock.advance(20)
+    assert [p["arm_seq"] for p in withdrawn(again)] == [arming["audit"]["seq"]]
+    with again.state.session_factory() as s:
+        assert audit.verify(s) == []

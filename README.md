@@ -14,13 +14,15 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 
 | Route | Caller | Notes |
 |---|---|---|
-| `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
+| `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `arm_taken` (execution, see "Automatic paper arming"), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
 | `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
 | `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
+| `POST /control/standing_grant`, `/control/standing_revoke` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | The owner's standing yes for the paper account, and its revoke: see "Automatic paper arming". No machine key reaches either. |
+| `POST /control/auto_arm` | machine key whose `control` scope lists `auto_arm`; the owner's token is not accepted | The one request a night for the automatic paper arming. The body carries no limit. |
 | `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. |
 | `POST /control/kill_clear` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Removes a kill file (or lowers it with `lower_to`), then the audit row. Needs a reason code. |
 | `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
-| `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. |
+| `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. Also `auto` (see "Automatic paper arming"). A read records a withdrawal that is due as one audit row. |
 | `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. One database poll a second serves every connected client (none while nobody is connected); a `: keep-alive` comment after 15 s without an event. The caller's authorization is asked again every 30 s while the stream is open: the stream ends when a machine key is removed, its secret replaced or its scope no longer lists `sse`, or when the owner's token has expired; the client reconnects and is answered like any new request. A keep-alive is sent only while the poll is completing: the stream ends when a poll fails or none has completed for 10 s (each read has a 5 s statement timeout on Postgres), and at shutdown. A client resuming from far back is sent at most 100 rows of each kind per second. |
 | `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. `now` is the api's own clock when it answered (microseconds); each reporting service has `clock_skew_s`, receipt time minus the time the service stamped on its heartbeat (transit plus clock difference; negative when the sender's clock is ahead), and `clock_skew_warn`, true when the sender is ahead by over `clock_skew_warn_s` (0.5) or behind by over `clock_skew_warn_behind_s` (10), never on a `down` service; both keys are absent for a service that never reported; see "Clock skew". |
 | `GET /metrics` | machine key (`metrics`) only | In-process counters as JSON, see "Request ids and metrics". The owner's token is not accepted here. |
@@ -110,6 +112,49 @@ back; anything else is replaced by a new 32-hex id. Every log line written while
 
 Adding the read to a key: `metrics` is a read name this version introduces. A scopes file that names a read the running api
 does not know is refused whole, so add `metrics` to `scopes.json` only once this version is the one running.
+
+## Automatic paper arming
+
+For the paper account only (`paper` is a literal on this path: an api whose own account is another refuses every step with
+`AUTO_NOT_PAPER`, and the record that is written says `paper` whatever any file or request says).
+
+1. **The standing yes.** `POST /control/standing_grant` (owner, Access and a fresh TOTP code) takes the same limits as an arm
+   (`account_ref`, `env: "paper"`, budgets, the three loss limits, `max_positions`, `max_gross_usd`) and no end time. It is
+   checked like an arm (ceilings, no kill in force) and stored as one audit row `standing_grant` with the limits and their
+   `figures_sha256` (sha256 of the six figures in core's canonical JSON). It arms nothing. A new one while one stands is accepted
+   and is the one that counts. `POST /control/standing_revoke` `{account_ref}` (owner, Access and a code) ends it. It also stops
+   counting at the first `disarm` (the owner's or a service's), `kill` or `kill_clear` after it, and at any change of the kill
+   folder after it.
+2. **The one request a night.** `POST /control/auto_arm` `{account_ref, ny_date, figures_sha256}` from a machine key whose scope
+   is `{"control": ["auto_arm"], "read": ["control"]}` and nothing else. Outside 09:48 to 09:55 New York, for another day or
+   account, it is refused (`AUTO_WINDOW`, `UNKNOWN_ACCOUNT_REF`; audit row `auto_refused`) and the night stays open. Inside, the
+   api reads for itself:
+   - tonight's decision, `<New York date>.json` in the read-only folder `QD_API_ARM_DECISIONS` (default `/auto-arm/decisions`):
+     `NO_DECISION` (absent, a link, too large, not JSON, a repeated key, another schema), `DECISION_NOT_TODAY`, `DECISION_STALE`
+     (older than 15 minutes, or from the future), `DECISION_RED` (`green` not true, `red` not empty, `items` not exactly the twenty
+     names each exactly `true`, or no `session_kind` and `session_close` it can read), `DECISION_FIGURES_DIFFER`;
+   - its own calendar for the day: `NO_SESSION_TODAY`, the calendar's own code when it cannot say, `DECISION_SESSION_DIFFERS`
+     when the close or the half-day flag is not the decision's;
+   - its own state, under the audit chain's lock: `KILL_IN_FORCE`, `ALREADY_ARMED`, `NO_GRANT`, `GRANT_STOPPED`,
+     `KILL_SINCE_GRANT`, `AUDIT_BROKEN`, `GRANT_INVALID`, `FIGURES_CHANGED`, the ceiling codes, `ARM_TOO_LONG`.
+
+   One `auto_attempt` row carries every reason; with none, the `arm` row (actor `auto.standing`) is written in the same
+   transaction and the answer is `200` with the record. The arming ends at the session's close (13:00 New York on a half day),
+   never later than 16:00 New York. An attempt, refused or not, is the night's only one: a later request inside the
+   window is `409 ALREADY_ATTEMPTED`.
+3. **The take.** Execution reports on `POST /ingest/arm_taken` (scope word `arm_taken`; `src/quantdesk_api/schemas/arm_taken.schema.json`):
+   `{schema: "quantdesk/arm_taken@1", account_ref, ny_date, issued_at, taken, codes, ts}`, the arming named by its record's
+   `issued_at`. It is an audit row `arm_taken`, not a disarm, and stops no standing yes. Until 09:59 New York (the api's clock)
+   the arming is served as armed. A `taken: true` report before 09:59 keeps it to its end. A `taken: false` report withdraws it
+   at once, silence withdraws it at 09:59, and no later report brings it back: `/control/state` then serves no arm record, the
+   owner's own arm is not blocked and the standing yes stands. A withdrawal is one audit row `auto_withdrawn`
+   (`NOT_TAKEN_BY_DEADLINE` or `TAKE_REFUSED`), never a `disarm`. The owner's own arming needs no report.
+4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` (null when no yes
+   stands), `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`:
+   `pending`, `taken` or `did_not_arm`.
+
+`control`, `auto_arm` and `arm_taken` are scope names this version introduces. A scopes file that names a field or a word the
+running api does not know is refused whole, so add them to `scopes.json` only once this version is the one running.
 
 ## Clock skew
 
@@ -223,7 +268,7 @@ then answers 503 with `EFFECT_APPLIED`, the kill file having been written; the a
 
 ## Configuration
 
-Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_PROXY_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
+Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_API_ARM_DECISIONS`, `QD_PROXY_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
 `QD_DB_USER`); **secrets only from files in `/run/secrets/`**:
 
 | File | What |
@@ -274,8 +319,11 @@ deploys by image digest, so `main` does not change what runs until the owner run
 
 ## What it never does
 
-- It never places or cancels an order, holds a broker key, or arms trading by itself: only the owner, through Access and a TOTP code.
-- It never accepts an arm record, a kill or a clear from a machine key. A service may report a `disarm` (the safe direction).
+- It never places or cancels an order or holds a broker key. It arms trading only on the owner's word, through Access and a TOTP code:
+  his arm for one session, or his standing yes for the paper account, on which the api arms that account itself each night when
+  every check is green ("Automatic paper arming"). Nothing automatic exists for any other account.
+- It never accepts an arm record, a limit, a kill or a clear from a machine key. A service may report a `disarm` (the safe direction);
+  one narrow key may ask for the night's automatic paper arming, with no limit in its request.
 - It never reads a secret from the environment or a dotenv file, and never logs one: logs are JSON lines with a redaction rule and no request bodies.
 - It never contains a shadow mode, paper profile, simulator, dry-run flag or fixture switch. The SQLite engine of the unit layer exists only under `tests/`.
 - It never stores a headline, statement, setup name or review link (the denylist), and never puts a symbol, price or account number in a page.

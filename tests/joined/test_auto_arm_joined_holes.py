@@ -24,7 +24,6 @@ from quantdesk_core.safety import DisarmReason
 
 pytest.importorskip("quantdesk_execution.auto_arm", reason="quantdesk-execution's src is not on PYTHONPATH")
 pytest.importorskip("unit.test_auto_arm_holes", reason="quantdesk-execution's tests are not on PYTHONPATH")
-pytest.importorskip("unit.test_auto_arm", reason="quantdesk-execution's test rig has another name on this branch")
 
 from quantdesk_execution import auto_arm  # type: ignore[import-not-found]
 from quantdesk_execution.api_client import ApiClient  # type: ignore[import-not-found]

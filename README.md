@@ -20,7 +20,7 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `POST /control/standing_grant` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | The owner's standing yes for the paper account: see "Automatic paper arming". No machine key reaches it. |
 | `POST /control/standing_revoke` | owner: Access JWT (no code, like `disarm`) | The revoke of the standing yes: accepted and audited whether or not one stands. No machine key reaches it. |
 | `POST /control/auto_arm` | machine key whose `control` scope lists `auto_arm`; the owner's token is not accepted | The one request a night for the automatic paper arming, when the owner has switched it on. The body carries no limit. |
-| `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. A kill whose file cannot be written is `500 KILL_WRITE_FAILED`; the standing yes is then ended in the same request (see "Automatic paper arming"). |
+| `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. A kill whose file cannot be written is `500 KILL_WRITE_FAILED`; whatever is armed is then disarmed in the same request (see "Automatic paper arming"). |
 | `POST /control/kill_clear` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Removes a kill file (or lowers it with `lower_to`), then the audit row. Needs a reason code. |
 | `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
 | `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. Also `auto` (see "Automatic paper arming"). A read records a withdrawal that is due as one audit row, and never waits for the audit lock to do so. |
@@ -137,11 +137,17 @@ started again as another, also when the account has the same label.
    counting at the first `disarm` (the owner's or a service's), `kill` or `kill_clear` after it, and at any change of the kill
    folder after it: the row keeps the folder's time of last change beside the record (`control_mtime_ns`), and a yes stands only
    while the folder's time is exactly that one and not later than the yes. A row without it does not stand.
-   When the owner's kill cannot be written (`500 KILL_WRITE_FAILED`: the disk is full), no kill is in force, so the api ends the
-   standing yes in the same request, as his revoke would (one `standing_revoke` row with `cause`), and adds
-   `STANDING_YES_ENDED` to `codes`. When that cannot be written either, `codes` has `STANDING_YES_NOT_ENDED` and `errors` says
-   that the yes still stands and that Disarm ends it. An arming whose take was noted goes on after such a kill, as after a
-   revoke: disarm ends it.
+   **A kill that cannot be written** (`500 KILL_WRITE_FAILED`: the disk is full, say) stops the desk all the same. In the same
+   request the api writes the owner's own disarm, one `disarm` row with `cause` beside the record, for each account with an arming
+   in force, automatic or his own, its take noted or not, or with a standing yes; a disarm ends both. The answer stays the
+   failure, whatever the kill's scope, and `codes` goes on with what is true after it, read again and not concluded:
+   - the kill in force for what he tried to stop, the whole desk or the engine he named: `KILL_1_IN_FORCE`, `KILL_2_IN_FORCE`,
+     `KILL_3_IN_FORCE`, `NO_KILL_IN_FORCE` or `KILL_UNREADABLE` (counts as state 1). An older, lower kill may still be there; and
+     when only the last sync of the folder failed, the new one is in place, though it may not outlive a power cut. A kill of one
+     engine is not one of the desk: it is not named when he tried to stop the desk;
+   - `STANDING_YES_ENDED` or `STANDING_YES_NOT_ENDED`, and `ARMING_ENDED` or `ARMING_NOT_ENDED`, each only when there was one.
+     `NOT_ENDED` also means that it could not be read. `errors` then says that Disarm ends it, once accepted. When no row could be
+     written, a change of the kill folder may have ended what is automatic; his own arming goes on until a disarm.
 2. **The one request a night.** `POST /control/auto_arm` `{account_ref, ny_date, figures_sha256}` from a machine key whose scope
    is `{"control": ["auto_arm"], "read": ["control"]}` and nothing else. Outside 09:48 to 09:55 New York, for another day or
    account, it is refused (`AUTO_WINDOW`, `UNKNOWN_ACCOUNT_REF`; audit row `auto_refused`) and the night stays open. Inside, the
@@ -232,6 +238,7 @@ running api does not know is refused whole, so add them to `scopes.json` only on
 | the budgets of the figures written in another order | the hash is another one (`figures_sha256` covers the order of the list), so the night's request is refused (`FIGURES_CHANGED`) | keep one order on the page and on the host; after a change give a new yes |
 | a database put back to an earlier time | a yes that was ended after that time stands again, for the row that ended it is gone | after ANY restore first revoke, then give a new yes |
 | an attempt row that cannot be read, or one dated ahead | every night is refused (`ATTEMPT_UNREADABLE`, `ATTEMPT_AHEAD`) | give a new yes |
+| a kill that cannot be written (`KILL_WRITE_FAILED`) | the api disarms instead: tonight's arming, his own too, and the yes end | see what the answer's codes say still stands; free the disk; give a new yes |
 | a revoke or a disarm before the take is noted | tonight's arming is gone, and the yes with it | give a new yes for the next night |
 
 **Limits.** Known and left as they are:

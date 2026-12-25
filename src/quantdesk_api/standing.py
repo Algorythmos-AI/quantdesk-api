@@ -7,7 +7,7 @@ revoke    the signed-in owner (Access) and nothing more: off is easier than on, 
           looked at. Accepted and audited (one row) whether or not anything was granted; the answer says which. With
           no account named it ends every standing yes there is, one row each. A
           machine key is refused first. A disarm or a kill, which need no code either, also stop a standing yes; so
-          does a kill whose file could not be written (`kill`), by a revoke in the same request.
+          does a kill whose file could not be written (`kill`), by a disarm in the same request.
 
 auto_arm  one machine key scope, no owner. The request carries no limit: account, New York day and the hash of the
           figures the host holds. It is answered inside 09:48 to 09:55 New York only; outside, it is refused and the
@@ -76,7 +76,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -97,7 +97,7 @@ from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditRow
 from quantdesk_api.security import Owner
-from quantdesk_api.standing_yes import FOLDER_TIME, folder_time, newest, standing_grant, stop_after
+from quantdesk_api.standing_yes import FOLDER_TIME, folder_time, given, newest, standing_grant, stop_after
 from quantdesk_api.state import AppState
 
 ACTOR: Final = control.AUTO_ACTOR
@@ -117,7 +117,10 @@ ITEMS: Final = ("session_today", "previous_reconcile_ok", "no_reconcile_block", 
                 "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
                 "arm_window_check_passed", "pipeline_check_passed", "account_flat", "no_working_order",
                 "figures_match", "images_approved", "deploy_lock_free", "disk_ok", "clock_ok")  # fmt: skip
-YES_STANDS: Final = "no kill is in force, and a standing yes that was given still stands: Disarm ends it, once accepted"
+STILL_THERE: Final = {
+    "STANDING_YES_NOT_ENDED": "the standing yes still stands, or could not be read: Disarm ends it, once accepted",
+    "ARMING_NOT_ENDED": "the arming still stands, or could not be read: Disarm ends it, once accepted",
+}
 _SHA: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _DECISION_NAME: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", re.ASCII)  # never the `.confirm.json` beside it
 
@@ -238,13 +241,10 @@ def _granted_refs(s: Session) -> list[str]:
     return sorted(ref for ref, row in found if row is not None and row.action == "standing_grant")
 
 
-def revoke(
-    state: AppState, s: Session, owner: Owner, req: RevokeRequest, *, cause: str | None = None
-) -> dict[str, Any]:
+def revoke(state: AppState, s: Session, owner: Owner, req: RevokeRequest) -> dict[str, Any]:
     """The owner's word that the standing yes is over. Off is easier than on: the signed-in owner is enough, no code is
     asked for or looked at, and it is accepted and audited whether or not anything was granted (`was_granted`). With no
-    account named it ends every standing yes there is, one row each, all or none; the answer is the api's own account's.
-    `cause` is kept beside the record when it was not the revoke route he called."""
+    account named it ends every standing yes there is, one row each, all or none; the answer is the api's own account's."""
     now, own = state.now(), state.config.account_refs[0]
     if req.account_ref is not None and req.account_ref not in state.config.account_refs:
         raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
@@ -261,10 +261,10 @@ def revoke(
                 "actor": owner.actor,
                 "ts": to_utc_iso(now),
             }
-            payload = {"record": rec, "via": "access", **({"cause": cause} if cause is not None else {})}
             row = audit.append(
-                s, now=now, actor=owner.actor, action="standing_revoke", payload=payload, account_ref=ref
-            )
+                s, now=now, actor=owner.actor, action="standing_revoke", payload={"record": rec, "via": "access"},
+                account_ref=ref,
+            )  # fmt: skip
         s.commit()
     except audit.AuditError as e:
         s.rollback()
@@ -279,31 +279,58 @@ def revoke(
 
 
 def kill(state: AppState, s: Session, owner: Owner, req: control.KillRequest) -> dict[str, Any]:
-    """The owner's kill (`control.kill`). When its file cannot be written, no kill is in force; he pressed Stop all the
-    same, so the standing yes is ended in the same request, as his revoke would. The answer is still the kill's failure
-    and says beside it what became of the yes."""
+    """The owner's kill (`control.kill`). When its file could not be written he pressed Stop all the same, and nothing may
+    go on because a disk is full: whatever is armed is disarmed in the same request, as his Disarm would, and that ends
+    the standing yes too. The answer is still the kill's failure, with which kill is in force and what became of the
+    yes and of the arming."""
     try:
         return control.kill(state, s, owner, req)
     except ApiError as e:
         if e.code != control.KILL_NOT_WRITTEN:
             raise
-        code = _end_the_yes(state, s, owner)
-        said = [YES_STANDS] if code == "STANDING_YES_NOT_ENDED" else None
-        raise ApiError(e.status, e.code, e.code, *([code] if code is not None else []), errors=said) from e
+        codes = _disarm_instead(state, s, owner)
+        said = [text for code, text in STILL_THERE.items() if code in codes]
+        raise ApiError(e.status, e.code, e.code, control.kill_there(state, req.engine), *codes, errors=said) from e
 
 
-def _end_the_yes(state: AppState, s: Session, owner: Owner) -> str | None:
-    """What became of the standing yes; None when there was none to end. Never raises."""
+def _disarm_instead(state: AppState, s: Session, owner: Owner) -> list[str]:
+    """One `disarm` row for each account with an arming in force or a standing yes, all or none, and the codes that say
+    what became of them. Both are read from the state afterwards and never concluded from the row; what cannot be read
+    has not ended. Nothing is said of a yes or an arming that was not there. Never raises."""
+    yes: list[str] | None = None
+    arming: list[str] | None = None
+    refs = list(state.config.account_refs)
     try:
-        if not _granted_refs(s):
-            return None
-        revoke(state, s, owner, RevokeRequest(), cause=control.KILL_NOT_WRITTEN)
-    except Exception:  # noqa: BLE001 — the kill has failed already: whatever it is, the owner must hear that the yes stands
+        lock(s, "audit")  # before the first read: an arming made at the same moment is ended here, or refused after
+        now = state.now()
+        refs = sorted({*refs, *_granted_refs(s)})
+        yes = [ref for ref in refs if given(s, ref) is not None]
+        arming = [ref for ref in refs if control.in_force_by_the_rows(s, ref, now)]
+        for ref in sorted({*yes, *arming}):
+            control.disarm_row(s, owner, ref, now, control.KILL_NOT_WRITTEN)
+        s.commit()
+    except Exception:  # noqa: BLE001 — the kill has failed already: whatever it is, the answer must say what still stands
         with contextlib.suppress(SQLAlchemyError):
             s.rollback()
-        log_event("control", outcome="standing_yes_not_ended", level=logging.CRITICAL)
-        return "STANDING_YES_NOT_ENDED"
-    return "STANDING_YES_ENDED"
+        log_event("control", outcome="not_disarmed_after_failed_kill", level=logging.CRITICAL)
+    after = state.now()
+    return [
+        *_became(s, "STANDING_YES", yes, lambda: any(not standing_grant(state, s, ref)[1] for ref in refs)),
+        *_became(s, "ARMING", arming, lambda: any(control.arm_state(state, s, ref, after)["armed"] for ref in refs)),
+    ]
+
+
+def _became(s: Session, what: str, was: list[str] | None, stands: Callable[[], bool]) -> list[str]:
+    """`was`: the accounts that had one; None when that could not be read."""
+    if was == []:
+        return []
+    try:
+        left = stands()
+    except Exception:  # noqa: BLE001 — not read is not ended
+        with contextlib.suppress(SQLAlchemyError):
+            s.rollback()
+        return [f"{what}_NOT_ENDED"]
+    return [f"{what}_NOT_ENDED"] if left else [f"{what}_ENDED"] if was else []
 
 
 # ---- the night's decision, read by the api itself ------------------------------------------------------------------

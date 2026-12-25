@@ -11,7 +11,7 @@ Effects:
              `issued_at` and `actor` set here, never taken from the request.
   * kill     a core kill file under the control directory (fsynced), then the audit row. A failed audit never undoes
              a kill: it is logged, paged and spooled to a local chained file, and the response says so. A kill file
-             that cannot be written is `KILL_WRITE_FAILED`, and the standing yes is ended (`standing.kill`).
+             that cannot be written is `KILL_WRITE_FAILED`, and what is armed is disarmed instead (`standing.kill`).
   * disarm   the audit row; execution sees it in the state.
   * kill_clear  the step-up code is consumed together with a `step_up_used` audit row, committed first; then core
              removes (or lowers) the kill file; then the `kill_clear` audit row. A request that would be refused
@@ -58,7 +58,9 @@ LOCKOUT_FAILS: Final = 5
 LOCKOUT_WINDOW: Final = dt.timedelta(minutes=10)
 FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
-KILL_NOT_WRITTEN: Final = "KILL_WRITE_FAILED"  # no kill is in force: the disk is full, or the folder is not writable
+KILL_NOT_WRITTEN: Final = (
+    "KILL_WRITE_FAILED"  # core says so also when the file is in place and only the last sync failed
+)
 MIN_LIMIT_USD: Final = Decimal(1)  # the smallest option contract: a 0.01 premium x 100
 AUTO_ACTOR: Final = "auto.standing"  # the actor of an automatic arming; never the owner's label
 AUTO_LOOKBACK: Final = 8  # a take report may name one of the newest automatic armings, no older one
@@ -257,6 +259,18 @@ def _issued_by(row: AuditRow, now: dt.datetime) -> bool:
         return dt.datetime.fromisoformat(str(_record_of(row)["issued_at"])) <= now + AHEAD
     except (KeyError, ValueError, TypeError):
         return False
+
+
+def in_force_by_the_rows(s: Session, ref: str, now: dt.datetime) -> bool:
+    """An arming, automatic or his own, that no row has ended yet, and for an automatic one no row about its yes or a
+    kill. Without a look at the kill folder, whose time a kill that failed may have changed just now."""
+    cur, auto, noted = arm_on_chain(s, ref, now)
+    if not cur["armed"] or auto is None:
+        return bool(cur["armed"])
+    if standing_yes.kill_row_after(s, auto):
+        return False
+    g = standing_yes.given(s, ref)
+    return noted or (g is not None and (auto_of(auto) or {}).get("grant_seq") == g.seq)
 
 
 def arm_state(state: AppState, s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
@@ -515,29 +529,31 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
     return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}}
 
 
-def disarm(state: AppState, s: Session, owner: Owner, req: DisarmRequest) -> dict[str, Any]:
-    now = state.now()
-    if req.account_ref not in state.config.account_refs:
-        raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
+def disarm_row(
+    s: Session, owner: Owner, ref: str, now: dt.datetime, cause: str | None = None
+) -> tuple[dict[str, Any], AuditRow]:
+    """The owner's disarm of `ref` as one row inside the caller's transaction. `cause` is kept beside the record when it
+    was not the disarm route he called."""
     rec: dict[str, Any] = {
         "schema": "quantdesk/control@1",
         "type": "disarm",
-        "account_ref": req.account_ref,
+        "account_ref": ref,
         "reason_code": "OWNER",
         "actor": owner.actor,
         "ts": to_utc_iso(now),
     }
     if contracts.errors("control", rec):  # pragma: no cover
         raise ApiError(500, "RECORD_INVALID")
+    payload = {"record": rec, "via": "access", **({"cause": cause} if cause is not None else {})}
+    return rec, audit.append(s, now=now, actor=owner.actor, action="disarm", payload=payload, account_ref=ref)
+
+
+def disarm(state: AppState, s: Session, owner: Owner, req: DisarmRequest) -> dict[str, Any]:
+    now = state.now()
+    if req.account_ref not in state.config.account_refs:
+        raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
     try:
-        row = audit.append(
-            s,
-            now=now,
-            actor=owner.actor,
-            action="disarm",
-            payload={"record": rec, "via": "access"},
-            account_ref=req.account_ref,
-        )
+        rec, row = disarm_row(s, owner, req.account_ref, now)
         s.commit()
     except audit.AuditError as e:
         s.rollback()
@@ -593,6 +609,21 @@ def _record_kill(
         except Exception:  # noqa: BLE001
             log_event("control", outcome="fallback_failed", action=action, level=logging.ERROR)
         return None
+
+
+def kill_there(state: AppState, engine: str | None) -> str:
+    """The kill files read again after a failed write, in one code: what is in force for the engine he named (the whole
+    desk's kill covers it), or for the whole desk when he named none; one engine's kill does not stop the desk. What
+    cannot be read counts as state 1 and is said to be unreadable; a higher state that was read is in force."""
+    try:
+        r = kill_files(state, engine or ROOT_PROBE).read()
+    except Exception:  # noqa: BLE001 — the kill has failed already: the answer must still go out
+        return "KILL_UNREADABLE"
+    if r.state is None:
+        return "NO_KILL_IN_FORCE"
+    if r.unreadable and r.state is KillState.NO_ENTRIES:
+        return "KILL_UNREADABLE"
+    return f"KILL_{int(r.state)}_IN_FORCE"
 
 
 def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[str, Any]:

@@ -59,12 +59,23 @@ def stop_after(s: Session, g: AuditRow, ref: str) -> AuditRow | None:
     return s.execute(q.order_by(AuditRow.seq).limit(1)).scalar_one_or_none()
 
 
+def kill_row_after(s: Session, arm: AuditRow) -> bool:
+    q = select(AuditRow.seq).where(AuditRow.seq > arm.seq, AuditRow.action.in_(KILLS)).limit(1)
+    return s.execute(q).first() is not None
+
+
+def given(s: Session, ref: str) -> AuditRow | None:
+    """The standing yes for `ref` that no row has ended: neither a revoke nor a stop. Whether it counts is
+    `standing_grant`, which looks at the kill folder too."""
+    g = newest(s, ref, "standing_grant", "standing_revoke")
+    return g if g is not None and g.action == "standing_grant" and stop_after(s, g, ref) is None else None
+
+
 def killed_since(state: AppState, s: Session, arm: AuditRow, grant_seq: object) -> bool:
     """A kill was set or cleared after the automatic arming `arm`, made under the yes at `grant_seq`: by the api (its row
     comes after the arming) or on the host (the kill folder is not as it was at that yes). A yes that is not there
     cannot say, and counts as a kill."""
-    q = select(AuditRow.seq).where(AuditRow.seq > arm.seq, AuditRow.action.in_(KILLS)).limit(1)
-    if s.execute(q).first() is not None:
+    if kill_row_after(s, arm):
         return True
     g = s.get(AuditRow, grant_seq) if type(grant_seq) is int else None
     return g is None or g.action != "standing_grant" or not _folder_unchanged(state, g)

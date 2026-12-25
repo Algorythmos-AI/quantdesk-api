@@ -107,11 +107,36 @@ def desk(world: World, monkeypatch: pytest.MonkeyPatch) -> Desk:
         "22:00-07:00 Europe",
         "22:00-07:00 ../Berlin",
         "22:00-22:00 Europe/Berlin",
+        "22:00-07:00 UTC",  # a zone that is no Area/City
+        "22:00-07:00 EST",
+        "22:00-07:00 Factory",
+        "22:00-07:00 Europe/",
+        "22:00-07:00 /Berlin",
+        "07:00-22:00 Europe/Berlin",  # start and end swapped: the day, not the night
+        "21:00-09:01 Europe/Berlin",  # longer than twelve hours
+        "08:00-20:01 Europe/Berlin",
         "\u0662\u0662:00-07:00 Europe/Berlin",
     ],
 )
 def test_a_setting_that_is_not_exactly_one_is_no_quiet_hours(text: str | None) -> None:
     assert QuietHours.parse(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        NIGHT,
+        "21:00-09:00 Europe/Berlin",  # twelve hours, over midnight
+        "08:00-20:00 Europe/Berlin",  # and inside one day
+        "00:00-12:00 Europe/Berlin",
+        "22:00-07:00 America/New_York",
+        "22:00-07:00 America/Argentina/Buenos_Aires",
+        "22:00-07:00 America/Port-au-Prince",
+    ],
+)
+def test_a_setting_of_at_most_twelve_hours_in_an_area_and_city_is_one(text: str) -> None:
+    hours = QuietHours.parse(text)
+    assert hours is not None and hours.zone.key == text.split(" ")[1]
 
 
 def test_the_setting_comes_from_the_environment_and_has_no_default() -> None:
@@ -325,20 +350,29 @@ def test_a_fault_in_the_rule_is_core_s_own_page_once(desk: Desk, monkeypatch: py
     assert desk.sounds() == LOUD
 
 
-def test_a_fault_of_ours_in_the_request_itself_is_core_s_own_page(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fault", ["in the client", "after it went out", "in reading the answer"])
+def test_an_error_once_the_request_is_with_the_client_never_sends_the_page_again(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Whatever the error, the page may have gone out: it waits in the spool, and nothing rings after it."""
     alerts = desk.job_alerts()
     client: Any = alerts.channels[0].client  # type: ignore[attr-defined]
     real, tries = client.post, [0]
 
-    def once(*a: Any, **k: Any) -> Any:
+    def failing(*a: Any, **k: Any) -> Any:
         tries[0] += 1
-        if tries[0] == 1:
-            raise TypeError("a client that takes other arguments")
-        return real(*a, **k)
+        if fault != "in the client":
+            real(*a, **k)
+        raise TypeError("no error of httpx")
 
-    monkeypatch.setattr(client, "post", once)
+    if fault == "in reading the answer":
+        monkeypatch.setattr(core_pushover, "classify", _boom)
+    else:
+        monkeypatch.setattr(client, "post", failing)
     assert alerts.fire("k", "Engine", "protect failed", 5)
-    assert desk.sounds() == {"pushover": "2", "telegram": True} and tries == [2]
+    assert [f["priority"] for f in desk.forms()] == ([] if fault == "in the client" else ["-1"])
+    assert tries == [0 if fault == "in reading the answer" else 1]
+    assert spooled(desk.root, "pushover") == 1 and all(b["disable_notification"] for b in desk.bodies())
 
 
 @pytest.mark.parametrize("change", ["quiet form", "post", "a channel we do not know"])
@@ -356,18 +390,38 @@ def test_a_core_the_rule_does_not_fit_is_left_as_it_was_on_every_channel(
     assert [(e, f["state"]) for e, _l, f in seen] == [("quiet_hours", "not_set")]
 
 
-@pytest.mark.parametrize(("setting", "state"), [(NIGHT, "on"), (None, "unset"), ("", "unset"), ("22-07", "unreadable")])
-def test_the_log_says_whether_the_hours_are_on_and_never_which(
-    world: World, monkeypatch: pytest.MonkeyPatch, setting: str | None, state: str
+@pytest.mark.parametrize(
+    ("setting", "at", "state", "quiet_now"),
+    [
+        (NIGHT, IN, "on", True),
+        (NIGHT, OUT, "on", False),
+        (None, IN, "unset", False),
+        ("", IN, "unset", False),
+        ("22-07", IN, "unreadable", False),
+        ("07:00-22:00 Europe/Berlin", OUT, "unreadable", False),
+    ],
+)
+def test_the_log_says_whether_the_hours_are_on_and_whether_it_is_quiet_now_and_never_which(
+    world: World, monkeypatch: pytest.MonkeyPatch, setting: str | None, at: dt.datetime, state: str, quiet_now: bool
 ) -> None:
     seen = events_of(monkeypatch, quiet)
-    d = Desk(world, monkeypatch, setting)
+    d = Desk(world, monkeypatch, setting, at)
     alerts_relay.alerts_for(world.state)
     d.job_alerts()
     assert [(e, f) for e, _l, f in seen] == [
-        ("quiet_hours", {"state": state, "role": "api"}),
-        ("quiet_hours", {"state": state, "role": "api-jobs"}),
+        ("quiet_hours", {"state": state, "quiet_now": quiet_now, "role": "api"}),
+        ("quiet_hours", {"state": state, "quiet_now": quiet_now, "role": "api-jobs"}),
     ]
+
+
+def test_a_clock_that_cannot_be_read_and_a_core_the_rule_does_not_fit_are_not_quiet_now(
+    desk: Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = events_of(monkeypatch, quiet)
+    quiet.on(Alerts.from_secrets(desk.root, desk.runtime.secrets_dir, owner="api-jobs"), NIGHT, _boom)
+    monkeypatch.setattr(core_pushover, "QUIET", MappingProxyType({"priority": 0}))
+    desk.job_alerts()
+    assert [(f["state"], f["quiet_now"]) for _e, _l, f in seen] == [("on", False), ("not_set", False)]
 
 
 # ---- pinned on core -------------------------------------------------------------------------------------------------

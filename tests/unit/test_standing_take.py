@@ -44,8 +44,10 @@ def test_a_take_report_is_one_chained_row_and_no_disarm(night: World) -> None:
     (row,) = rows(night, "arm_taken")
     assert r.json()["audit_seq"] == row.seq and row.account_ref == REF and row.actor == "gateway-1"
     assert payload(row) == {
-        "record": {"schema": t.TAKE_SCHEMA, "ny_date": "2026-12-01", "arm_id": arming["audit"]["seq"], "taken": True,
-                   "codes": []},
+        "record": {"schema": t.TAKE_SCHEMA, "account_ref": REF, "ny_date": "2026-12-01",
+                   "issued_at": arming["record"]["issued_at"], "taken": True, "codes": [],
+                   "ts": "2026-12-01T14:48:03+00:00"},
+        "arm_seq": arming["audit"]["seq"],
         "via": "gateway-1",
     }  # fmt: skip
     assert rows(night, "disarm", "auto_withdrawn") == []
@@ -55,11 +57,20 @@ def test_a_take_report_is_one_chained_row_and_no_disarm(night: World) -> None:
 
 def test_the_same_report_again_is_a_duplicate(night: World) -> None:
     arming = arm_tonight(night)
-    assert take(night, arming, True).json()["status"] == "stored"
+    body = t.take_body(night, arming, True)
+    assert night.post("/ingest/arm_taken", body).json()["status"] == "stored"
     night.clock.advance(2)
-    again = take(night, arming, True)
+    again = night.post("/ingest/arm_taken", body)
     assert again.status_code == 200 and again.json()["status"] == "duplicate"
     assert len(rows(night, "arm_taken")) == 1
+
+
+def test_a_report_sent_again_with_a_new_time_is_kept_and_changes_nothing(night: World) -> None:
+    arming = arm_tonight(night)
+    assert take(night, arming, True).json()["status"] == "stored"
+    at_ny(night, 9, 59, 10)  # the order service never saw the first answer and sends again, after the deadline
+    assert take(night, arming, True).json()["status"] == "stored"
+    assert len(rows(night, "arm_taken")) == 2 and served(night)["armed"] is True and outcome(night) == "taken"
 
 
 @pytest.mark.parametrize(
@@ -70,32 +81,35 @@ def test_the_same_report_again_is_a_duplicate(night: World) -> None:
         {"taken": "true"},
         {"taken": 1},
         {"taken": None},
-        {"arm_id": "7"},
-        {"arm_id": 0},
-        {"arm_id": True},
+        {"issued_at": "09:48"},
+        {"issued_at": "2026-12-01T09:48:00"},
+        {"issued_at": None},
+        {"issued_at": 1764600480},
+        {"ts": "now"},
+        {"ts": None},
+        {"account_ref": "PA1234567"},
+        {"account_ref": None},
+        {"arm_id": 7},
         {"ny_date": "1 Dec"},
         {"codes": "AUTO_STALE"},
         {"codes": ["not a code"]},
         {"codes": ["A"] * 17},
         {"env": "live"},
-        {"account_ref": REF},
+        {"actor": "execution"},
         {"record": {}},
     ],
 )
 def test_a_report_of_another_shape_is_refused(night: World, over: dict[str, Any]) -> None:
     arming = arm_tonight(night)
-    body = {"schema": t.TAKE_SCHEMA, "ny_date": "2026-12-01", "arm_id": arming["audit"]["seq"], "taken": True,
-            "codes": []}  # fmt: skip
-    r = night.post("/ingest/arm_taken", {**body, **over})
+    r = night.post("/ingest/arm_taken", {**t.take_body(night, arming, True), **over})
     assert r.status_code == 422 and r.json()["error"] == "INVALID", r.text
     assert rows(night, "arm_taken") == []
 
 
-@pytest.mark.parametrize("missing", ["schema", "ny_date", "arm_id", "taken", "codes"])
+@pytest.mark.parametrize("missing", ["schema", "account_ref", "ny_date", "issued_at", "taken", "codes", "ts"])
 def test_a_report_needs_every_field(night: World, missing: str) -> None:
     arming = arm_tonight(night)
-    body = {"schema": t.TAKE_SCHEMA, "ny_date": "2026-12-01", "arm_id": arming["audit"]["seq"], "taken": True,
-            "codes": []}  # fmt: skip
+    body = t.take_body(night, arming, True)
     del body[missing]
     r = night.post("/ingest/arm_taken", body)
     assert r.status_code == 422 and r.json()["error"] == "INVALID" and rows(night, "arm_taken") == []
@@ -107,23 +121,48 @@ def test_only_a_key_with_the_word_may_report(night: World) -> None:
         r = take(night, arming, True, key_id=key)
         assert r.status_code == 403 and r.json()["error"] == "KEY_SCOPE", (key, r.text)
     assert take(night, arming, True, key_id="nobody").status_code == 401
-    body = {"schema": t.TAKE_SCHEMA, "ny_date": "2026-12-01", "arm_id": arming["audit"]["seq"], "taken": True,
-            "codes": []}  # fmt: skip
+    body = t.take_body(night, arming, True)
     assert night.client.post("/ingest/arm_taken", json=body, headers=night.owner()).status_code == 401
     assert rows(night, "arm_taken") == [] and outcome(night) == "pending"
 
 
 def test_a_report_about_no_automatic_arming_is_refused(night: World) -> None:
     arming = arm_tonight(night)
-    seq = arming["audit"]["seq"]
-    (attempt,) = rows(night, "auto_attempt")
     (grant,) = rows(night, "standing_grant")
-    for arm_id in (seq + 50, attempt.seq, grant.seq):
-        r = take(night, arm_id, True)
-        assert r.status_code == 422 and r.json()["error"] == "NO_SUCH_ARMING", r.text
-    other_day = take(night, arming, True, ny_date="2026-11-30")
-    assert other_day.status_code == 422 and other_day.json()["error"] == "NO_SUCH_ARMING"
+    for over in (
+        {"issued_at": "2026-12-01T14:48:01+00:00"},  # one second off
+        {"issued_at": payload(grant)["record"]["ts"]},
+        {"ny_date": "2026-11-30"},
+        {"ny_date": "2026-12-02"},
+    ):
+        r = take(night, arming, True, **over)
+        assert r.status_code == 422 and r.json()["error"] == "NO_SUCH_ARMING", (over, r.text)
+    other = take(night, arming, True, account_ref="other-main")
+    assert other.status_code == 422 and other.json()["error"] == "UNKNOWN_ACCOUNT_REF"
     assert rows(night, "arm_taken") == [] and outcome(night) == "pending"
+
+
+def test_the_arming_may_be_named_in_any_offset(night: World) -> None:
+    arming = arm_tonight(night)
+    assert arming["record"]["issued_at"] == "2026-12-01T14:48:00+00:00"
+    assert take(night, arming, True, issued_at="2026-12-01T09:48:00-05:00").status_code == 200
+    (row,) = rows(night, "arm_taken")
+    assert payload(row)["arm_seq"] == arming["audit"]["seq"] and outcome(night) == "taken"
+
+
+def test_a_report_whose_own_time_is_ahead_of_the_clock_is_refused(night: World) -> None:
+    arming = arm_tonight(night)
+    r = take(night, arming, True, ts=(night.clock.t + dt.timedelta(seconds=61)).isoformat())
+    assert r.status_code == 422 and r.json()["error"] == "AHEAD_OF_CLOCK", r.text
+    assert rows(night, "arm_taken") == [] and outcome(night) == "pending"
+
+
+def test_the_deadline_is_judged_by_the_apis_clock_not_the_reports(night: World) -> None:
+    arming = arm_tonight(night)
+    at_ny(night, 9, 59, 0)
+    early = dt.datetime(2026, 12, 1, 9, 58, 0, tzinfo=ET).isoformat()  # it says it took it a minute ago
+    assert take(night, arming, True, ts=early).status_code == 200
+    assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
 
 
 def test_a_report_about_the_owners_own_arming_is_refused(world: World) -> None:
@@ -131,9 +170,26 @@ def test_a_report_about_the_owners_own_arming_is_refused(world: World) -> None:
     at(w, NIGHT)
     r = w.arm(account_ref=REF, env="paper")
     assert r.status_code == 200, r.text
-    got = take(w, r.json()["audit"]["seq"], False, "AUTO_STALE")
+    got = take(w, r.json(), False, "AUTO_STALE")
     assert got.status_code == 422 and got.json()["error"] == "NO_SUCH_ARMING"
     assert served(w)["armed"] is True and rows(w, "arm_taken", "auto_withdrawn") == []
+
+
+def test_a_report_never_touches_the_owners_arming_of_the_same_second(night: World) -> None:
+    """One automatic arming a night and account, so the name is unique among automatic armings; the owner's own
+    arming, even issued in the very same second, is never the one a report means."""
+    arming = arm_tonight(night)
+    assert night.control("disarm", {"account_ref": REF}).status_code == 200
+    mine = night.arm(account_ref=REF, env="paper")
+    assert mine.status_code == 200, mine.text
+    assert mine.json()["record"]["issued_at"] == arming["record"]["issued_at"]
+    assert take(night, arming, False, "AUTO_STALE").status_code == 200
+    (row,) = rows(night, "arm_taken")
+    assert payload(row)["arm_seq"] == arming["audit"]["seq"] != mine.json()["audit"]["seq"]
+    at_ny(night, 10, 30)
+    st = served(night)
+    assert st["armed"] is True and st["seq"] == mine.json()["audit"]["seq"] and st["record"]["actor"] == "owner"
+    assert [p["arm_seq"] for p in withdrawn(night)] == [arming["audit"]["seq"]]
 
 
 # ---- the deadline --------------------------------------------------------------------------------------------------

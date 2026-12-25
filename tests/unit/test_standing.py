@@ -247,19 +247,23 @@ TAKE_SCHEMA = "quantdesk/arm_taken@1"
 
 
 def arm_tonight(w: World) -> dict[str, Any]:
-    """Tonight's automatic arming, as the request's answer gives it: the record and the arming's id (`audit.seq`)."""
+    """Tonight's automatic arming, as the request's answer gives it: the record and its audit row (`audit.seq`)."""
     r = ask(w)
     assert r.status_code == 200, r.text
     out: dict[str, Any] = r.json()
     return out
 
 
-def take(w: World, arming: dict[str, Any] | int, taken: bool, *why: str, key_id: str = "gateway-1", **over: Any) -> Any:
+def take_body(w: World, arming: dict[str, Any], taken: bool, *why: str) -> dict[str, Any]:
+    """The order service names the arming as it was served to it: the account and the record's own `issued_at`."""
+    rec = arming.get("record", arming)
+    return {"schema": TAKE_SCHEMA, "account_ref": rec["account_ref"], "ny_date": today(w).isoformat(),
+            "issued_at": rec["issued_at"], "taken": taken, "codes": list(why), "ts": w.clock.t.isoformat()}  # fmt: skip
+
+
+def take(w: World, arming: dict[str, Any], taken: bool, *why: str, key_id: str = "gateway-1", **over: Any) -> Any:
     """The order service's report that it took, or refused, the arming."""
-    arm_id = arming if isinstance(arming, int) else arming["audit"]["seq"]
-    body = {"schema": TAKE_SCHEMA, "ny_date": today(w).isoformat(), "arm_id": arm_id, "taken": taken,
-            "codes": list(why), **over}  # fmt: skip
-    return w.post("/ingest/arm_taken", body, key_id)
+    return w.post("/ingest/arm_taken", {**take_body(w, arming, taken, *why), **over}, key_id)
 
 
 def auto(w: World) -> dict[str, Any]:

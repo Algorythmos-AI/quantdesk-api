@@ -18,7 +18,7 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
 | `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
 | `POST /control/standing_grant`, `/control/standing_revoke` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | The owner's standing yes for the paper account, and its revoke: see "Automatic paper arming". No machine key reaches either. |
-| `POST /control/auto_arm` | machine key whose `control` scope lists `auto_arm`; the owner's token is not accepted | The one request a night for the automatic paper arming. The body carries no limit. |
+| `POST /control/auto_arm` | machine key whose `control` scope lists `auto_arm`; the owner's token is not accepted | The one request a night for the automatic paper arming, when the owner has switched it on. The body carries no limit. |
 | `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. |
 | `POST /control/kill_clear` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Removes a kill file (or lowers it with `lower_to`), then the audit row. Needs a reason code. |
 | `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
@@ -114,6 +114,10 @@ Adding the read to a key: `metrics` is a read name this version introduces. A sc
 does not know is refused whole, so add `metrics` to `scopes.json` only once this version is the one running.
 
 ## Automatic paper arming
+
+**Built, not switched on.** This section describes what the code does when the owner has switched it on. Nothing here runs
+until he has: it needs the scope names below in his `scopes.json`, the requesting key, the decisions folder on the host, and
+his standing yes. Until then every arming is the owner's own `POST /control/arm`, as before.
 
 For the paper account only (`paper` is a literal on this path: an api whose own account is another refuses every step with
 `AUTO_NOT_PAPER`, and the record that is written says `paper` whatever any file or request says).
@@ -321,10 +325,11 @@ deploys by image digest, so `main` does not change what runs until the owner run
 ## What it never does
 
 - It never places or cancels an order or holds a broker key. It arms trading only on the owner's word, through Access and a TOTP code:
-  his arm for one session, or his standing yes for the paper account, on which the api arms that account itself each night when
-  every check is green ("Automatic paper arming"). Nothing automatic exists for any other account.
+  his arm for one session, or, when the owner has switched it on, his standing yes for the paper account, on which the api arms
+  that account itself each night when every check is green ("Automatic paper arming": built, not switched on). Nothing automatic
+  exists for any other account.
 - It never accepts an arm record, a limit, a kill or a clear from a machine key. A service may report a `disarm` (the safe direction);
-  one narrow key may ask for the night's automatic paper arming, with no limit in its request.
+  when the owner has switched it on, one narrow key may ask for the night's automatic paper arming, with no limit in its request.
 - It never reads a secret from the environment or a dotenv file, and never logs one: logs are JSON lines with a redaction rule and no request bodies.
 - It never contains a shadow mode, paper profile, simulator, dry-run flag or fixture switch. The SQLite engine of the unit layer exists only under `tests/`.
 - It never stores a headline, statement, setup name or review link (the denylist), and never puts a symbol, price or account number in a page.

@@ -29,7 +29,10 @@ arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scop
           and why. It names the arming as it was served: the account, the day and the record's `issued_at`. A
           take at or after 09:59 New York, and any report about an arming the api no longer lets stand, is answered
           422 and leaves no row (`ingest._store_arm_taken`). Until 09:59 New York the arming is served as armed and
-          the night is `pending`. A "taken" report before 09:59 keeps it to the session's close, or until the order
+          the night is `pending`; but while no take is noted, only as long as the very yes it was made under stands and no
+          kill is in force (`control.arm_state`): after that no arm record is served and no take is noted, a new yes
+          does not bring it back, and its `auto_withdrawn` row is written at 09:59 as for any other. An arming whose
+          take was noted is not ended by a revoke, which stops later nights only. A "taken" report before 09:59 keeps it to the session's close, or until the order
           service lets it go. A refusal withdraws it at once, at any time up to the close and after a noted take too,
           and silence withdraws it at 09:59: `/control/state` then serves no arm record, the owner's own arm is not
           blocked and the standing yes stands. A withdrawal is read from the chain and the clock
@@ -47,7 +50,8 @@ with `night.armed` false; it is `did_not_arm` when the refusal says the take was
 `suspended` as the order service last reported its own marker, or `not_known` without a fresh report.
 
 A standing yes stops counting at the first disarm, kill or kill_clear row after it, and at any change of the kill
-folder after it: a kill cleared on the host leaves no file and no audit row, only the folder's own time of last change.
+folder after it: a kill cleared on the host leaves no file and no audit row, only the folder's own time of last change,
+which the yes keeps beside its record (`standing_yes.py`).
 
 `paper` is a literal on this path. The request models have no other word for the environment, the record is written
 with the one constant `control.AUTO_ENV`, and an api whose own account is not the paper one refuses (`AUTO_NOT_PAPER`).
@@ -82,6 +86,7 @@ from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditRow
 from quantdesk_api.security import Owner
+from quantdesk_api.standing_yes import FOLDER_TIME, folder_time, newest, standing_grant, stop_after
 from quantdesk_api.state import AppState
 
 ACTOR: Final = control.AUTO_ACTOR
@@ -92,7 +97,6 @@ REVOKE_SCHEMA: Final = "quantdesk-api/standing_revoke@1"
 WINDOW_FROM_ET: Final = dt.time(9, 48)
 WINDOW_UNTIL_ET: Final = dt.time(9, 55)
 LATEST_END_ET: Final = dt.time(16, 0)
-STOPS: Final = ("disarm", "kill", "kill_clear")  # any of these after a standing yes ends it
 DECISION_SCHEMA: Final = "quantdesk-infra/arm-decision@1"
 DECISION_MAX_AGE: Final = dt.timedelta(minutes=15)
 DECISION_MAX_BYTES: Final = 256_000
@@ -161,17 +165,17 @@ def _refuse(s: Session, now: dt.datetime, owner: Owner, codes: list[str], ref: s
 
 
 def _record(
-    s: Session, now: dt.datetime, owner: Owner, action: str, rec: dict[str, Any], counter: int
+    s: Session, now: dt.datetime, owner: Owner, action: str, rec: dict[str, Any], counter: int, beside: dict[str, Any]
 ) -> dict[str, Any]:
-    """The code is consumed and the row written in ONE transaction: a failure leaves neither."""
+    """The code is consumed and the row written in ONE transaction: a failure leaves neither. `beside` is what the row
+    holds next to the record: for the api's own use, not part of what the owner said."""
     ref = str(rec["account_ref"])
     if not control._consume_step_up(s, counter, now):
         s.rollback()
         raise control._refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, ref)
     try:
-        row = audit.append(
-            s, now=now, actor=owner.actor, action=action, payload={"record": rec, "via": "access"}, account_ref=ref
-        )
+        payload = {"record": rec, "via": "access", **beside}
+        row = audit.append(s, now=now, actor=owner.actor, action=action, payload=payload, account_ref=ref)
         s.commit()
     except audit.AuditError as e:
         s.rollback()
@@ -188,7 +192,8 @@ def grant(state: AppState, s: Session, owner: Owner, req: GrantRequest, code: st
     codes = control.limit_codes(cfg, req)
     if not control.auto_env(cfg):
         codes.append("AUTO_NOT_PAPER")
-    if control.any_kill(state):
+    folder = folder_time(state)  # before the kill files: a kill set and cleared after this read leaves another time
+    if folder is None or control.any_kill(state):  # a folder that cannot be read is a kill
         codes.append("KILL_IN_FORCE")
     figures = {k: v for k, v in req.model_dump(mode="json").items() if k in FIGURES}
     if not codes:  # figures that could never arm (core's own rules) are refused now, not on some later night
@@ -212,13 +217,13 @@ def grant(state: AppState, s: Session, owner: Owner, req: GrantRequest, code: st
         "actor": owner.actor,
         "ts": to_utc_iso(now),
     }
-    return _record(s, now, owner, "standing_grant", rec, counter)
+    return _record(s, now, owner, "standing_grant", rec, counter, {FOLDER_TIME: folder})
 
 
 def _granted_refs(s: Session) -> list[str]:
     """Every account whose newest word is a standing yes, one this api no longer serves included."""
     refs = s.execute(select(AuditRow.account_ref).where(AuditRow.action == "standing_grant").distinct()).scalars()
-    found = ((ref, _newest(s, ref, "standing_grant", "standing_revoke")) for ref in refs if ref is not None)
+    found = ((ref, newest(s, ref, "standing_grant", "standing_revoke")) for ref in refs if ref is not None)
     return sorted(ref for ref, row in found if row is not None and row.action == "standing_grant")
 
 
@@ -400,33 +405,11 @@ def session_today(state: AppState, day: dt.date) -> tuple[dt.datetime | None, bo
 # ---- the standing yes, as it stands now ----------------------------------------------------------------------------
 
 
-def _newest(s: Session, ref: str, *actions: str) -> AuditRow | None:
-    q = select(AuditRow).where(AuditRow.account_ref == ref, AuditRow.action.in_(actions))
-    return s.execute(q.order_by(AuditRow.seq.desc()).limit(1)).scalar_one_or_none()
-
-
-def _kill_changed_since(state: AppState, t: dt.datetime) -> bool:
-    try:
-        return state.runtime.control_dir.stat().st_mtime > t.timestamp()
-    except OSError:
-        return True
-
-
-def _stop_after(s: Session, g: AuditRow, ref: str) -> AuditRow | None:
-    """The first disarm, kill or kill clear after the standing yes `g`: what ended it."""
-    q = select(AuditRow).where(
-        AuditRow.seq > g.seq,
-        AuditRow.action.in_(STOPS),
-        (AuditRow.account_ref == ref) | AuditRow.account_ref.is_(None),
-    )
-    return s.execute(q.order_by(AuditRow.seq).limit(1)).scalar_one_or_none()
-
-
 def ended_by(s: Session, ref: str) -> dict[str, Any] | None:
     """The stop that ended the newest standing yes, from its audit row; None when no row did: the owner withdrew it,
     never gave one, or a kill was set or cleared on the host, which leaves no row here."""
-    g = _newest(s, ref, "standing_grant", "standing_revoke")
-    row = _stop_after(s, g, ref) if g is not None and g.action == "standing_grant" else None
+    g = newest(s, ref, "standing_grant", "standing_revoke")
+    row = stop_after(s, g, ref) if g is not None and g.action == "standing_grant" else None
     if row is None:
         return None
     try:
@@ -434,24 +417,6 @@ def ended_by(s: Session, ref: str) -> dict[str, Any] | None:
     except (ValueError, KeyError, TypeError):
         reason = None
     return {"action": row.action, "reason": reason if isinstance(reason, str) else None, "ts": row.ts}
-
-
-def standing_grant(state: AppState, s: Session, ref: str) -> tuple[AuditRow | None, list[str]]:
-    """The newest standing yes for `ref` and every reason it does not count (empty: it stands). None with `NO_GRANT`
-    when there is none or the newest word is a revoke."""
-    g = _newest(s, ref, "standing_grant", "standing_revoke")
-    if g is None or g.action != "standing_grant":
-        return None, ["NO_GRANT"]
-    codes: list[str] = []
-    if _stop_after(s, g, ref) is not None:
-        codes.append("GRANT_STOPPED")
-    try:
-        changed = _kill_changed_since(state, dt.datetime.fromisoformat(g.ts))
-    except ValueError:
-        changed = True
-    if changed:
-        codes.append("KILL_SINCE_GRANT")
-    return g, codes
 
 
 def _held(g: AuditRow, ref: str) -> tuple[GrantRequest, str] | None:
@@ -509,7 +474,7 @@ def _turned_away(
 
 def attempt_of(s: Session, ref: str, day: dt.date) -> AuditRow | None:
     """The night's attempt row. A newest attempt that cannot be read counts as tonight's: nothing arms past it."""
-    row = _newest(s, ref, "auto_attempt")
+    row = newest(s, ref, "auto_attempt")
     if row is None:
         return None
     try:
@@ -593,7 +558,7 @@ def auto_state(state: AppState, s: Session, now: dt.datetime) -> dict[str, Any]:
             night["refused"] = True  # the attempt left no arming behind
             outcome = "did_not_arm"
         else:
-            cur = control.arm_state(s, ref, now)
+            cur = control.arm_state(state, s, ref, now)
             night["armed"] = bool(cur["armed"]) and cur["seq"] == arm.seq
             night["taken"] = take.taken
             outcome = "taken" if take.taken else "did_not_arm" if take.withdrawn else "pending"
@@ -645,7 +610,7 @@ def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> d
         raise ApiError(503, "AUDIT_UNAVAILABLE") from e
     if control.any_kill(state):
         codes.append("KILL_IN_FORCE")
-    if control.arm_state(s, ref, now)["armed"]:
+    if control.arm_state(state, s, ref, now)["armed"]:
         codes.append("ALREADY_ARMED")
     g, why = standing_grant(state, s, ref)
     codes += why

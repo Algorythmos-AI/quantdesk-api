@@ -41,7 +41,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit, contracts, totp
+from quantdesk_api import audit, contracts, standing_yes, totp
 from quantdesk_api.config import ACCOUNT_REF_FIELD, ENGINE_FIELD, SECRET_TOTP, ApiConfig
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
@@ -230,9 +230,30 @@ def auto_take(s: Session, row: AuditRow, now: dt.datetime) -> Take | None:
     return Take(row.seq, day.isoformat(), taken, withdrawn, recorded, reason, at, deadline)
 
 
-def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
-    """`{"account_ref", "armed", "record"}`: armed only when the newest arm/disarm row for the account is an arm whose
-    window has not ended. An automatic arming that was withdrawn (`auto_take`) is served as no arming at all."""
+def _no_arming(ref: str) -> dict[str, Any]:
+    return {"account_ref": ref, "armed": False, "record": None, "seq": None}
+
+
+def own_yes_stands(state: AppState, s: Session, row: AuditRow) -> bool:
+    """The automatic arming in `row` still has its ground: the very yes it was made under is the one that stands now,
+    and no kill is in force."""
+    g, codes = standing_yes.standing_grant(state, s, row.account_ref or "")
+    return g is not None and not codes and (auto_of(row) or {}).get("grant_seq") == g.seq and not any_kill(state)
+
+
+def arm_state(state: AppState, s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
+    """`{"account_ref", "armed", "record", "seq"}` as every reader is served it: what the chain says (`arm_on_chain`),
+    except that an automatic arming whose take is not noted is no arming at all once its own yes no longer stands."""
+    cur, pending = arm_on_chain(s, ref, now)
+    if cur["armed"] and pending is not None and not own_yes_stands(state, s, pending):
+        return _no_arming(ref)
+    return cur
+
+
+def arm_on_chain(s: Session, ref: str, now: dt.datetime) -> tuple[dict[str, Any], AuditRow | None]:
+    """The arming by the chain and the clock alone, and its row when it is an automatic one whose take is not noted.
+    Armed only when the newest arm/disarm row for the account is an arm whose window has not ended. An automatic
+    arming that was withdrawn (`auto_take`) is no arming at all."""
     row = s.execute(
         select(AuditRow)
         .where(AuditRow.account_ref == ref, AuditRow.action.in_(("arm", "disarm")))
@@ -240,9 +261,10 @@ def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
         .limit(1)
     ).scalar_one_or_none()
     if row is None:
-        return {"account_ref": ref, "armed": False, "record": None, "seq": None}
-    if row.action == "arm" and (take := auto_take(s, row, now)) is not None and take.withdrawn:
-        return {"account_ref": ref, "armed": False, "record": None, "seq": None}
+        return _no_arming(ref), None
+    take = auto_take(s, row, now) if row.action == "arm" else None
+    if take is not None and take.withdrawn:
+        return _no_arming(ref), None
     rec = _record_of(row)
     armed = False
     if row.action == "arm":
@@ -250,7 +272,8 @@ def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
             armed = dt.datetime.fromisoformat(str(rec["expires_at"])) > now
         except (KeyError, ValueError):
             armed = False
-    return {"account_ref": ref, "armed": armed, "record": rec, "seq": row.seq}
+    cur = {"account_ref": ref, "armed": armed, "record": rec, "seq": row.seq}
+    return cur, row if take is not None and not take.taken else None
 
 
 def kill_state(state: AppState) -> dict[str, Any]:
@@ -279,7 +302,7 @@ def control_state(state: AppState, s: Session) -> dict[str, Any]:
     seq, head = audit.head(s)
     return {
         "as_of": iso_utc(now),
-        "arms": [arm_state(s, ref, now) for ref in state.config.account_refs],
+        "arms": [arm_state(state, s, ref, now) for ref in state.config.account_refs],
         "kill": kill_state(state),
         "audit_head": {"seq": seq, "hash": head},
         "close_deliveries": close_deliveries(s, now),
@@ -411,7 +434,7 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
             codes.append("ARM_AFTER_1630_ET")
     if any_kill(state):
         codes.append("KILL_IN_FORCE")
-    if req.account_ref in cfg.account_refs and arm_state(s, req.account_ref, now)["armed"]:
+    if req.account_ref in cfg.account_refs and arm_state(state, s, req.account_ref, now)["armed"]:
         codes.append("ALREADY_ARMED")
     rec: dict[str, Any] = {
         "schema": "quantdesk/control@1",

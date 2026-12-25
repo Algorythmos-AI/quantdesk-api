@@ -1,0 +1,71 @@
+"""Whether the owner's standing yes still stands, read from the audit chain and the kill folder.
+
+It is a module of its own because the armed state (`control.arm_state`) asks it about an automatic arming, while
+`standing.py`, which makes the yes and the arming, is built on `control`.
+
+A yes stops counting at the first disarm, kill or kill_clear row after it. A kill set and cleared on the host leaves no
+row and no file, only the folder's own time of last change: the yes keeps that time beside its record
+(`control_mtime_ns`) and stands only while the folder's is exactly that one, and not later than the yes. So neither a
+yes stamped by a fast clock nor a folder time set back makes a yes outlive a kill."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from typing import Final
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from quantdesk_api.models import AuditRow
+from quantdesk_api.state import AppState
+
+STOPS: Final = ("disarm", "kill", "kill_clear")  # any of these after a standing yes ends it
+FOLDER_TIME: Final = "control_mtime_ns"  # beside the record in the yes's own audit row
+
+
+def newest(s: Session, ref: str, *actions: str) -> AuditRow | None:
+    q = select(AuditRow).where(AuditRow.account_ref == ref, AuditRow.action.in_(actions))
+    return s.execute(q.order_by(AuditRow.seq.desc()).limit(1)).scalar_one_or_none()
+
+
+def folder_time(state: AppState) -> int | None:
+    """The kill folder's time of last change in nanoseconds; None when it cannot be read."""
+    try:
+        return state.runtime.control_dir.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _folder_unchanged(state: AppState, g: AuditRow) -> bool:
+    """The kill folder is as it was when `g` was given. A row that does not hold the folder's time cannot say so."""
+    try:
+        kept, given = json.loads(g.payload).get(FOLDER_TIME), dt.datetime.fromisoformat(g.ts)
+    except (ValueError, AttributeError):
+        return False
+    seen = folder_time(state)
+    return type(kept) is int and seen == kept and kept / 1e9 <= given.timestamp()
+
+
+def stop_after(s: Session, g: AuditRow, ref: str) -> AuditRow | None:
+    """The first disarm, kill or kill clear after the standing yes `g`: what ended it."""
+    q = select(AuditRow).where(
+        AuditRow.seq > g.seq,
+        AuditRow.action.in_(STOPS),
+        (AuditRow.account_ref == ref) | AuditRow.account_ref.is_(None),
+    )
+    return s.execute(q.order_by(AuditRow.seq).limit(1)).scalar_one_or_none()
+
+
+def standing_grant(state: AppState, s: Session, ref: str) -> tuple[AuditRow | None, list[str]]:
+    """The newest standing yes for `ref` and every reason it does not count (empty: it stands). None with `NO_GRANT`
+    when there is none or the newest word is a revoke."""
+    g = newest(s, ref, "standing_grant", "standing_revoke")
+    if g is None or g.action != "standing_grant":
+        return None, ["NO_GRANT"]
+    codes: list[str] = []
+    if stop_after(s, g, ref) is not None:
+        codes.append("GRANT_STOPPED")
+    if not _folder_unchanged(state, g):
+        codes.append("KILL_SINCE_GRANT")
+    return g, codes

@@ -413,8 +413,9 @@ def _store_arm_taken(state: AppState, s: Session, data: dict[str, Any], key: Mac
                                api no longer lets stand
         ARMING_WITHDRAWN       before that, for an arming the api no longer lets stand: it was refused or withdrawn,
                                it is not the arming served now (a disarm or the owner's own arm came after it), or,
-                               for a take, a kill is in force or no standing yes stands any more (a revoke, a
-                               disarm, a kill or a kill clear after it, a change of the kill folder)
+                               for a take, a kill is in force or the yes it was made under is not the one that
+                               stands now (a revoke, a disarm, a kill or a kill clear after it, a change of the
+                               kill folder, a newer yes)
 
     A refusal of the arming the api still lets stand is noted at any time up to the arming's end, the session's close:
     the order service holds nothing any more, so an arming still served would only block the owner's own.
@@ -457,10 +458,11 @@ def _not_noted(
     late = now >= take.deadline
     if taken and late:
         return "NOT_TAKEN_BY_DEADLINE"
-    served = control.arm_state(s, ref, now)
+    # A refusal is judged by the chain alone: it is noted also for an arming whose yes is gone, which nobody is served.
+    served = control.arm_state(state, s, ref, now) if taken else control.arm_on_chain(s, ref, now)[0]
     if take.withdrawn or not served["armed"] or served["seq"] != arm.seq:
         return "NOT_TAKEN_BY_DEADLINE" if late else "ARMING_WITHDRAWN"
-    if taken and (control.any_kill(state) or standing.standing_grant(state, s, ref)[1]):
+    if taken and not control.own_yes_stands(state, s, arm):
         return "ARMING_WITHDRAWN"
     return None
 

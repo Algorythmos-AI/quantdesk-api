@@ -398,8 +398,10 @@ def test_the_owners_own_arming_needs_no_take_report(world: World) -> None:
 def test_a_withdrawn_arming_reads_withdrawn_to_every_reader_of_the_armed_state(night: World) -> None:
     arm_tonight(night)
     with night.state.session_factory() as s:
-        assert control.arm_state(s, REF, NIGHT.replace(minute=58, second=59))["armed"] is True
-        late = control.arm_state(s, REF, NIGHT.replace(minute=59, second=0))  # no row written: the time alone decides
+        assert control.arm_state(night.state, s, REF, NIGHT.replace(minute=58, second=59))["armed"] is True
+        late = control.arm_state(
+            night.state, s, REF, NIGHT.replace(minute=59, second=0)
+        )  # no row written: the time alone decides
         assert late == {"account_ref": REF, "armed": False, "record": None, "seq": None}
     assert rows(night, "auto_withdrawn") == []
 

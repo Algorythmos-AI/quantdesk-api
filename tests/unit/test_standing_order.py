@@ -509,8 +509,7 @@ def unlistable(mp: pytest.MonkeyPatch) -> None:
 def timeless(mp: pytest.MonkeyPatch) -> None:
     """The folder's time cannot be read, the files can."""
     read_only(mp)
-    for m in (standing, standing_yes):
-        mp.setattr(m, "folder_time", lambda _state: None)
+    mp.setattr(standing_yes, "folder_time", lambda _state: None)
 
 
 @pytest.mark.parametrize(("fault", "there"), [(unlistable, "KILL_UNREADABLE"), (timeless, NONE_THERE)])
@@ -947,6 +946,7 @@ def test_the_code_of_the_arm_that_was_refused_arms_when_he_asks_again(
 
 
 def test_a_kill_there_at_the_second_look_refuses_the_arm_whatever_the_folders_time_says(night: World) -> None:
+    without_a_yes(night)
     kept = night.runtime.control_dir.stat()
 
     def no_trace(w: World) -> None:
@@ -1125,7 +1125,7 @@ def test_no_yes_is_given_when_the_kill_folders_time_cannot_be_read(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     w = t.setup(world)
-    monkeypatch.setattr(standing, "folder_time", lambda state: None)
+    monkeypatch.setattr(standing_yes, "folder_time", lambda state: None)
     r = t.grant(w)
     assert r.status_code == 422 and codes(r) == ["KILL_IN_FORCE"] and rows(w, "standing_grant") == []
 

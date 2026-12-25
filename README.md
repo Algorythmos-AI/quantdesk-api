@@ -141,7 +141,8 @@ started again as another, also when the account has the same label.
    **A kill that cannot be written** (`500 KILL_WRITE_FAILED`: the disk is full, say) stops the desk all the same. In the same
    request the api writes the owner's own disarm, one `disarm` row with `cause` beside the record, for its account, armed or not,
    and for any other that still has a standing yes. It ends the yes and an arming in force, automatic or his own, its take noted
-   or not, and an arm or a yes still on its way is refused behind it (see "A stop overtakes"). The answer stays the failure, whatever the kill's scope, and `codes` goes on with what is true after it, read again and not concluded:
+   or not, and an arm or a yes still on its way is refused behind it (see "A stop overtakes"). The answer stays the failure,
+   whatever the kill's scope, and `codes` goes on with what is true after it, read again and not concluded:
    - the kill in force for what he tried to stop, the whole desk or the engine he named: `KILL_1_IN_FORCE`, `KILL_2_IN_FORCE`,
      `KILL_3_IN_FORCE`, `NO_KILL_IN_FORCE` or `KILL_UNREADABLE` (counts as state 1). An older, lower kill may still be there; and
      when only the last sync of the folder failed, the new one is in place, though it may not outlive a power cut. A kill of one
@@ -273,6 +274,9 @@ running api does not know is refused whole, so add them to `scopes.json` only on
 - **A failed kill waits for the audit lock.** When the kill file cannot be written, the disarm that takes its place waits for the
   audit chain's lock as long as another request holds it, with no limit: giving up would leave the desk armed. The console stops
   waiting after 15 s and says "Not confirmed". Then look at the state, and press Disarm.
+- **A failed kill that leaves no trace.** When neither the kill file nor the disarm row can be written and the kill folder did not
+  change, an arm that is held up at that moment has nothing to see, and goes into force once the database takes rows again. Look at
+  the state after such an answer, and press Disarm.
 - **A request held up before its first look.** An arm or a yes that is held up on its way to the api, or that waits there for a
   free thread or database connection, has not looked yet. A stop that is answered meanwhile is then an earlier one for it. The step-up
   code sets the limit: it is good for at most 60 s from when it first shows.

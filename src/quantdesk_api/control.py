@@ -537,9 +537,8 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
     if not _consume_step_up(s, counter, now):
         s.rollback()
         raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, req.account_ref)
-    lock(
-        s, "audit"
-    )  # then look again: he may have stopped, or the nightly request may have armed, since the first look
+    # Then look again under the lock: he may have stopped since the first look, or the nightly request may have armed.
+    lock(s, "audit")
     if stopped_since(state, s, req.account_ref, first):
         codes.append(STOPPED_SINCE)
     if arm_state(state, s, req.account_ref, state.now())["armed"]:

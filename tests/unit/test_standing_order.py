@@ -453,6 +453,25 @@ def test_a_database_that_is_back_for_the_second_look_is_believed(night: World) -
     assert codes(r) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
 
 
+def second_look_fails(mp: pytest.MonkeyPatch) -> None:
+    def gone(*_a: Any) -> Any:
+        raise OperationalError("gone", {}, Exception("gone"))
+
+    mp.setattr(standing, "standing_grant", gone)
+    mp.setattr(control, "arm_state", gone)
+
+
+def test_a_second_look_that_fails_says_nothing_of_what_was_not_there(night: World) -> None:
+    revoked(night)
+    assert codes(stop(night, no_space, second_look_fails)) == [NOT_WRITTEN, NONE_THERE]
+
+
+def test_a_second_look_that_fails_does_not_say_ended_of_what_was_there(night: World) -> None:
+    noted(night)
+    assert codes(stop(night, no_space, second_look_fails)) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
+    disarmed_by_the_kill(night)
+
+
 # which kill is in force after it
 def older(state: int, **where: str) -> Callable[[World], None]:
     def go(w: World) -> None:

@@ -1375,8 +1375,9 @@ def test_a_lower_stop_is_set_when_the_higher_kill_goes_before_its_mark(
         assert clear(night, kind).status_code == 200
 
     at_the_mark(monkeypatch, night, cleared)
-    if who_reads == "core":
-        monkeypatch.setattr(control, "_file_state", lambda _kf, _scope: (None, False))
+    if who_reads == "core":  # the higher kill came after the api's first look
+        looks, real = [(None, False)], control._file_state
+        monkeypatch.setattr(control, "_file_state", lambda kf, scope: looks.pop() if looks else real(kf, scope))
     r = night.control("kill", {"state": asked, "scope": "root"})
     assert r.status_code == 200, r.text
     assert json.loads(kill_files(night)["ROOT"])["state"] == asked

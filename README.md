@@ -76,10 +76,11 @@ the database is down; setting one always can.
 all, and again once it holds the audit chain's lock. When a `kill`, a `kill_clear` or a `disarm` came in between, of whatever engine or
 account, or when the kill folder has changed or cannot be read, the answer is 422 `KILL_CLEAR_REFUSED` with `STOP_SINCE_REQUEST`, the
 kill stays, the refusal is an audit row (`kill_clear_refused`) and the code is not spent. A `kill` that is refused with
-`KILL_WOULD_LOWER`, because more is in force already, is a stop as well: it leaves its mark on the kill folder's time. That ends no
-standing yes and no automatic arming that the higher kill had not ended already, whichever engine it is for.
+`KILL_WOULD_LOWER`, because more is in force already, is a stop as well: it leaves its mark on the kill folder's time. After the mark it
+looks at the kill file once more, and is set after all when nothing higher is there by then. The mark ends no standing yes and no
+automatic arming that the higher kill had not ended already, whichever engine it is for.
 
-It looks at both once more right before the kill file is touched, for a stop that landed after the code was spent. The answer is the
+The clear looks at both once more right before the kill file is touched, for a stop that landed after the code was spent. The answer is the
 same, also when the database does not say or takes no row, and the kill stays, but **the code is spent**: `codes` then holds
 `STEP_UP_SPENT` too, as it does when the kill file could not be changed afterwards, and the next clear needs the next code. Look at
 what is in force now, and clear again only if that is still wanted. While the kill folder is gone or cannot be read nothing can be
@@ -87,7 +88,8 @@ cleared; a new kill makes a folder that is gone.
 
 **Limit: a stop in the last moment.** A kill that lands between that last look and core taking the folder's lock is not seen and is
 cleared, or lowered, with the older one. A `kill` that fails or is refused in that moment, or whose row is not written yet, is not seen
-either. When a stop and a clear were on their way at the same time, look at the state afterwards.
+either. Nor is, at any moment, a lower kill that core refuses on the host itself: only the api leaves
+the mark. When a stop and a clear were on their way at the same time, look at the state afterwards.
 
 ## Reading `close_delivery` requests (for execution)
 

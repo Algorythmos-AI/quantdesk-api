@@ -617,15 +617,10 @@ def kill_files(state: AppState, engine: str) -> KillFiles:
 
 
 def _file_state(kf: KillFiles, scope: str) -> tuple[int | None, bool]:
-    """(state, unreadable) of the one file `scope` names, never the merge of root and engine."""
-    path = kf.root_path if scope == "root" else kf.engine_path
-    try:
-        if not path.exists() and not path.is_symlink():
-            return None, False
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        return int(doc["state"]), False
-    except (OSError, ValueError, KeyError, TypeError):
-        return 1, True
+    """(state, unreadable) of the one file `scope` names, never the merge of root and engine. Core's own reading of it:
+    a record that breaks the contract, or sits in the wrong file, is unreadable there (state 1) whatever number it
+    carries."""
+    return kf._read_one(kf.root_path if scope == "root" else kf.engine_path)
 
 
 def _record_kill(
@@ -672,28 +667,41 @@ def kill_there(state: AppState, engine: str | None) -> str:
     return f"KILL_{int(r.state)}_IN_FORCE"
 
 
-def _would_lower(state: AppState) -> ApiError:
-    """A stop with less than what is in force: nothing to write, and still his last word. The kill folder's time tells a
-    clear that is on its way (`folder_moved`). A folder that does not take the time does not let a file go either. No
-    standing yes is lost by it: the higher kill, of whichever engine, ended every one, and none is given beside it."""
+def _more_in_force(kf: KillFiles, req: KillRequest) -> bool:
+    cur, unreadable = _file_state(kf, req.scope)
+    return cur is not None and not unreadable and cur > req.state
+
+
+def _set_kill(state: AppState, kf: KillFiles, owner: Owner, req: KillRequest, now: dt.datetime) -> dict[str, Any]:
+    """Core's `set`. A stop with less than what is in force writes nothing (`KILL_WOULD_LOWER`) and is still his last
+    word, so the kill folder's time tells a clear that is on its way (`folder_moved`). A folder that does not take the
+    time does not let a file go either. A clear that was past its last look by then may have taken the higher kill away:
+    so the file is looked at once more after the mark, and the stop is set when nothing higher is there now. Once, no
+    loop. No standing yes is lost by the mark: the higher kill, of whichever engine, ended every one, and none is given
+    beside it."""
+    wanted, args = KillState(req.state), (req.scope, owner.actor, req.reason_code, now)
+    if not _more_in_force(kf, req):
+        try:
+            return kf.set(wanted, *args)
+        except KillError as e:
+            if "KILL_WOULD_LOWER" not in e.codes:
+                raise
     with contextlib.suppress(OSError):
         os.utime(state.runtime.control_dir)
-    return ApiError(409, "KILL_WOULD_LOWER")  # clear it (with a reason) before setting a lower state
+    if _more_in_force(kf, req):
+        raise KillError("KILL_WOULD_LOWER")
+    return kf.set(wanted, *args)
 
 
 def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[str, Any]:
     now = state.now()
     if req.engine is not None and req.engine not in state.config.engines:
         raise ApiError(422, "UNKNOWN_ENGINE")
-    kf = kill_files(state, req.engine or ROOT_PROBE)
-    cur, unreadable = _file_state(kf, req.scope)
-    if cur is not None and not unreadable and cur > req.state:
-        raise _would_lower(state)
     try:
-        rec = kf.set(KillState(req.state), req.scope, owner.actor, req.reason_code, now)
+        rec = _set_kill(state, kill_files(state, req.engine or ROOT_PROBE), owner, req, now)
     except (KillError, OSError) as e:  # core wraps every OSError but that of the folder's lock itself
         if isinstance(e, KillError) and "KILL_WOULD_LOWER" in e.codes:
-            raise _would_lower(state) from e
+            raise ApiError(409, "KILL_WOULD_LOWER") from e  # clear it (with a reason) before setting a lower state
         log_event("control", outcome="kill_not_written", level=logging.CRITICAL)
         raise ApiError(500, KILL_NOT_WRITTEN) from e
     entry = _record_kill(state, s, owner, "kill", rec, now)
@@ -724,10 +732,7 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
             raise ApiError(422, "UNKNOWN_ENGINE")
         kf = kill_files(state, req.engine or ROOT_PROBE)
         if req.lower_to is not None:  # what core would refuse is refused here, before the code is spent
-            # Core's own reading of the file, so that this refuses exactly what `lower` would: a record that breaks
-            # the contract, or sits in the wrong file, is unreadable there (state 1) whatever number it carries.
-            target = kf.root_path if req.scope == "root" else kf.engine_path
-            cur, unreadable = kf._read_one(target)
+            cur, unreadable = _file_state(kf, req.scope)  # core's own reading: refuses exactly what `lower` would
             if cur is None or unreadable or cur <= req.lower_to:
                 raise ApiError(409, "KILL_NOT_LOWER")
         # The code is spent, and a chain row says so, in ONE transaction committed BEFORE the kill file is touched:

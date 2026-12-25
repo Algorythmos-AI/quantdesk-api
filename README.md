@@ -313,15 +313,19 @@ core's notice that a channel did not take a page. A page may ring at night only 
 closed, and the order service raises those itself, on its own channels.
 
 - **The setting** is `HH:MM-HH:MM Area/City`, exactly: the start (in), the end (out) and an IANA time zone, for example
-  `22:00-07:00 Europe/Berlin`; the wall clock of that zone counts, over both daylight-saving changes. It has no default.
-  Missing, malformed, equal times or an unknown zone: every page is core's own request, byte for byte. It is the order
-  service's setting in the same form, and both the `api` and the `job` service need it. It is read at the start.
+  `22:00-07:00 Europe/Berlin`; the wall clock of that zone counts, over both daylight-saving changes. The zone has a
+  slash (`UTC` and `EST` are not usable), and start to end is at most twelve hours, so `07:00-22:00`, the two swapped, is
+  refused. It has no default. Missing, malformed or refused: there are no quiet hours, and every page is core's own request,
+  byte for byte. It is the order service's setting in the same form, and both the `api` and the `job` service need it. It is
+  read at the start.
 - **Without sound** is Pushover priority -1, nothing repeated, and Telegram's `disable_notification`. The page still says
   `URGENT` or `ALERT`; on Telegram after core's word for a silent message: `QuantDesk INFO: URGENT, sent without sound: ...`.
 - **Nothing else changes**: priority, latches, spool, the 60 s marker, a lost page and the answer to the engine (`PAGE_LOST`).
-  The hours are asked when a page is sent: one spooled in the night and sent in the morning goes as core sends it.
+  The hours are asked when a page is sent: one spooled in the night and sent in the morning goes as core sends it. An error
+  once the request to Pushover has started leaves the page in the spool; it is never sent a second time at once, with sound.
 - The log says `quiet_hours` with a `state` when a pager is built: `on`, `unset`, `unreadable`, or `not_set` (core's channels
-  could not take the rule: every page rings). Never the hours or the zone.
+  could not take the rule: every page rings), and with `quiet_now` (`true` or `false`), so a wrong setting shows at the
+  start. Never the hours or the zone.
 - The desk watch below is not a page of the api: its checks reach the phone through healthchecks.io's own integrations, and
   this setting does not touch them.
 

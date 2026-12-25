@@ -571,6 +571,7 @@ def test_a_decision_that_names_no_account_is_refused_and_uses_the_attempt(night:
     assert r.status_code == 422 and codes(r) == ["DECISION_ACCOUNT_DIFFERS"], r.text
     (attempt,) = rows(night, "auto_attempt")
     assert payload(attempt)["codes"] == ["DECISION_ACCOUNT_DIFFERS"] and rows(night, "arm") == []
+    night.clock.advance(5)
     decide(night, decision(night))  # a decision that names it, a moment later: the night is spent
     assert ask(night).status_code == 409
 

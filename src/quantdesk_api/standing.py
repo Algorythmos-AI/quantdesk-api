@@ -6,8 +6,8 @@ grant     the owner (Access) and a step-up code, exactly as an arming is protect
 revoke    the owner (Access) and a step-up code. One audit row. A disarm or a kill, which need no code, also stop a
           standing yes.
 
-`paper` is a literal here. The request model has no other word for the environment, the record is written with the
-constant, and an api whose own account is not the paper one refuses (`AUTO_NOT_PAPER`).
+`paper` is a literal on this path. The request model has no other word for the environment, the record is written
+with the one constant `control.AUTO_ENV`, and an api whose own account is not the paper one refuses (`AUTO_NOT_PAPER`).
 """
 
 from __future__ import annotations
@@ -20,7 +20,6 @@ from typing import Any, Final, Literal
 
 from pydantic import Field
 from quantdesk_core.clock import ET, to_utc_iso
-from quantdesk_core.config import Environment
 from quantdesk_core.ids import canonical_json
 from quantdesk_core.safety import ArmingError, ArmingRecord
 from sqlalchemy.orm import Session
@@ -32,7 +31,6 @@ from quantdesk_api.logs import log_event
 from quantdesk_api.security import Owner
 from quantdesk_api.state import AppState
 
-PAPER: Final = "paper"  # the one environment a standing yes and an automatic arming exist for
 ACTOR: Final = "auto.standing"  # the actor of an automatic arming; never the owner's label
 FIGURES: Final = ("budgets", "per_trade_max_loss_usd", "per_day_max_loss_usd", "per_week_max_loss_usd",
                   "max_positions", "max_gross_usd")  # fmt: skip
@@ -63,7 +61,7 @@ def arm_record(ref: str, figures: Mapping[str, Any], issued: dt.datetime, ends: 
         "schema": "quantdesk/control@1",
         "type": "arm",
         "account_ref": ref,
-        "env": PAPER,
+        "env": control.AUTO_ENV,
         **{k: figures[k] for k in FIGURES},
         "issued_at": to_utc_iso(issued),
         "expires_at": to_utc_iso(ends),
@@ -115,7 +113,7 @@ def grant(state: AppState, s: Session, owner: Owner, req: GrantRequest, code: st
     counter = control._verify_step_up(state, s, owner, code, req.account_ref, now)
     cfg = state.config
     codes = control.limit_codes(cfg, req)
-    if cfg.env is not Environment.PAPER:
+    if not control.auto_env(cfg):
         codes.append("AUTO_NOT_PAPER")
     if control.any_kill(state):
         codes.append("KILL_IN_FORCE")
@@ -135,7 +133,7 @@ def grant(state: AppState, s: Session, owner: Owner, req: GrantRequest, code: st
         "schema": GRANT_SCHEMA,
         "type": "standing_grant",
         "account_ref": req.account_ref,
-        "env": PAPER,
+        "env": control.AUTO_ENV,
         **figures,
         "figures_sha256": figures_hash(figures),
         "actor": owner.actor,

@@ -19,7 +19,7 @@ from quantdesk_core.config import Environment
 from quantdesk_core.kill import KillFiles, KillState
 from sqlalchemy import select
 
-from quantdesk_api import audit, scopes
+from quantdesk_api import audit, control, scopes
 from quantdesk_api.models import AuditRow, StepUpState
 from tests.conftest import DEFAULT_SCOPES, World
 from tests.unit.test_d032 import _on
@@ -291,7 +291,7 @@ def test_the_figures_hash_has_one_spelling_for_one_value(w: World) -> None:
 def test_paper_is_a_literal_of_the_grant(w: World) -> None:
     from quantdesk_api import standing
 
-    assert standing.PAPER == "paper" == Environment.PAPER.value
+    assert control.AUTO_ENV == "paper" == Environment.PAPER.value
     assert standing.GrantRequest.model_fields["env"].annotation.__args__ == ("paper",)  # type: ignore[union-attr]
 
 

@@ -33,7 +33,7 @@ from typing import Any, Final, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from quantdesk_core.clock import ET, to_utc_iso
-from quantdesk_core.config import ConfigError, read_secret
+from quantdesk_core.config import ConfigError, Environment, read_secret
 from quantdesk_core.kill import KillError, KillFiles, KillState
 from quantdesk_core.safety import ARM_LATEST_ET, ArmingError, ArmingRecord
 from sqlalchemy import func, select, update
@@ -222,6 +222,20 @@ def _consume_step_up(s: Session, counter: int, now: dt.datetime) -> bool:
         .values(last_counter=counter, used_at=now)
     )
     return bool(won.rowcount == 1)  # type: ignore[attr-defined]
+
+
+# The one environment a standing yes and an automatic arming exist for. A literal, never read from a file or a request:
+# with the config, this module is the only place in the api that names an environment (D-032).
+AUTO_ENV: Final = "paper"
+
+
+def auto_env(cfg: ApiConfig) -> bool:
+    """This api's own account is the one anything automatic may arm."""
+    return cfg.env is Environment.PAPER
+
+
+def says_auto_env(record: dict[str, Any]) -> bool:
+    return record.get("env") == AUTO_ENV
 
 
 def limit_codes(cfg: ApiConfig, req: LimitsIn) -> list[str]:

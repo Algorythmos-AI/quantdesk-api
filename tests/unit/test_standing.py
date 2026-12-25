@@ -360,8 +360,7 @@ def test_grant_needs_a_fresh_code_and_a_code_is_good_once_across_arm_and_grant(w
     again = grant(w, code=code)
     assert again.status_code == 403 and "STEP_UP_REUSED" in again.json()["codes"]
     assert w.arm(code=code, account_ref=REF, env="paper").status_code == 403
-    assert revoke(w, code=code).status_code == 403
-    assert len(rows(w, "standing_grant")) == 1 and rows(w, "arm", "standing_revoke") == []
+    assert len(rows(w, "standing_grant")) == 1 and rows(w, "arm") == []
 
 
 def test_a_code_spent_on_an_arming_does_not_grant(w: World) -> None:
@@ -376,7 +375,8 @@ def test_five_wrong_codes_lock_the_grant_as_they_lock_the_arming(w: World) -> No
         assert grant(w, code="000000").status_code == 403
     locked = grant(w)
     assert locked.status_code == 429 and locked.json()["error"] == "STEP_UP_LOCKED"
-    assert revoke(w).status_code == 429 and rows(w, "standing_grant", "standing_revoke") == []
+    assert rows(w, "standing_grant") == []
+    assert revoke(w, headers=w.owner()).status_code == 200  # off is never locked: it needs no code
 
 
 def test_a_live_api_refuses_a_grant(world: World) -> None:
@@ -453,20 +453,111 @@ def test_a_grant_that_cannot_be_recorded_is_refused_and_its_code_is_not_spent(
 
 
 # ---- its revoke ----------------------------------------------------------------------------------------------------
-def test_revoke_needs_the_code_and_is_one_chained_row(w: World) -> None:
+def test_revoke_needs_no_code_and_is_one_chained_row(w: World) -> None:
     assert grant(w).status_code == 200
     w.clock.advance(60)
-    missing = revoke(w, headers=w.owner())
-    assert missing.status_code == 403 and missing.json()["codes"] == ["STEP_UP_MISSING"]
-    assert revoke(w, code="000000").status_code == 403 and rows(w, "standing_revoke") == []
-    code = w.code()
-    r = revoke(w, code=code)
+    r = revoke(w, headers=w.owner())  # the signed-in owner, and nothing else
     assert r.status_code == 200, r.text
     (row,) = rows(w, "standing_revoke")
-    assert row.actor == "owner" and row.account_ref == REF and r.json()["audit"] == {"seq": row.seq, "hash": row.hash}
-    assert revoke(w, code=code).status_code == 403 and len(rows(w, "standing_revoke")) == 1
+    assert row.actor == "owner" and row.account_ref == REF
+    assert r.json() == {
+        "record": {"schema": "quantdesk-api/standing_revoke@1", "type": "standing_revoke", "account_ref": REF,
+                   "actor": "owner", "ts": "2026-11-30T15:01:00+00:00"},
+        "audit": {"seq": row.seq, "hash": row.hash},
+        "was_granted": True,
+    }  # fmt: skip
+    assert payload(row) == {"record": r.json()["record"], "via": "access"} and counter(w) == counter_after_one_grant(w)
     with w.state.session_factory() as s:
         assert audit.verify(s) == []
+
+
+def counter_after_one_grant(w: World) -> int:
+    """The step-up counter the one grant left: a revoke never moves it."""
+    from quantdesk_api import totp
+
+    return totp.counter_for(EVE)
+
+
+def test_revoke_with_nothing_granted_is_accepted_says_so_and_is_audited(w: World) -> None:
+    r = revoke(w, headers=w.owner())
+    assert r.status_code == 200 and r.json()["was_granted"] is False, r.text
+    w.clock.advance(5)
+    again = revoke(w, headers=w.owner())
+    assert again.status_code == 200 and again.json()["was_granted"] is False
+    assert len(rows(w, "standing_revoke")) == 2 and counter(w) == 0
+    assert grant(w).status_code == 200  # and it stands in the way of nothing
+    assert revoke(w, headers=w.owner()).json()["was_granted"] is True
+    assert revoke(w, headers=w.owner()).json()["was_granted"] is False
+
+
+def test_revoke_ignores_a_code_it_was_sent(w: World) -> None:
+    assert grant(w).status_code == 200
+    spent = counter(w)
+    w.clock.advance(60)
+    for code in ("000000", "not a code", w.code()):
+        r = revoke(w, code=code)
+        assert r.status_code == 200, r.text
+    assert counter(w) == spent and rows(w, "step_up_failed") == [] and len(rows(w, "standing_revoke")) == 3
+
+
+def test_revoke_works_while_the_code_is_locked_out(w: World) -> None:
+    assert grant(w).status_code == 200
+    w.clock.advance(60)
+    for _ in range(5):
+        assert grant(w, code="000000").status_code == 403
+    assert grant(w).status_code == 429
+    r = revoke(w, headers=w.owner())
+    assert r.status_code == 200 and r.json()["was_granted"] is True
+
+
+@pytest.mark.parametrize("who", ["nobody", "machine", "another_audience", "expired"])
+def test_revoke_by_anyone_but_the_owner_is_refused(w: World, who: str) -> None:
+    assert grant(w).status_code == 200
+    body = {"account_ref": REF}
+    if who == "nobody":
+        r = w.client.post("/control/standing_revoke", json=body)
+        assert r.status_code == 401
+    elif who == "machine":
+        for key in ("gateway-1", "auto-arm", "console"):
+            r = w.post("/control/standing_revoke", body, key)
+            assert r.status_code == 403 and r.json()["error"] == "MACHINE_KEY_REFUSED", key
+        both = {**w.sign("gateway-1", json.dumps(body).encode()), **w.owner()}
+        assert w.client.post("/control/standing_revoke", json=body, headers=both).status_code == 403
+    elif who == "another_audience":
+        r = w.client.post("/control/standing_revoke", json=body, headers=w.owner(aud=["someone-else"]))
+        assert r.status_code == 401
+    else:
+        r = w.client.post("/control/standing_revoke", json=body, headers=w.owner(exp=int(w.clock.ts) - 60))
+        assert r.status_code == 401
+    assert rows(w, "standing_revoke") == []
+    assert w.client.get("/control/state", headers=w.owner()).json()["auto"]["granted"] is True
+
+
+def test_a_revoke_can_never_be_replayed_into_a_grant(w: World) -> None:
+    """Everything a revoke carries is the owner's session and an account label. The grant route takes neither as
+    enough: it needs the limits and a fresh code, and a revoke moves no counter and answers with no code."""
+    first = grant(w)
+    assert first.status_code == 200
+    w.clock.advance(60)
+    headers = w.owner()
+    r = revoke(w, headers=headers)
+    assert r.status_code == 200 and counter(w) == counter_after_one_grant(w)
+    as_sent = w.client.post("/control/standing_grant", json={"account_ref": REF}, headers=headers)
+    assert as_sent.status_code == 422 and as_sent.json()["error"] == "INVALID"
+    with_limits = w.client.post("/control/standing_grant", json=grant_body(w), headers=headers)
+    assert with_limits.status_code == 403 and with_limits.json()["codes"] == ["STEP_UP_MISSING"]
+    old_code = {**headers, "x-qd-step-up": totp_code_at(w, EVE)}  # the code the first grant was given with
+    replayed = w.client.post("/control/standing_grant", json=grant_body(w), headers=old_code)
+    assert replayed.status_code == 403
+    assert len(rows(w, "standing_grant")) == 1
+    newest = rows(w, "standing_grant", "standing_revoke")[-1]
+    assert newest.action == "standing_revoke"
+
+
+def totp_code_at(w: World, when: dt.datetime) -> str:
+    from quantdesk_api import totp
+
+    return totp.code_at(totp.secret_bytes(w.totp_secret), totp.counter_for(when))
 
 
 def test_revoke_of_an_account_that_is_not_the_apis_is_refused(w: World) -> None:

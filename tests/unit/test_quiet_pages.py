@@ -195,6 +195,11 @@ def test_a_page_core_itself_sends_without_sound_is_core_s_own(
     assert body["text"].startswith("QuantDesk INFO: Engine") and body["disable_notification"] is True and not d.forms()
 
 
+def test_a_priority_that_does_not_go_to_pushover_is_refused_there_as_core_refuses_it(desk: Desk) -> None:
+    msg = {"title": "Engine", "message": "m", "priority": 3}
+    assert desk.job_alerts().channels[0].post(msg) == "refused" and desk.raw() == []
+
+
 def test_the_api_s_own_pages_make_no_sound(desk: Desk, monkeypatch: pytest.MonkeyPatch) -> None:
     """The digest of a desk that is not well (priority 4, no latch) and a job's priority-5 page, from `_pagers`."""
     bad = {"status": "degraded", "services": [], "api": {"checks": []}}

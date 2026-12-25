@@ -132,7 +132,8 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    - tonight's decision, `<New York date>.json` in the read-only folder `QD_API_ARM_DECISIONS` (default `/auto-arm/decisions`):
      `NO_DECISION` (absent, a link, too large, not JSON, a repeated key, another schema), `DECISION_NOT_TODAY`, `DECISION_STALE`
      (older than 15 minutes, or from the future), `DECISION_RED` (`green` not true, `red` not empty, `items` not exactly the twenty
-     names each exactly `true`, or no `session_kind` and `session_close` it can read), `DECISION_FIGURES_DIFFER`;
+     names each exactly `true`, or no `session_kind` and `session_close` it can read: a close on another day, already past, or later than
+     16:00 New York is refused, never shortened), `DECISION_FIGURES_DIFFER`;
    - its own calendar for the day: `NO_SESSION_TODAY`, the calendar's own code when it cannot say, `DECISION_SESSION_DIFFERS`
      when the close or the half-day flag is not the decision's;
    - its own state, under the audit chain's lock: `KILL_IN_FORCE`, `ALREADY_ARMED`, `NO_GRANT`, `GRANT_STOPPED`,
@@ -140,7 +141,7 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
 
    One `auto_attempt` row carries every reason; with none, the `arm` row (actor `auto.standing`) is written in the same
    transaction and the answer is `200` with the record. The arming ends at the session's close (13:00 New York on a half day),
-   never later than 16:00 New York. An attempt, refused or not, is the night's only one: a later request inside the
+   which is never later than 16:00 New York. An attempt, refused or not, is the night's only one: a later request inside the
    window is `409 ALREADY_ATTEMPTED`.
 3. **The take.** Execution reports on `POST /ingest/arm_taken` (scope word `arm_taken`; `src/quantdesk_api/schemas/arm_taken.schema.json`):
    `{schema: "quantdesk/arm_taken@1", account_ref, ny_date, issued_at, taken, codes, ts}`, the arming named by its record's

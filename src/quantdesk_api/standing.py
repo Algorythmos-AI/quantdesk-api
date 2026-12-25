@@ -13,7 +13,8 @@ auto_arm  one machine key scope, no owner. The request carries no limit: account
                must be there and readable, of the known schema, for this day, at most 15 minutes old and not from
                the future, `green`, with exactly the twenty items and each exactly true, and name the session;
             2. its own calendar: a session today, and the same close and kind as the decision names;
-               The arming ends at that close (13:00 New York on a half day), never later than 16:00 New York;
+               The arming ends at that close (13:00 New York on a half day). A close later than 16:00 New York
+               is refused like one that cannot be read, never shortened;
             3. under the audit chain's lock, its own state: no attempt yet tonight, no kill, not armed, a standing
                yes that still stands (no disarm, kill or kill clear after it, the kill folder unchanged since, the
                chain intact from it), whose figures are the request's and the decision's and within the ceilings.
@@ -284,8 +285,9 @@ def read_decision(folder: Path, day: dt.date, now: dt.datetime) -> tuple[Decisio
     )
     kind, close = doc.get("session_kind"), _instant(doc.get("session_close"))
     if isinstance(kind, str) and kind in ("full", "half") and close is not None:
-        if close.astimezone(ET).date() != day or close <= now:
-            close = None
+        latest = dt.datetime.combine(day, LATEST_END_ET, tzinfo=ET)
+        if close.astimezone(ET).date() != day or close <= now or close > latest:
+            close = None  # another day's, already past, or later than any arming may end: refused, never shortened
     else:
         close = None
     if not green or close is None:
@@ -539,7 +541,7 @@ def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> d
             codes += control.limit_codes(cfg, limits)
             if session_end is not None:  # with no confirmed close there is no record, so nothing can be armed
                 issued = now.replace(microsecond=0)
-                ends = min(session_end, dt.datetime.combine(day, LATEST_END_ET, tzinfo=ET))
+                ends = min(session_end, dt.datetime.combine(day, LATEST_END_ET, tzinfo=ET))  # refused above
                 if ends - issued > dt.timedelta(hours=cfg.ceilings.max_arm_hours):
                     codes.append("ARM_TOO_LONG")
                 rec = arm_record(ref, figures, issued, ends)

@@ -122,8 +122,9 @@ his standing yes. Until then every arming is the owner's own `POST /control/arm`
 
 For the paper account only. `paper` is a literal on this path: an api whose own account is another refuses the standing yes and
 the nightly request with `AUTO_NOT_PAPER`, and the record that is written says `paper` whatever any file or request says. The
-steps that only end or report something are not refused there: a revoke is accepted, `auto_suspended` is held, and an
-`arm_taken` finds no arming (`NO_SUCH_ARMING`).
+steps that only end or report something are not refused there: a revoke is accepted and `auto_suspended` is held. An automatic
+arming made while the api ran as the paper account's is not served, and no take of it is noted (`ARMING_WITHDRAWN`), by an api
+started again as another, also when the account has the same label.
 
 1. **The standing yes.** `POST /control/standing_grant` (owner, Access and a fresh TOTP code) takes the same limits as an arm
    (`account_ref`, `env: "paper"`, budgets, the three loss limits, `max_positions`, `max_gross_usd`) and no end time. It is
@@ -165,7 +166,8 @@ steps that only end or report something are not refused there: a revoke is accep
    `issued_at`. It is an audit row `arm_taken`, not a disarm, and stops no standing yes. Until 09:59 New York (the api's clock)
    the arming is served as armed, but with no take noted only while the very yes it was made under stands and no kill is in
    force: after a revoke, a disarm, a kill, a clear or a newer yes no arm record is served, no take is noted and a new yes does
-   not bring it back. Once its take is noted, a revoke ends later nights only. A `taken: true` report before 09:59 keeps it to
+   not bring it back. On a clock that stands more than 60 s before its `issued_at` (a clock put back) it is not served and not
+   taken, noted take or not. Once its take is noted, a revoke ends later nights only: a disarm ends this one. A `taken: true` report before 09:59 keeps it to
    its end; one that carries any code is invalid. Silence withdraws it at 09:59.
    A `taken: false` report withdraws it at once, at any time up to the session's close and after a noted take too. No later
    report brings it back: `/control/state` then serves no arm record, the
@@ -175,7 +177,8 @@ steps that only end or report something are not refused there: a revoke is accep
    `NO_SUCH_ARMING`; `NOT_TAKEN_BY_DEADLINE` at or after 09:59 New York of the arming's day, for any `taken: true` and for a
    `taken: false` about an arming that was withdrawn, ended or is no longer the one served;
    `ARMING_WITHDRAWN` before that, when the arming was refused or withdrawn, is no longer the one served, or, for a take, a
-   kill is in force or the yes it was made under is not the one that stands now.
+   kill is in force or the yes it was made under is not the one that stands now, or this api does not serve it (it runs as
+   another environment, or its clock stands before the arming's own time).
 4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` and `grant_figures`, the
    six figures the yes was given for (null when no yes stands), `figures_match` and
    `figures_checked_at`. `figures_match` compares them with what the server holds: `true` when the `figures_sha256` of the
@@ -204,9 +207,29 @@ The key field `control` with its word `auto_arm`, and the `ingest` words `arm_ta
 version introduces (the `read` word `control` is older). A scopes file that names a field or a word the
 running api does not know is refused whole, so add them to `scopes.json` only once this version is the one running.
 
-**Limit: the audit lock.** `auto_arm` checks the chain from the standing yes on while it holds the audit chain's lock, so every
-other writer of an audit row waits that long: about 1 s at 27,000 rows, and longer as the rows after the yes grow in number. A
-new yes starts the count again.
+**What ends or refuses an ordinary night.** Each of these is quickly done without a thought of the night:
+
+| What was done | What it does | What to do |
+|---|---|---|
+| `api.json` edited, the api not restarted | the night's request is refused (`SETTINGS_CHANGED`) and the night is used up; the yes stands | restart the api after every edit, before the night |
+| any file or folder made, renamed or removed in the kill folder, also core's own `.lock`, which the first kill or clear makes | the yes ends for good, also when the file is gone again; a name core does not know is a kill while it is there | leave the folder alone; give a new yes afterwards |
+| a kill set, and cleared again, by the api or on the host | the yes ends for good | give a new yes after the clear |
+| a new yes after tonight's arming and before its take is noted | tonight's arming is gone and the night is used up; the new yes counts from the next night | give it before 09:48 New York, or after the take |
+| a revoke or a disarm before the take is noted | tonight's arming is gone, and the yes with it | give a new yes for the next night |
+
+**Limits.** Known and left as they are:
+
+- **The kill folder gone and back with its old time.** The yes knows the folder by its time of last change. A folder taken away
+  and put back with exactly the old time, to the nanosecond, looks as if nothing had happened, and the yes stands.
+- **A withdrawal that could not be written, and a clock put back.** When nobody took the arming by 09:59 and the database could
+  not write that down, a clock that is then put back before 09:59 serves the arming again until 09:59.
+- **A key twice in a report's body.** In `arm_taken` and `auto_suspended` the last one counts; the report is not refused.
+- **Another account, another owner.** The yes belongs to the account it names. The disarm of another account does not end it, and
+  it still stands when `api.json` names another owner: withdraw it before such a change.
+- **A revoke after a noted take** ends later nights only. To end tonight's, disarm.
+- **The audit lock.** `auto_arm` checks the chain from the standing yes on while it holds the audit chain's lock, so every
+  other writer of an audit row waits that long: about 1 s at 27,000 rows, and longer as the rows after the yes grow in number.
+  A new yes starts the count again.
 
 ### Going back to the version before automatic arming
 

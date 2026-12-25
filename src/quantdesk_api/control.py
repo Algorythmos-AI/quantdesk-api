@@ -243,15 +243,18 @@ def own_yes_stands(state: AppState, s: Session, row: AuditRow) -> bool:
 
 def arm_state(state: AppState, s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
     """`{"account_ref", "armed", "record", "seq"}` as every reader is served it: what the chain says (`arm_on_chain`),
-    except that an automatic arming whose take is not noted is no arming at all once its own yes no longer stands."""
-    cur, pending = arm_on_chain(s, ref, now)
-    if cur["armed"] and pending is not None and not own_yes_stands(state, s, pending):
+    except that an automatic arming is no arming at all on an api that does not run as the paper account's, whatever
+    the account's label, and one whose take is not noted is none once its own yes no longer stands."""
+    cur, auto, noted = arm_on_chain(s, ref, now)
+    if auto is not None and not auto_env(state.config):
+        return _no_arming(ref)
+    if cur["armed"] and auto is not None and not noted and not own_yes_stands(state, s, auto):
         return _no_arming(ref)
     return cur
 
 
-def arm_on_chain(s: Session, ref: str, now: dt.datetime) -> tuple[dict[str, Any], AuditRow | None]:
-    """The arming by the chain and the clock alone, and its row when it is an automatic one whose take is not noted.
+def arm_on_chain(s: Session, ref: str, now: dt.datetime) -> tuple[dict[str, Any], AuditRow | None, bool]:
+    """The arming by the chain and the clock alone, its row when it is an automatic one, and whether its take is noted.
     Armed only when the newest arm/disarm row for the account is an arm whose window has not ended. An automatic
     arming that was withdrawn (`auto_take`) is no arming at all."""
     row = s.execute(
@@ -261,10 +264,10 @@ def arm_on_chain(s: Session, ref: str, now: dt.datetime) -> tuple[dict[str, Any]
         .limit(1)
     ).scalar_one_or_none()
     if row is None:
-        return _no_arming(ref), None
+        return _no_arming(ref), None, False
     take = auto_take(s, row, now) if row.action == "arm" else None
     if take is not None and take.withdrawn:
-        return _no_arming(ref), None
+        return _no_arming(ref), None, False
     rec = _record_of(row)
     armed = False
     if row.action == "arm":
@@ -273,7 +276,7 @@ def arm_on_chain(s: Session, ref: str, now: dt.datetime) -> tuple[dict[str, Any]
         except (KeyError, ValueError):
             armed = False
     cur = {"account_ref": ref, "armed": armed, "record": rec, "seq": row.seq}
-    return cur, row if take is not None and not take.taken else None
+    return cur, row if take is not None else None, take is not None and take.taken
 
 
 def kill_state(state: AppState) -> dict[str, Any]:

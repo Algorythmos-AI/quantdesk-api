@@ -415,7 +415,8 @@ def _store_arm_taken(state: AppState, s: Session, data: dict[str, Any], key: Mac
                                it is not the arming served now (a disarm or the owner's own arm came after it), or,
                                for a take, a kill is in force or the yes it was made under is not the one that
                                stands now (a revoke, a disarm, a kill or a kill clear after it, a change of the
-                               kill folder, a newer yes)
+                               kill folder, a newer yes), or this api does not serve it: it runs as another
+                               environment than the paper account's, or its clock stands before the arming's own time
 
     A refusal of the arming the api still lets stand is noted at any time up to the arming's end, the session's close:
     the order service holds nothing any more, so an arming still served would only block the owner's own.

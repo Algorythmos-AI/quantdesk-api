@@ -94,6 +94,17 @@ def test_hole_d_a_request_on_a_market_holiday_is_refused(world: World) -> None:
     assert NO_SESSION in proto.codes(r) and proto.rows(w, "arm") == []
 
 
+@pytest.mark.parametrize("day", sorted(proto.HALF_DAYS))
+def test_hole_d_on_a_half_day_the_arming_ends_at_that_days_close(world: World, day: dt.date) -> None:
+    w = proto.night_at(world, dt.datetime.combine(day, dt.time(9, 48), tzinfo=ET))
+    r = proto.ask(w)
+    assert r.status_code == 200, r.text
+    ends = dt.datetime.fromisoformat(r.json()["record"]["expires_at"])
+    assert ends == dt.datetime.combine(day, proto.HALF_DAYS[day], tzinfo=ET)
+    proto.at_ny(w, 13, 0, 1)
+    assert not proto.armed(w)
+
+
 NOT_COVERED = {"covers": {"start": "2026-12-02", "end": "2026-12-31"}, "fetched_at": "2026-12-01T09:00:00+00:00",
                "sessions": []}  # fmt: skip
 

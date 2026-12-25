@@ -82,7 +82,7 @@ now, and clear again only if that is still wanted. While the kill folder is gone
 makes a folder that is gone.
 
 **Limit: a kill in the last moment.** A kill that lands between that last look and core taking the folder's lock is not seen and is
-cleared with the older one. When a kill and a clear were on their way at the same time, look at the state afterwards.
+cleared, or lowered, with the older one. When a kill and a clear were on their way at the same time, look at the state afterwards.
 
 ## Reading `close_delivery` requests (for execution)
 

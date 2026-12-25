@@ -235,7 +235,7 @@ def test_only_dated_decisions_up_to_today_are_read(night: World) -> None:
     folder = night.runtime.decisions_dir
     for name in ("2026-12-01.confirm.json", "2026-12-01.json.tmp", "latest.json", "2026-13-01.json"):
         (folder / name).write_text(other)
-    (folder / "2026-12-02.json").write_text(other.replace("2026-12-01", "2026-12-02"))
+    server(night, dt.date(2026, 12, 2), figures_sha256="0" * 64)  # tomorrow's name and day, written a moment ago
     (folder / "real.txt").write_text(other)
     assert checked(night) == (True, utc(ts))
     t.decision_path(night).unlink()

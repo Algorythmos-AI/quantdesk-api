@@ -131,7 +131,8 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    it ends every standing yes there is, one audit row each, and a wrong one is `422`) ends it, is accepted
    and audited also when nothing is granted, and answers `was_granted`. It also stops
    counting at the first `disarm` (the owner's or a service's), `kill` or `kill_clear` after it, and at any change of the kill
-   folder after it.
+   folder after it: the row keeps the folder's time of last change beside the record (`control_mtime_ns`), and a yes stands only
+   while the folder's time is exactly that one and not later than the yes. A row without it does not stand.
 2. **The one request a night.** `POST /control/auto_arm` `{account_ref, ny_date, figures_sha256}` from a machine key whose scope
    is `{"control": ["auto_arm"], "read": ["control"]}` and nothing else. Outside 09:48 to 09:55 New York, for another day or
    account, it is refused (`AUTO_WINDOW`, `UNKNOWN_ACCOUNT_REF`; audit row `auto_refused`) and the night stays open. Inside, the
@@ -145,16 +146,24 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    - its own calendar for the day: `NO_SESSION_TODAY`, the calendar's own code when it cannot say, `DECISION_SESSION_DIFFERS`
      when the close or the half-day flag is not the decision's;
    - its own state, under the audit chain's lock: `KILL_IN_FORCE`, `ALREADY_ARMED`, `NO_GRANT`, `GRANT_STOPPED`,
-     `KILL_SINCE_GRANT`, `AUDIT_BROKEN`, `GRANT_INVALID`, `FIGURES_CHANGED`, the ceiling codes, `ARM_TOO_LONG`.
+     `KILL_SINCE_GRANT`, `AUDIT_BROKEN`, `GRANT_INVALID`, `FIGURES_CHANGED`, the ceiling codes, `ARM_TOO_LONG`, and
+     `SETTINGS_CHANGED` when `api.json` cannot be read, is invalid or no longer says what this process loaded. New values count
+     only after a restart. The owner's own arm does not read the file again.
+
+   The clock is read again once the lock is held: a request that waited out of the window is `AUTO_WINDOW`, a decision that grew
+   too old meanwhile is `DECISION_STALE`, and `issued_at` is that later time.
 
    One `auto_attempt` row carries every reason; with none, the `arm` row (actor `auto.standing`) is written in the same
    transaction and the answer is `200` with the record. The arming ends at the session's close (13:00 New York on a half day),
    which is never later than 16:00 New York. An attempt, refused or not, is the night's only one: a later request inside the
-   window is `409 ALREADY_ATTEMPTED`.
+   window is `409 ALREADY_ATTEMPTED`, and so is one for a day before the newest attempt's (a clock that went on and came back).
 3. **The take.** Execution reports on `POST /ingest/arm_taken` (scope word `arm_taken`; `src/quantdesk_api/schemas/arm_taken.schema.json`):
    `{schema: "quantdesk/arm_taken@1", account_ref, ny_date, issued_at, taken, codes, ts}`, the arming named by its record's
    `issued_at`. It is an audit row `arm_taken`, not a disarm, and stops no standing yes. Until 09:59 New York (the api's clock)
-   the arming is served as armed. A `taken: true` report before 09:59 keeps it to its end. Silence withdraws it at 09:59.
+   the arming is served as armed, but with no take noted only while the very yes it was made under stands and no kill is in
+   force: after a revoke, a disarm, a kill, a clear or a newer yes no arm record is served, no take is noted and a new yes does
+   not bring it back. Once its take is noted, a revoke ends later nights only. A `taken: true` report before 09:59 keeps it to
+   its end; one that carries any code is invalid. Silence withdraws it at 09:59.
    A `taken: false` report withdraws it at once, at any time up to the session's close and after a noted take too. No later
    report brings it back: `/control/state` then serves no arm record, the
    owner's own arm is not blocked and the standing yes stands. A withdrawal is one audit row `auto_withdrawn`
@@ -163,12 +172,13 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    `NO_SUCH_ARMING`; `NOT_TAKEN_BY_DEADLINE` at or after 09:59 New York of the arming's day, for any `taken: true` and for a
    `taken: false` about an arming that was withdrawn, ended or is no longer the one served;
    `ARMING_WITHDRAWN` before that, when the arming was refused or withdrawn, is no longer the one served, or, for a take, a
-   kill is in force or no standing yes stands any more.
+   kill is in force or the yes it was made under is not the one that stands now.
 4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` and `grant_figures`, the
    six figures the yes was given for (null when no yes stands), `figures_match` and
    `figures_checked_at`. `figures_match` compares them with what the server holds: `true` when the `figures_sha256` of the
    newest night decision that can be read (tonight's or an earlier one, red or green) is the yes's own and `api.json` still
-   allows the figures; `false` when that hash differs, `api.json` refuses them or they no longer give the stored hash; null when
+   allows the figures; `false` when that hash differs, `api.json` refuses them or is no longer what this process loaded, or they no
+   longer give the stored hash; null when
    no yes stands, no decision can be read yet or a hash cannot be read. `figures_checked_at` is that decision's time, or null.
    It is for the owner's page: the nightly request is held to tonight's decision as in 2. Also
    `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`: `pending`,

@@ -224,12 +224,12 @@ def test_a_new_yes_leaves_the_old_stop_behind(night: World) -> None:
 
 @pytest.mark.parametrize("stored", ["{", "[]", '{"record": null}', '{"record": {"reason_code": 7}}'])
 def test_a_stop_whose_reason_cannot_be_read_is_still_named(night: World, stored: str) -> None:
-    assert service_disarm(night, "LATCH").status_code == 200
-    (row,) = rows(night, "disarm")
+    assert night.control("kill", {"state": 1, "scope": "root"}).status_code == 200
+    (row,) = rows(night, "kill")
     with night.state.session_factory() as s:
         s.execute(update(AuditRow).where(AuditRow.seq == row.seq).values(payload=stored))
         s.commit()
-    assert ended(night) == {"action": "disarm", "reason": None, "ts": row.ts}
+    assert ended(night) == {"action": "kill", "reason": None, "ts": row.ts}
 
 
 # ---- the age of a report -------------------------------------------------------------------------------------------

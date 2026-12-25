@@ -127,7 +127,8 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    (`account_ref`, `env: "paper"`, budgets, the three loss limits, `max_positions`, `max_gross_usd`) and no end time. It is
    checked like an arm (ceilings, no kill in force) and stored as one audit row `standing_grant` with the limits and their
    `figures_sha256` (sha256 of the six figures in core's canonical JSON). It arms nothing. A new one while one stands is accepted
-   and is the one that counts. `POST /control/standing_revoke` `{account_ref}` (the signed-in owner, no code: off is easier than on) ends it, is accepted
+   and is the one that counts. `POST /control/standing_revoke` `{account_ref}` (the signed-in owner, no code: off is easier than on; with no `account_ref`
+   it ends every standing yes there is, one audit row each, and a wrong one is `422`) ends it, is accepted
    and audited also when nothing is granted, and answers `was_granted`. It also stops
    counting at the first `disarm` (the owner's or a service's), `kill` or `kill_clear` after it, and at any change of the kill
    folder after it.
@@ -161,19 +162,24 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    `ARMING_WITHDRAWN` before that, when the arming was refused or withdrawn, is no longer the one served, or, for a take, a
    kill is in force or no standing yes stands any more.
 4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` and `grant_figures`, the
-   six figures the yes was given for (null when no yes stands), `figures_match` (`true` when an arming issued now would carry
-   exactly these figures; `false` when they no longer hash to `grant_figures_sha256` or the ceilings or engines of `api.json`
-   no longer allow them; null when no yes stands or its figures or hash cannot be read; it does not compare them with the host's own
-   figures file, which the api sees only as the hash in the night's decision), `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`:
-   `pending`, `taken` or `did_not_arm`.
+   six figures the yes was given for (null when no yes stands), `figures_match` and
+   `figures_checked_at`. `figures_match` compares them with what the server holds: `true` when the `figures_sha256` of the
+   newest night decision that can be read (tonight's or an earlier one, red or green) is the yes's own and `api.json` still
+   allows the figures; `false` when that hash differs, `api.json` refuses them or they no longer give the stored hash; null when
+   no yes stands, no decision can be read yet or a hash cannot be read. `figures_checked_at` is that decision's time, or null.
+   It is for the owner's page: the nightly request is held to tonight's decision as in 2. Also
+   `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`: `pending`,
+   `taken` or `did_not_arm`.
 
 5. **The switch.** Execution reports what its own suspended marker says on `POST /ingest/auto_suspended` (scope word
    `auto_suspended`; `src/quantdesk_api/schemas/auto_suspended.schema.json`) at its start, at every change and every 60 s:
    `{schema: "quantdesk/auto_suspended@1", account_ref, suspended, reason_code, since, ts}`; `reason_code` and `since` are null
    when `suspended` is false. It is a report: it stops nothing and is no audit row. `auto.switch` is
-   `{state, reason_code, since, reported_at}`, where `state` is `off` (no standing yes in force), `on` (one in force and
+   `{state, reason_code, since, reported_at, ended_by}`, where `state` is `off` (no standing yes in force), `on` (one in force and
    the last report says not suspended), `suspended` (one in force and the last report says so, with its `reason_code` and `since`)
    or `not_known` (one in force, and no report or the last one older than 180 s). `not_known` is never to be shown as on.
+   `ended_by` is `{action, reason, ts}` from the audit row of the first `disarm`, `kill` or `kill_clear` after the yes, while that is
+   what keeps the switch `off`; null when the owner withdrew, never gave one, or the kill was set or cleared on the host (no row).
    A report older by its `ts` than the one held is `409 older`; one for another account is `422`. The last report is held
    in the running api's memory: after a restart the state is `not_known` until the next report.
 

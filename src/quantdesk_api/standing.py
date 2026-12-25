@@ -4,7 +4,8 @@ grant     the owner (Access) and a step-up code, exactly as an arming is protect
           One audit row with the account, the limits and the hash of the six figures. It arms nothing. A new one
           while one stands is accepted: the newest counts, and its time is what "switched on again" is read from.
 revoke    the signed-in owner (Access) and nothing more: off is easier than on, so no step-up code is asked for or
-          looked at. Accepted and audited (one row) whether or not anything was granted; the answer says which. A
+          looked at. Accepted and audited (one row) whether or not anything was granted; the answer says which. With
+          no account named it ends every standing yes there is, one row each. A
           machine key is refused first. A disarm or a kill, which need no code either, also stop a standing yes.
 
 auto_arm  one machine key scope, no owner. The request carries no limit: account, New York day and the hash of the
@@ -34,7 +35,8 @@ arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scop
           first of: the refusal's own transaction, a read of `/control/state`, the next arming request.
 
 `/control/state` carries `auto`: whether a standing yes stands, since when, for which figures and their hash, and
-whether an arming issued now would carry them (`figures_match`); tonight's
+whether they are the ones the server holds (`figures_match`, from the host's newest readable decision, whose time is
+`figures_checked_at`, and the policy file); tonight's
 `night` (`attempted`, `refused`, `armed`, `taken`, and `judged` from 09:59 New York on); and the `outcome`, one of
 `pending`, `taken`, `did_not_arm`. `switch` is the whole in one word for the owner (`suspended.py`): `off`, `on`,
 `suspended` as the order service last reported its own marker, or `not_known` without a fresh report.
@@ -90,11 +92,13 @@ STOPS: Final = ("disarm", "kill", "kill_clear")  # any of these after a standing
 DECISION_SCHEMA: Final = "quantdesk-infra/arm-decision@1"
 DECISION_MAX_AGE: Final = dt.timedelta(minutes=15)
 DECISION_MAX_BYTES: Final = 256_000
+DECISIONS_BACK: Final = 10  # how many of the newest decisions the state looks through for one that can be read
 ITEMS: Final = ("session_today", "previous_reconcile_ok", "no_reconcile_block", "no_latch", "no_kill", "no_off_file",
                 "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
                 "arm_window_check_passed", "pipeline_check_passed", "account_flat", "no_working_order",
                 "figures_match", "images_approved", "deploy_lock_free", "disk_ok", "clock_ok")  # fmt: skip
 _SHA: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_DECISION_NAME: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", re.ASCII)  # never the `.confirm.json` beside it
 
 
 class GrantRequest(control.LimitsIn):
@@ -102,7 +106,7 @@ class GrantRequest(control.LimitsIn):
 
 
 class RevokeRequest(control._Req):
-    account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
+    account_ref: str | None = Field(default=None, pattern=ACCOUNT_REF_FIELD)  # none named: every standing yes there is
 
 
 class AutoArmRequest(control._Req):
@@ -207,33 +211,48 @@ def grant(state: AppState, s: Session, owner: Owner, req: GrantRequest, code: st
     return _record(s, now, owner, "standing_grant", rec, counter)
 
 
+def _granted_refs(s: Session) -> list[str]:
+    """Every account whose newest word is a standing yes, one this api no longer serves included."""
+    refs = s.execute(select(AuditRow.account_ref).where(AuditRow.action == "standing_grant").distinct()).scalars()
+    found = ((ref, _newest(s, ref, "standing_grant", "standing_revoke")) for ref in refs if ref is not None)
+    return sorted(ref for ref, row in found if row is not None and row.action == "standing_grant")
+
+
 def revoke(state: AppState, s: Session, owner: Owner, req: RevokeRequest) -> dict[str, Any]:
     """The owner's word that the standing yes is over. Off is easier than on: the signed-in owner is enough, no code is
-    asked for or looked at, and it is accepted and audited whether or not anything was granted (`was_granted`)."""
-    now, ref = state.now(), req.account_ref
-    if ref not in state.config.account_refs:
+    asked for or looked at, and it is accepted and audited whether or not anything was granted (`was_granted`). With no
+    account named it ends every standing yes there is, one row each, all or none; the answer is the api's own account's."""
+    now, own = state.now(), state.config.account_refs[0]
+    if req.account_ref is not None and req.account_ref not in state.config.account_refs:
         raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
-    newest = _newest(s, ref, "standing_grant", "standing_revoke")
-    rec: dict[str, Any] = {
-        "schema": REVOKE_SCHEMA,
-        "type": "standing_revoke",
-        "account_ref": ref,
-        "actor": owner.actor,
-        "ts": to_utc_iso(now),
-    }
+    lock(s, "audit")  # before the first read: a yes given at the same moment is either ended here or comes after
+    granted = _granted_refs(s)
+    ours = req.account_ref or own
+    refs = [ours] if req.account_ref is not None else [*(ref for ref in granted if ref != own), own]
     try:
-        row = audit.append(
-            s, now=now, actor=owner.actor, action="standing_revoke", payload={"record": rec, "via": "access"},
-            account_ref=ref,
-        )  # fmt: skip
+        for ref in refs:  # the api's own account last: its row is the answer
+            rec: dict[str, Any] = {
+                "schema": REVOKE_SCHEMA,
+                "type": "standing_revoke",
+                "account_ref": ref,
+                "actor": owner.actor,
+                "ts": to_utc_iso(now),
+            }
+            row = audit.append(
+                s, now=now, actor=owner.actor, action="standing_revoke", payload={"record": rec, "via": "access"},
+                account_ref=ref,
+            )  # fmt: skip
         s.commit()
     except audit.AuditError as e:
         s.rollback()
         log_event("control", outcome="standing_revoke_not_recorded", level=logging.ERROR)
         raise ApiError(503, "AUDIT_UNAVAILABLE") from e
-    log_event("control", outcome="standing_revoke", audit_seq=row.seq)
-    was = newest is not None and newest.action == "standing_grant"
-    return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}, "was_granted": was}
+    log_event("control", outcome="standing_revoke", audit_seq=row.seq, accounts=len(refs))
+    return {
+        "record": rec,
+        "audit": {"seq": row.seq, "hash": row.hash},
+        "was_granted": not set(refs).isdisjoint(granted),
+    }
 
 
 # ---- the night's decision, read by the api itself ------------------------------------------------------------------
@@ -272,22 +291,62 @@ def _instant(value: object) -> dt.datetime | None:
         return None
 
 
-def read_decision(folder: Path, day: dt.date, now: dt.datetime) -> tuple[Decision | None, list[str]]:
-    """Tonight's decision and every reason it does not allow an arming (empty: it does). The file is found by `day`,
-    the api's own New York date, never by anything a request says. A link is not followed."""
+def _decision_file(folder: Path, day: dt.date) -> tuple[bytes, dict[str, Any]] | None:
+    """The bytes and the document of the decision named for `day`; None when there is none of the known schema that can
+    be read. A link is not followed."""
     try:
         fd = os.open(folder / f"{day.isoformat()}.json", os.O_RDONLY | os.O_NOFOLLOW)
         with os.fdopen(fd, "rb") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-                return None, ["NO_DECISION"]
+                return None
             raw = fh.read(DECISION_MAX_BYTES + 1)
         if len(raw) > DECISION_MAX_BYTES:
-            return None, ["NO_DECISION"]
+            return None
         doc = json.loads(raw, object_pairs_hook=_no_repeats)
     except (OSError, ValueError, RecursionError, _RepeatedKeyError):
-        return None, ["NO_DECISION"]
+        return None
     if not isinstance(doc, dict) or doc.get("schema") != DECISION_SCHEMA:
+        return None
+    return raw, doc
+
+
+def server_figures(folder: Path, now: dt.datetime) -> tuple[str | None, dt.datetime] | None:
+    """(the hash of the figures the host holds, when it said so) from the newest night decision that can be read, red
+    or green, tonight's or an earlier night's; the hash is None when that decision holds none. None when no decision
+    can be read. For the owner's page only: an arming is held to tonight's decision (`read_decision`)."""
+    today = now.astimezone(ET).date()
+    try:
+        names = sorted((p.name for p in folder.iterdir() if _DECISION_NAME.fullmatch(p.name)), reverse=True)
+    except OSError:
+        return None
+    tried = 0
+    for name in names:
+        try:
+            day = dt.date.fromisoformat(name.removesuffix(".json"))
+        except ValueError:
+            continue
+        if day > today:
+            continue
+        if tried == DECISIONS_BACK:
+            break
+        tried += 1
+        found = _decision_file(folder, day)
+        if found is None:
+            continue
+        doc = found[1]
+        ts, sha = _instant(doc.get("ts")), doc.get("figures_sha256")
+        if doc.get("ny_date") == day.isoformat() and ts is not None and ts <= now:
+            return (sha if isinstance(sha, str) and _SHA.fullmatch(sha) else None), ts
+    return None
+
+
+def read_decision(folder: Path, day: dt.date, now: dt.datetime) -> tuple[Decision | None, list[str]]:
+    """Tonight's decision and every reason it does not allow an arming (empty: it does). The file is found by `day`,
+    the api's own New York date, never by anything a request says."""
+    found = _decision_file(folder, day)
+    if found is None:
         return None, ["NO_DECISION"]
+    raw, doc = found
     codes: list[str] = []
     if doc.get("ny_date") != day.isoformat():
         codes.append("DECISION_NOT_TODAY")
@@ -348,6 +407,30 @@ def _kill_changed_since(state: AppState, t: dt.datetime) -> bool:
         return True
 
 
+def _stop_after(s: Session, g: AuditRow, ref: str) -> AuditRow | None:
+    """The first disarm, kill or kill clear after the standing yes `g`: what ended it."""
+    q = select(AuditRow).where(
+        AuditRow.seq > g.seq,
+        AuditRow.action.in_(STOPS),
+        (AuditRow.account_ref == ref) | AuditRow.account_ref.is_(None),
+    )
+    return s.execute(q.order_by(AuditRow.seq).limit(1)).scalar_one_or_none()
+
+
+def ended_by(s: Session, ref: str) -> dict[str, Any] | None:
+    """The stop that ended the newest standing yes, from its audit row; None when no row did: the owner withdrew it,
+    never gave one, or a kill was set or cleared on the host, which leaves no row here."""
+    g = _newest(s, ref, "standing_grant", "standing_revoke")
+    row = _stop_after(s, g, ref) if g is not None and g.action == "standing_grant" else None
+    if row is None:
+        return None
+    try:
+        reason = json.loads(row.payload)["record"]["reason_code"]
+    except (ValueError, KeyError, TypeError):
+        reason = None
+    return {"action": row.action, "reason": reason if isinstance(reason, str) else None, "ts": row.ts}
+
+
 def standing_grant(state: AppState, s: Session, ref: str) -> tuple[AuditRow | None, list[str]]:
     """The newest standing yes for `ref` and every reason it does not count (empty: it stands). None with `NO_GRANT`
     when there is none or the newest word is a revoke."""
@@ -355,12 +438,7 @@ def standing_grant(state: AppState, s: Session, ref: str) -> tuple[AuditRow | No
     if g is None or g.action != "standing_grant":
         return None, ["NO_GRANT"]
     codes: list[str] = []
-    stop = select(AuditRow.seq).where(
-        AuditRow.seq > g.seq,
-        AuditRow.action.in_(STOPS),
-        (AuditRow.account_ref == ref) | AuditRow.account_ref.is_(None),
-    )
-    if s.execute(stop.limit(1)).first() is not None:
+    if _stop_after(s, g, ref) is not None:
         codes.append("GRANT_STOPPED")
     try:
         changed = _kill_changed_since(state, dt.datetime.fromisoformat(g.ts))
@@ -390,14 +468,16 @@ def _figures(limits: GrantRequest) -> dict[str, Any]:
     return {k: v for k, v in limits.model_dump(mode="json").items() if k in FIGURES}
 
 
-def figures_match(state: AppState, limits: GrantRequest, sha: str) -> bool | None:
-    """Whether an arming issued now would carry the figures the standing yes was given for: the figures it would carry
-    hash to the yes's own hash, and the policy file still allows them (`auto_arm` refuses on either, so there would be
-    no arming with them). None when the hash cannot be read. The host's own figures file is not seen here: it speaks
-    only through the night's decision, which the request is held to."""
+def figures_match(state: AppState, limits: GrantRequest, sha: str, server: str | None) -> bool | None:
+    """Whether the figures of a standing yes are the ones the server holds: `server`, the hash the host wrote in its
+    newest readable decision, is the yes's own, and the policy file still allows the figures. False when either is not
+    so, or when the stored figures no longer give the stored hash; None when the hash of the yes or the host's word is
+    missing or cannot be read."""
     if not _SHA.fullmatch(sha):
         return None
-    return figures_hash(_figures(limits)) == sha and not control.limit_codes(state.config, limits)
+    if figures_hash(_figures(limits)) != sha or control.limit_codes(state.config, limits):
+        return False
+    return None if server is None else server == sha
 
 
 # ---- the one request a night ---------------------------------------------------------------------------------------
@@ -483,14 +563,16 @@ def auto_state(state: AppState, s: Session, now: dt.datetime) -> dict[str, Any]:
     night = {"ny_date": day.isoformat(), "attempted": False, "refused": False, "armed": False, "taken": False,
              "judged": ny.time() >= control.AUTO_TAKE_BY_ET}  # fmt: skip
     out: dict[str, Any] = {"granted": False, "granted_at": None, "grant_figures_sha256": None, "grant_figures": None,
-                           "figures_match": None, "night": night}  # fmt: skip
+                           "figures_match": None, "figures_checked_at": None, "night": night}  # fmt: skip
     ref = state.config.account_refs[0]
     g, why = standing_grant(state, s, ref) if control.auto_env(state.config) else (None, ["AUTO_NOT_PAPER"])
     if g is not None and not why and (held := _held(g, ref)) is not None:
         ts = json.loads(g.payload)["record"].get("ts")
         if isinstance(ts, str):
+            server, checked_at = server_figures(state.runtime.decisions_dir, now) or (None, None)
             out.update(granted=True, granted_at=ts, grant_figures_sha256=held[1], grant_figures=_figures(held[0]),
-                       figures_match=figures_match(state, *held))  # fmt: skip
+                       figures_match=figures_match(state, *held, server),
+                       figures_checked_at=to_utc_iso(checked_at) if checked_at is not None else None)  # fmt: skip
     outcome = "did_not_arm" if night["judged"] else "pending"
     attempt = attempt_of(s, ref, day)
     if attempt is not None:
@@ -510,7 +592,9 @@ def auto_state(state: AppState, s: Session, now: dt.datetime) -> dict[str, Any]:
             night["armed"] = bool(cur["armed"]) and cur["seq"] == arm.seq
             night["taken"] = take.taken
             outcome = "taken" if take.taken else "did_not_arm" if take.withdrawn else "pending"
-    return {**out, "outcome": outcome, "switch": suspended.switch(state, out["granted"] is True, now)}
+    granted = out["granted"] is True
+    ended = ended_by(s, ref) if not granted and control.auto_env(state.config) else None
+    return {**out, "outcome": outcome, "switch": {**suspended.switch(state, granted, now), "ended_by": ended}}
 
 
 def state_of(state: AppState, s: Session) -> dict[str, Any]:

@@ -5,7 +5,8 @@ It tells the api what the marker says (`POST /ingest/auto_suspended`, scope word
 every change, and every 60 s. The api holds the last report and does nothing with it but show it, as `auto.switch` of
 `/control/state`:
 
-  off        no standing yes is in force, whatever was reported
+  off        no standing yes is in force, whatever was reported; `ended_by` (`standing.ended_by`) names the stop
+             that ended it, if one did
   suspended  one is in force and the last report says suspended; with the marker's own reason and time
   on         one is in force and the last report says not suspended
   not_known  one is in force and there is no report, or the last one is older than 180 s

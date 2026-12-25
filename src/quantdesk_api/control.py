@@ -48,6 +48,7 @@ from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditRow, StepUpState
 from quantdesk_api.security import Owner
 from quantdesk_api.state import AppState
+from quantdesk_api.suspended import AHEAD
 from quantdesk_api.timeutil import iso_utc
 
 ROOT_PROBE: Final = "api_control"  # a name that is never an engine: reads the root kill file alone
@@ -241,12 +242,24 @@ def own_yes_stands(state: AppState, s: Session, row: AuditRow) -> bool:
     return g is not None and not codes and (auto_of(row) or {}).get("grant_seq") == g.seq and not any_kill(state)
 
 
+def _issued_by(row: AuditRow, now: dt.datetime) -> bool:
+    """The arming in `row` was issued by `now`, within what every service's clock is allowed. A clock put back past the
+    arming's day must not find it there; a time that cannot be read says nothing, and gives no arming."""
+    try:
+        return dt.datetime.fromisoformat(str(_record_of(row)["issued_at"])) <= now + AHEAD
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
 def arm_state(state: AppState, s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
     """`{"account_ref", "armed", "record", "seq"}` as every reader is served it: what the chain says (`arm_on_chain`),
     except that an automatic arming is no arming at all on an api that does not run as the paper account's, whatever
-    the account's label, and one whose take is not noted is none once its own yes no longer stands."""
+    the account's label, or on a clock that stands before the arming's own time, and one whose take is not noted is
+    none once its own yes no longer stands."""
     cur, auto, noted = arm_on_chain(s, ref, now)
     if auto is not None and not auto_env(state.config):
+        return _no_arming(ref)
+    if auto is not None and not _issued_by(auto, now):
         return _no_arming(ref)
     if cur["armed"] and auto is not None and not noted and not own_yes_stands(state, s, auto):
         return _no_arming(ref)

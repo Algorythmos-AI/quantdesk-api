@@ -69,8 +69,20 @@ clear) needs the next 30-second code. The step-up answers are the same as for ar
 row in the audit chain, before the kill file is touched; if that row (or a refusal's row) cannot be written the answer is 503
 `AUDIT_UNAVAILABLE` and nothing is cleared. A request refused for its content before that point (unknown engine; a `lower_to`
 that is not lower, or on a kill file that cannot be read or is not a valid record for its place) does not spend the code; a failure while changing the file afterwards
-(409 or 500 from the kill folder) does. The step-up state and the chain live in the database, so a kill cannot be cleared while
+(409 or 500 from the kill folder; `KILL_CLEAR_FAILED` when its lock cannot be had, and the kill stays) does. The step-up state and the chain live in the database, so a kill cannot be cleared while
 the database is down; setting one always can.
+
+**A stop overtakes a clear too.** `kill_clear`, with or without `lower_to`, looks at the audit chain and the kill folder first of
+all, and again once it holds the audit chain's lock. When a `kill`, a `kill_clear` or a `disarm` came in between, of whatever engine or
+account, or when the kill folder has changed or cannot be read, the answer is 422 `KILL_CLEAR_REFUSED` with `STOP_SINCE_REQUEST`, the
+kill stays, the refusal is an audit row (`kill_clear_refused`) and the code is not spent. It looks at the folder once more right before
+the kill file is touched, for a kill that landed after the code was spent. The answer is the same and the kill stays, but there **the
+code is spent**: the next clear needs the next code. That refusal is given also when its row cannot be written. Look at what is in force
+now, and clear again only if that is still wanted. While the kill folder is gone or cannot be read nothing can be cleared; a new kill
+makes a folder that is gone.
+
+**Limit: a kill in the last moment.** A kill that lands between that last look and core taking the folder's lock is not seen and is
+cleared with the older one. When a kill and a clear were on their way at the same time, look at the state afterwards.
 
 ## Reading `close_delivery` requests (for execution)
 
@@ -277,7 +289,7 @@ running api does not know is refused whole, so add them to `scopes.json` only on
 - **A failed kill that leaves no trace.** When neither the kill file nor the disarm row can be written and the kill folder did not
   change, an arm that is held up at that moment has nothing to see, and goes into force once the database takes rows again. Look at
   the state after such an answer, and press Disarm.
-- **A request held up before its first look.** An arm or a yes that is held up on its way to the api, or that waits there for a
+- **A request held up before its first look.** An arm, a yes or a clear that is held up on its way to the api, or that waits there for a
   free thread or database connection, has not looked yet. A stop that is answered meanwhile is then an earlier one for it. The step-up
   code sets the limit: it is good for at most 60 s from when it first shows.
 - **The audit lock.** `auto_arm` checks the chain from the standing yes on while it holds the audit chain's lock, so every

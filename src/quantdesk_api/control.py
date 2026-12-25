@@ -59,6 +59,7 @@ MIN_LIMIT_USD: Final = Decimal(1)  # the smallest option contract: a 0.01 premiu
 AUTO_ACTOR: Final = "auto.standing"  # the actor of an automatic arming; never the owner's label
 AUTO_LOOKBACK: Final = 8  # a take report may name one of the newest automatic armings, no older one
 AUTO_TAKE_BY_ET: Final = dt.time(9, 59)  # New York: an automatic arming nobody reported as taken by then is withdrawn
+UNCONFIRMED: Final = "AUTO_UNCONFIRMED"  # the order service took it and was never confirmed: nothing was armed
 
 
 class _Req(BaseModel):
@@ -132,12 +133,12 @@ def _record_of(row: AuditRow) -> dict[str, Any]:
 @dataclass(frozen=True)
 class Take:
     """What became of one automatic arming. It is served as armed only until the order service's word on it: a "taken"
-    report before 09:59 New York keeps it, a refusal withdraws it at once, and silence withdraws it at 09:59. A
-    withdrawal is final: no later report brings the arming back."""
+    report before 09:59 New York keeps it, silence withdraws it at 09:59, and a refusal withdraws it at once, before
+    09:59 or after, and after a noted take too. A withdrawal is final: no later report brings the arming back."""
 
     arm_seq: int
     ny_date: str | None
-    taken: bool
+    taken: bool  # a take was noted; still so when the order service let it go later, unless it was never confirmed
     withdrawn: bool
     recorded: bool  # an `auto_withdrawn` row names this arming
     reason: str | None
@@ -203,7 +204,7 @@ def auto_take(s: Session, row: AuditRow, now: dt.datetime) -> Take | None:
         .where(AuditRow.seq > row.seq, AuditRow.action.in_(("arm_taken", "auto_withdrawn")))
         .order_by(AuditRow.seq)
     ).scalars()
-    in_time, recorded, refused_at = False, False, None
+    in_time, recorded, refused_at, let_go = False, False, None, False
     for r in later:
         try:
             p = json.loads(r.payload)
@@ -217,6 +218,7 @@ def auto_take(s: Session, row: AuditRow, now: dt.datetime) -> Take | None:
             if rec["taken"] is True and seen < deadline:
                 in_time = True
             elif rec["taken"] is not True and refused_at is None:
+                let_go = UNCONFIRMED not in rec["codes"]
                 refused_at = seen
         except (ValueError, KeyError, TypeError):
             refused_at = refused_at or deadline  # a row about armings that cannot be read keeps none of them
@@ -224,7 +226,8 @@ def auto_take(s: Session, row: AuditRow, now: dt.datetime) -> Take | None:
     reason = "TAKE_REFUSED" if refused_at is not None else "NOT_TAKEN_BY_DEADLINE" if late else None
     withdrawn = recorded or reason is not None
     at = refused_at if refused_at is not None else deadline if late else None
-    return Take(row.seq, day.isoformat(), in_time and not withdrawn, withdrawn, recorded, reason, at, deadline)
+    taken = in_time and (let_go or not withdrawn)
+    return Take(row.seq, day.isoformat(), taken, withdrawn, recorded, reason, at, deadline)
 
 
 def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:

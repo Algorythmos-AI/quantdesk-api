@@ -409,11 +409,15 @@ def _store_arm_taken(state: AppState, s: Session, data: dict[str, Any], key: Mac
 
         NO_SUCH_ARMING         no automatic arming of that account, day and `issued_at`
         NOT_TAKEN_BY_DEADLINE  it arrived at or after 09:59 New York of the arming's day, by this api's clock (never
-                               the report's), whatever was noted before
+                               the report's): any take, whatever was noted before, and a refusal of an arming the
+                               api no longer lets stand
         ARMING_WITHDRAWN       before that, for an arming the api no longer lets stand: it was refused or withdrawn,
                                it is not the arming served now (a disarm or the owner's own arm came after it), or,
                                for a take, a kill is in force or no standing yes stands any more (a revoke, a
                                disarm, a kill or a kill clear after it, a change of the kill folder)
+
+    A refusal of the arming the api still lets stand is noted at any time up to the arming's end, the session's close:
+    the order service holds nothing any more, so an arming still served would only block the owner's own.
     """
     ref = _need_account(state, data["account_ref"])
     lock(s, "audit")  # before the clock is read: a report's time and its place in the chain cannot disagree
@@ -450,11 +454,12 @@ def _not_noted(
     """Why the api does not note a report about `arm`; None when it does."""
     if take.deadline is None:
         return "ARMING_WITHDRAWN"
-    if now >= take.deadline:
+    late = now >= take.deadline
+    if taken and late:
         return "NOT_TAKEN_BY_DEADLINE"
     served = control.arm_state(s, ref, now)
     if take.withdrawn or not served["armed"] or served["seq"] != arm.seq:
-        return "ARMING_WITHDRAWN"
+        return "NOT_TAKEN_BY_DEADLINE" if late else "ARMING_WITHDRAWN"
     if taken and (control.any_kill(state) or standing.standing_grant(state, s, ref)[1]):
         return "ARMING_WITHDRAWN"
     return None

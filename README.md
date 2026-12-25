@@ -140,7 +140,8 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
      `NO_DECISION` (absent, a link, too large, not JSON, a repeated key, another schema), `DECISION_NOT_TODAY`, `DECISION_STALE`
      (older than 15 minutes, or from the future), `DECISION_RED` (`green` not true, `red` not empty, `items` not exactly the twenty
      names each exactly `true`, or no `session_kind` and `session_close` it can read: a close on another day, already past, or later than
-     16:00 New York is refused, never shortened), `DECISION_FIGURES_DIFFER`;
+     16:00 New York is refused, never shortened), `DECISION_FIGURES_DIFFER`, `DECISION_ACCOUNT_DIFFERS` (its `account_ref` is
+     missing, not a string, or not the request's account; no other key about an account is judged);
    - its own calendar for the day: `NO_SESSION_TODAY`, the calendar's own code when it cannot say, `DECISION_SESSION_DIFFERS`
      when the close or the half-day flag is not the decision's;
    - its own state, under the audit chain's lock: `KILL_IN_FORCE`, `ALREADY_ARMED`, `NO_GRANT`, `GRANT_STOPPED`,
@@ -153,12 +154,14 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
 3. **The take.** Execution reports on `POST /ingest/arm_taken` (scope word `arm_taken`; `src/quantdesk_api/schemas/arm_taken.schema.json`):
    `{schema: "quantdesk/arm_taken@1", account_ref, ny_date, issued_at, taken, codes, ts}`, the arming named by its record's
    `issued_at`. It is an audit row `arm_taken`, not a disarm, and stops no standing yes. Until 09:59 New York (the api's clock)
-   the arming is served as armed. A `taken: true` report before 09:59 keeps it to its end. A `taken: false` report withdraws it
-   at once, silence withdraws it at 09:59, and no later report brings it back: `/control/state` then serves no arm record, the
+   the arming is served as armed. A `taken: true` report before 09:59 keeps it to its end. Silence withdraws it at 09:59.
+   A `taken: false` report withdraws it at once, at any time up to the session's close and after a noted take too. No later
+   report brings it back: `/control/state` then serves no arm record, the
    owner's own arm is not blocked and the standing yes stands. A withdrawal is one audit row `auto_withdrawn`
    (`NOT_TAKEN_BY_DEADLINE` or `TAKE_REFUSED`), never a `disarm`. The owner's own arming needs no report.
    A report the api notes is answered `200`. One it does not note is answered `422` and leaves no `arm_taken` row:
-   `NO_SUCH_ARMING`; `NOT_TAKEN_BY_DEADLINE` for any report that arrives at or after 09:59 New York of the arming's day;
+   `NO_SUCH_ARMING`; `NOT_TAKEN_BY_DEADLINE` at or after 09:59 New York of the arming's day, for any `taken: true` and for a
+   `taken: false` about an arming that was withdrawn, ended or is no longer the one served;
    `ARMING_WITHDRAWN` before that, when the arming was refused or withdrawn, is no longer the one served, or, for a take, a
    kill is in force or no standing yes stands any more.
 4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` and `grant_figures`, the
@@ -169,7 +172,8 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    no yes stands, no decision can be read yet or a hash cannot be read. `figures_checked_at` is that decision's time, or null.
    It is for the owner's page: the nightly request is held to tonight's decision as in 2. Also
    `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`: `pending`,
-   `taken` or `did_not_arm`.
+   `taken` or `did_not_arm`. A night that was taken and then let go by execution stays `taken` with `night.armed` false; when
+   the refusal carries `AUTO_UNCONFIRMED` it is `did_not_arm`, with `night.taken` false.
 
 5. **The switch.** Execution reports what its own suspended marker says on `POST /ingest/auto_suspended` (scope word
    `auto_suspended`; `src/quantdesk_api/schemas/auto_suspended.schema.json`) at its start, at every change and every 60 s:

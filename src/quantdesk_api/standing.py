@@ -13,7 +13,8 @@ auto_arm  one machine key scope, no owner. The request carries no limit: account
           night's one attempt is not used. Inside, the api reads for itself, in this order:
             1. tonight's decision, `<New York date>.json` in the decisions folder (the date is the api's own): it
                must be there and readable, of the known schema, for this day, at most 15 minutes old and not from
-               the future, `green`, with exactly the twenty items and each exactly true, and name the session;
+               the future, `green`, with exactly the twenty items and each exactly true, and name the session and,
+               in `account_ref`, the request's own account;
             2. its own calendar: a session today, and the same close and kind as the decision names;
                The arming ends at that close (13:00 New York on a half day). A close later than 16:00 New York
                is refused like one that cannot be read, never shortened;
@@ -26,19 +27,23 @@ auto_arm  one machine key scope, no owner. The request carries no limit: account
 
 arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scope word `arm_taken`): taken, or refused
           and why. It names the arming as it was served: the account, the day and the record's `issued_at`. A
-          report at or after 09:59 New York, or about an arming the api no longer lets stand, is answered 422 and
-          leaves no row (`ingest._store_arm_taken`). Until 09:59 New York the arming is served as armed and the
-          night is `pending`. A "taken" report before 09:59 keeps it to the session's close. A refusal withdraws it at once and silence withdraws it at
-          09:59: `/control/state` then serves no arm record, the owner's own arm is not blocked and the standing yes
-          stands. A withdrawal is read from the chain and the clock (`control.auto_take`), so it holds whether or
-          not anything could be written; its record is one `auto_withdrawn` row, never a `disarm`, written by the
-          first of: the refusal's own transaction, a read of `/control/state`, the next arming request.
+          take at or after 09:59 New York, and any report about an arming the api no longer lets stand, is answered
+          422 and leaves no row (`ingest._store_arm_taken`). Until 09:59 New York the arming is served as armed and
+          the night is `pending`. A "taken" report before 09:59 keeps it to the session's close, or until the order
+          service lets it go. A refusal withdraws it at once, at any time up to the close and after a noted take too,
+          and silence withdraws it at 09:59: `/control/state` then serves no arm record, the owner's own arm is not
+          blocked and the standing yes stands. A withdrawal is read from the chain and the clock
+          (`control.auto_take`), so it holds whether or not anything could be written; its record is one
+          `auto_withdrawn` row, never a `disarm`, written by the first of: the refusal's own transaction, a read of
+          `/control/state`, the next arming request.
 
 `/control/state` carries `auto`: whether a standing yes stands, since when, for which figures and their hash, and
 whether they are the ones the server holds (`figures_match`, from the host's newest readable decision, whose time is
 `figures_checked_at`, and the policy file); tonight's
 `night` (`attempted`, `refused`, `armed`, `taken`, and `judged` from 09:59 New York on); and the `outcome`, one of
-`pending`, `taken`, `did_not_arm`. `switch` is the whole in one word for the owner (`suspended.py`): `off`, `on`,
+`pending`, `taken`, `did_not_arm`. A night whose take was noted and that the order service let go afterwards stays `taken`,
+with `night.armed` false; it is `did_not_arm` when the refusal says the take was never confirmed (`AUTO_UNCONFIRMED`).
+`switch` is the whole in one word for the owner (`suspended.py`): `off`, `on`,
 `suspended` as the order service last reported its own marker, or `not_known` without a fresh report.
 
 A standing yes stops counting at the first disarm, kill or kill_clear row after it, and at any change of the kill
@@ -340,9 +345,9 @@ def server_figures(folder: Path, now: dt.datetime) -> tuple[str | None, dt.datet
     return None
 
 
-def read_decision(folder: Path, day: dt.date, now: dt.datetime) -> tuple[Decision | None, list[str]]:
-    """Tonight's decision and every reason it does not allow an arming (empty: it does). The file is found by `day`,
-    the api's own New York date, never by anything a request says."""
+def read_decision(folder: Path, day: dt.date, now: dt.datetime, ref: str) -> tuple[Decision | None, list[str]]:
+    """Tonight's decision and every reason it does not allow an arming of `ref` (empty: it does). The file is found by
+    `day`, the api's own New York date, never by anything a request says."""
     found = _decision_file(folder, day)
     if found is None:
         return None, ["NO_DECISION"]
@@ -350,6 +355,8 @@ def read_decision(folder: Path, day: dt.date, now: dt.datetime) -> tuple[Decisio
     codes: list[str] = []
     if doc.get("ny_date") != day.isoformat():
         codes.append("DECISION_NOT_TODAY")
+    if doc.get("account_ref") != ref:  # absent, not a string, or another account's
+        codes.append("DECISION_ACCOUNT_DIFFERS")
     ts = _instant(doc.get("ts"))
     if ts is None or not dt.timedelta(0) <= now - ts <= DECISION_MAX_AGE:
         codes.append("DECISION_STALE")
@@ -620,7 +627,7 @@ def auto_arm(state: AppState, s: Session, key_id: str, req: AutoArmRequest) -> d
         raise _turned_away(s, now, key_id, ref if known else None, early)
 
     # What the api reads for itself, before the lock: a file and one call that has a timeout of its own.
-    seen, codes = read_decision(state.runtime.decisions_dir, day, now)
+    seen, codes = read_decision(state.runtime.decisions_dir, day, now, ref)
     close, half, why = session_today(state, day)
     codes += why
     session_end: dt.datetime | None = None  # the close the decision names and the api's own calendar confirms

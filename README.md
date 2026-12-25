@@ -75,14 +75,19 @@ the database is down; setting one always can.
 **A stop overtakes a clear too.** `kill_clear`, with or without `lower_to`, looks at the audit chain and the kill folder first of
 all, and again once it holds the audit chain's lock. When a `kill`, a `kill_clear` or a `disarm` came in between, of whatever engine or
 account, or when the kill folder has changed or cannot be read, the answer is 422 `KILL_CLEAR_REFUSED` with `STOP_SINCE_REQUEST`, the
-kill stays, the refusal is an audit row (`kill_clear_refused`) and the code is not spent. It looks at the folder once more right before
-the kill file is touched, for a kill that landed after the code was spent. The answer is the same and the kill stays, but there **the
-code is spent**: the next clear needs the next code. That refusal is given also when its row cannot be written. Look at what is in force
-now, and clear again only if that is still wanted. While the kill folder is gone or cannot be read nothing can be cleared; a new kill
-makes a folder that is gone.
+kill stays, the refusal is an audit row (`kill_clear_refused`) and the code is not spent. A `kill` that is refused with
+`KILL_WOULD_LOWER`, because more is in force already, is a stop as well: it leaves its mark on the kill folder's time. That ends no
+standing yes and no automatic arming that the higher kill had not ended already, whichever engine it is for.
 
-**Limit: a kill in the last moment.** A kill that lands between that last look and core taking the folder's lock is not seen and is
-cleared, or lowered, with the older one. When a kill and a clear were on their way at the same time, look at the state afterwards.
+It looks at both once more right before the kill file is touched, for a stop that landed after the code was spent. The answer is the
+same, also when the database does not say or takes no row, and the kill stays, but **the code is spent**: `codes` then holds
+`STEP_UP_SPENT` too, as it does when the kill file could not be changed afterwards, and the next clear needs the next code. Look at
+what is in force now, and clear again only if that is still wanted. While the kill folder is gone or cannot be read nothing can be
+cleared; a new kill makes a folder that is gone.
+
+**Limit: a stop in the last moment.** A kill that lands between that last look and core taking the folder's lock is not seen and is
+cleared, or lowered, with the older one. A `kill` that fails or is refused in that moment, or whose row is not written yet, is not seen
+either. When a stop and a clear were on their way at the same time, look at the state afterwards.
 
 ## Reading `close_delivery` requests (for execution)
 

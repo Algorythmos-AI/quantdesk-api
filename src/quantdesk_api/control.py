@@ -18,7 +18,7 @@ Effects:
              anyway (unknown engine, a `lower_to` that is not lower, an unreadable file with `lower_to`) is refused
              before the code is consumed. Without the database or a writable chain nothing is cleared. A stop since the
              request was first looked at refuses it, and the kill stays: looked for in the transaction that consumes the
-             code, and in the kill folder once more right before core touches it.
+             code, and in the rows and the kill folder once more right before core touches it.
 
 Arming is refused when the request's `env` (what the owner's dialog showed) is not the policy file's (`ENV_MISMATCH`,
 D-032), above the ceilings in the policy file, for a dollar limit or listed budget of zero or below $1, or
@@ -28,9 +28,11 @@ unexpired arming exists (disarm first), and for more than the shortest of the ce
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
+import os
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Final, Literal, NamedTuple
@@ -61,6 +63,7 @@ LOCKOUT_WINDOW: Final = dt.timedelta(minutes=10)
 FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
 STOPPED_SINCE: Final = "STOP_SINCE_REQUEST"  # an arm, a standing yes or a kill clear that a stop overtook
+CODE_SPENT: Final = "STEP_UP_SPENT"  # second to why a clear failed or was refused once its code was used
 KILL_NOT_WRITTEN: Final = (
     "KILL_WRITE_FAILED"  # core says so also when the file is in place and only the last sync failed
 )
@@ -669,6 +672,15 @@ def kill_there(state: AppState, engine: str | None) -> str:
     return f"KILL_{int(r.state)}_IN_FORCE"
 
 
+def _would_lower(state: AppState) -> ApiError:
+    """A stop with less than what is in force: nothing to write, and still his last word. The kill folder's time tells a
+    clear that is on its way (`folder_moved`). A folder that does not take the time does not let a file go either. No
+    standing yes is lost by it: the higher kill, of whichever engine, ended every one, and none is given beside it."""
+    with contextlib.suppress(OSError):
+        os.utime(state.runtime.control_dir)
+    return ApiError(409, "KILL_WOULD_LOWER")  # clear it (with a reason) before setting a lower state
+
+
 def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[str, Any]:
     now = state.now()
     if req.engine is not None and req.engine not in state.config.engines:
@@ -676,12 +688,12 @@ def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[st
     kf = kill_files(state, req.engine or ROOT_PROBE)
     cur, unreadable = _file_state(kf, req.scope)
     if cur is not None and not unreadable and cur > req.state:
-        raise ApiError(409, "KILL_WOULD_LOWER")  # clear it (with a reason) before setting a lower state
+        raise _would_lower(state)
     try:
         rec = kf.set(KillState(req.state), req.scope, owner.actor, req.reason_code, now)
     except (KillError, OSError) as e:  # core wraps every OSError but that of the folder's lock itself
         if isinstance(e, KillError) and "KILL_WOULD_LOWER" in e.codes:
-            raise ApiError(409, "KILL_WOULD_LOWER") from e
+            raise _would_lower(state) from e
         log_event("control", outcome="kill_not_written", level=logging.CRITICAL)
         raise ApiError(500, KILL_NOT_WRITTEN) from e
     entry = _record_kill(state, s, owner, "kill", rec, now)
@@ -689,8 +701,18 @@ def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[st
     return {"record": rec, "audit": entry}
 
 
-def _clear_overtaken(s: Session, owner: Owner, now: dt.datetime) -> ApiError:
-    return _refuse(s, now, owner, "kill_clear_refused", [STOPPED_SINCE], 422, None)
+def _clear_overtaken(s: Session, owner: Owner, now: dt.datetime, *also: str) -> ApiError:
+    return _refuse(s, now, owner, "kill_clear_refused", [STOPPED_SINCE, *also], 422, None)
+
+
+def _stop_row_or_unknown(s: Session, first: Look) -> bool:
+    """A stop has its row since `first`, or the database does not say."""
+    try:
+        return standing_yes.stop_row_since(s, first.seq, None)
+    except SQLAlchemyError:
+        return True
+    finally:
+        s.rollback()  # it only read: nothing stays open while core waits for the folder's lock
 
 
 def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest, code: str | None) -> dict[str, Any]:
@@ -736,13 +758,14 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
         s.rollback()
         log_event("control", outcome="step_up_unavailable", action="kill_clear", level=logging.ERROR)
         raise ApiError(503, "STEP_UP_UNAVAILABLE") from e
-    if folder_moved(state, first):  # a kill that landed after the commit stays; the code is spent
+    # A stop that landed after the commit, also one that failed or was refused: the kill stays, the code is spent.
+    if _stop_row_or_unknown(s, first) or folder_moved(state, first):
         try:
-            raise _clear_overtaken(s, owner, now)
+            raise _clear_overtaken(s, owner, now, CODE_SPENT)
         except (audit.AuditError, SQLAlchemyError) as e:  # said also when it takes no row
             s.rollback()
             log_event("control", outcome="kill_clear_not_recorded", level=logging.ERROR)
-            raise ApiError(422, "KILL_CLEAR_REFUSED", STOPPED_SINCE) from e
+            raise ApiError(422, "KILL_CLEAR_REFUSED", STOPPED_SINCE, CODE_SPENT) from e
     try:
         if req.lower_to is not None:  # core's `lower`: clear and the lower kill in one rename, both recorded
             cleared, lowered = kf.lower(KillState(req.lower_to), req.scope, owner.actor, req.reason_code, now)
@@ -751,7 +774,8 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
     except (KillError, OSError) as e:  # core wraps every OSError but that of the folder's lock itself
         code_ = e.codes[0] if isinstance(e, KillError) else "KILL_CLEAR_FAILED"
         log_event("control", outcome="kill_clear_failed", code=code_, level=logging.ERROR)  # the code was spent
-        raise ApiError(409 if code_ == "KILL_NOT_LOWER" else (422 if "REASON" in code_ else 500), code_) from e
+        status = 409 if code_ == "KILL_NOT_LOWER" else (422 if "REASON" in code_ else 500)
+        raise ApiError(status, code_, code_, CODE_SPENT) from e
     entry = _record_kill(state, s, owner, "kill_clear", cleared, now)
     if lowered is not None:
         _record_kill(state, s, owner, "kill", lowered, now)

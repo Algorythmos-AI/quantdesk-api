@@ -35,7 +35,8 @@ arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scop
 
 `/control/state` carries `auto`: whether a standing yes stands, since when and on which figures hash; tonight's
 `night` (`attempted`, `refused`, `armed`, `taken`, and `judged` from 09:59 New York on); and the `outcome`, one of
-`pending`, `taken`, `did_not_arm`.
+`pending`, `taken`, `did_not_arm`. `switch` is the whole in one word for the owner (`suspended.py`): `off`, `on`,
+`suspended` as the order service last reported its own marker, or `not_known` without a fresh report.
 
 A standing yes stops counting at the first disarm, kill or kill_clear row after it, and at any change of the kill
 folder after it: a kill cleared on the host leaves no file and no audit row, only the folder's own time of last change.
@@ -67,7 +68,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit, contracts, control, desk
+from quantdesk_api import audit, contracts, control, desk, suspended
 from quantdesk_api.config import ACCOUNT_REF_FIELD
 from quantdesk_api.db import lock
 from quantdesk_api.errors import ApiError
@@ -491,7 +492,7 @@ def auto_state(state: AppState, s: Session, now: dt.datetime) -> dict[str, Any]:
             night["armed"] = bool(cur["armed"]) and cur["seq"] == arm.seq
             night["taken"] = take.taken
             outcome = "taken" if take.taken else "did_not_arm" if take.withdrawn else "pending"
-    return {**out, "outcome": outcome}
+    return {**out, "outcome": outcome, "switch": suspended.switch(state, out["granted"] is True, now)}
 
 
 def state_of(state: AppState, s: Session) -> dict[str, Any]:

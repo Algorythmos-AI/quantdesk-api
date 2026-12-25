@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit, contracts, control, focus, standing
+from quantdesk_api import audit, contracts, control, focus, standing, suspended
 from quantdesk_api.db import lock
 from quantdesk_api.denylist import find_denied
 from quantdesk_api.errors import ApiError
@@ -58,6 +58,7 @@ CONTRACT_OF: Final = {
     "disarm": "control",
     "research": "report",
     "arm_taken": "arm_taken",
+    "auto_suspended": "auto_suspended",
 }
 SCHEMA_OF: Final = {
     "radar": "stocksdelta/radar",
@@ -69,6 +70,7 @@ SCHEMA_OF: Final = {
     "disarm": "quantdesk/control@1",
     "research": "quantdesk/research-report",  # or the api-local gate report, "quantdesk/research_report@1"
     "arm_taken": "quantdesk/arm_taken@1",  # api-local
+    "auto_suspended": "quantdesk/auto_suspended@1",  # api-local
 }
 GATE_SCHEMA: Final = "quantdesk/research_report@1"
 # For one release (core 0.4.0, D-032) an old execution's snapshot, without `env`, is taken too, against its own frozen
@@ -458,6 +460,17 @@ def _not_noted(
     return None
 
 
+# ---- the order service's suspended marker -------------------------------------------------------------------------
+
+
+def _store_auto_suspended(state: AppState, data: dict[str, Any]) -> Outcome:
+    """What the order service's marker says, held for `auto.switch` (`suspended.py`). It stops nothing, starts nothing
+    and leaves no row."""
+    _need_account(state, data["account_ref"])
+    status = suspended.hold(state, data, sha_of(data))
+    return Outcome(200 if status in ("stored", "duplicate") else 409, status, {"status": status})
+
+
 # ---- research reports ---------------------------------------------------------------------------------------------
 
 
@@ -530,6 +543,8 @@ def ingest(state: AppState, doc: str, body: bytes, key: Machine) -> Outcome:
             out = _store_disarm(state, s, data, key, now)
         elif doc == "arm_taken":
             out = _store_arm_taken(state, s, data, key)
+        elif doc == "auto_suspended":
+            out = _store_auto_suspended(state, data)
         else:
             out = _store_research(state, s, data, key, now)
     log_event("ingest", outcome=out.status, status=out.http, key_id=key.key_id, doc=doc, bytes=len(body))

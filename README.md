@@ -14,7 +14,7 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 
 | Route | Caller | Notes |
 |---|---|---|
-| `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `arm_taken` (execution, see "Automatic paper arming"), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
+| `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `arm_taken`, `auto_suspended` (execution, see "Automatic paper arming"), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
 | `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
 | `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
 | `POST /control/standing_grant` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | The owner's standing yes for the paper account: see "Automatic paper arming". No machine key reaches it. |
@@ -164,7 +164,17 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    stands), `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`:
    `pending`, `taken` or `did_not_arm`.
 
-`control`, `auto_arm` and `arm_taken` are scope names this version introduces. A scopes file that names a field or a word the
+5. **The switch.** Execution reports what its own suspended marker says on `POST /ingest/auto_suspended` (scope word
+   `auto_suspended`; `src/quantdesk_api/schemas/auto_suspended.schema.json`) at its start, at every change and every 60 s:
+   `{schema: "quantdesk/auto_suspended@1", account_ref, suspended, reason_code, since, ts}`; `reason_code` and `since` are null
+   when `suspended` is false. It is a report: it stops nothing and is no audit row. `auto.switch` is
+   `{state, reason_code, since, reported_at}`, where `state` is `off` (no standing yes in force), `on` (one in force and
+   the last report says not suspended), `suspended` (one in force and the last report says so, with its `reason_code` and `since`)
+   or `not_known` (one in force, and no report or the last one older than 180 s). `not_known` is never to be shown as on.
+   A report older by its `ts` than the one held is `409 older`; one for another account is `422`. The last report is held
+   in the running api's memory: after a restart the state is `not_known` until the next report.
+
+`control`, `auto_arm`, `arm_taken` and `auto_suspended` are scope names this version introduces. A scopes file that names a field or a word the
 running api does not know is refused whole, so add them to `scopes.json` only once this version is the one running.
 
 ## Clock skew

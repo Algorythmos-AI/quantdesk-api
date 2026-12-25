@@ -522,6 +522,19 @@ def test_with_no_row_a_folder_that_cannot_be_read_only_hides_what_is_automatic(
     assert served(night)["armed"] is True and auto(night)["granted"] is True  # the folder is back, and so are they
 
 
+def test_with_no_row_one_engines_file_that_cannot_be_read_only_hides_it_too(night: World) -> None:
+    noted(night)
+    d = night.runtime.control_dir
+    kept = d.stat()
+    (d / "options_clone").write_text("{")
+    os.utime(d, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+    assert served(night)["armed"] is False
+    assert codes(stop(night, read_only, no_row)) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
+    (d / "options_clone").unlink()
+    os.utime(d, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+    assert served(night)["armed"] is True
+
+
 @pytest.mark.parametrize(("fault", "there"), [(unlistable, "KILL_UNREADABLE"), (timeless, NONE_THERE)])
 def test_with_the_row_a_folder_that_cannot_be_read_is_no_matter(night: World, fault: Fault, there: str) -> None:
     noted(night)

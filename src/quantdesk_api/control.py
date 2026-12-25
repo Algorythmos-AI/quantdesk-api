@@ -57,6 +57,7 @@ FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
 MIN_LIMIT_USD: Final = Decimal(1)  # the smallest option contract: a 0.01 premium x 100
 AUTO_ACTOR: Final = "auto.standing"  # the actor of an automatic arming; never the owner's label
+AUTO_LOOKBACK: Final = 8  # a take report may name one of the newest automatic armings, no older one
 AUTO_TAKE_BY_ET: Final = dt.time(9, 59)  # New York: an automatic arming nobody reported as taken by then is withdrawn
 
 
@@ -158,6 +159,33 @@ def auto_of(row: AuditRow | None) -> dict[str, Any] | None:
     return {} if AUTO_ACTOR in (row.actor, actor) or auto is not None else None
 
 
+def automatic_arming(s: Session, ref: str, ny_date: str, issued_at: str) -> AuditRow | None:
+    """The automatic arming of `ref` on `ny_date` whose record was issued at `issued_at`: the name the order service
+    has for it. Looked up among automatic armings only, where one attempt a night makes it unique; the owner's own
+    arming is never found, whatever its time."""
+    try:
+        issued = dt.datetime.fromisoformat(issued_at)
+        if issued.utcoffset() is None:
+            return None
+    except ValueError:
+        return None
+    rows = s.execute(
+        select(AuditRow)
+        .where(AuditRow.account_ref == ref, AuditRow.action == "arm", AuditRow.actor == AUTO_ACTOR)
+        .order_by(AuditRow.seq.desc())
+        .limit(AUTO_LOOKBACK)
+    ).scalars()
+    for row in rows:
+        try:
+            if (auto_of(row) or {}).get("ny_date") != ny_date:
+                continue
+            if dt.datetime.fromisoformat(str(json.loads(row.payload)["record"]["issued_at"])) == issued:
+                return row
+        except (ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
 def auto_take(s: Session, row: AuditRow, now: dt.datetime) -> Take | None:
     """The take of the automatic arming in `row`, read from the chain and the clock alone; None when the arming is
     not automatic. Whatever cannot be read counts against the arming."""
@@ -182,7 +210,7 @@ def auto_take(s: Session, row: AuditRow, now: dt.datetime) -> Take | None:
                 recorded = recorded or p["arm_seq"] == row.seq
                 continue
             rec = p["record"]
-            if rec["arm_id"] != row.seq:
+            if p["arm_seq"] != row.seq:
                 continue
             seen = dt.datetime.fromisoformat(r.ts)
             if rec["taken"] is True and seen < deadline:

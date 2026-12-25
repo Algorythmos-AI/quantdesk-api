@@ -22,7 +22,7 @@ auto_arm  one machine key scope, no owner. The request carries no limit: account
           answer never arms again.
 
 arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scope word `arm_taken`): taken, or refused
-          and why. Until 09:59 New York the arming is served as armed and the night is `pending`. A "taken" report
+          and why. It names the arming as it was served: the account, the day and the record's `issued_at`. Until 09:59 New York the arming is served as armed and the night is `pending`. A "taken" report
           before 09:59 keeps it to the session's close. A refusal withdraws it at once and silence withdraws it at
           09:59: `/control/state` then serves no arm record, the owner's own arm is not blocked and the standing yes
           stands. A withdrawal is read from the chain and the clock (`control.auto_take`), so it holds whether or

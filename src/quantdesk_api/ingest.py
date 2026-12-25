@@ -402,16 +402,16 @@ def _store_disarm(state: AppState, s: Session, data: dict[str, Any], key: Machin
 def _store_arm_taken(state: AppState, s: Session, data: dict[str, Any], key: Machine) -> Outcome:
     """The order service's word on one automatic arming, as a row of the audit chain. It is not a disarm and stops no
     standing yes. A refusal withdraws the arming in the same transaction; a "taken" that comes at or after 09:59 New
-    York is kept as history and changes nothing."""
+    York is kept as history and changes nothing. That deadline is judged by this api's clock, never by the report's."""
+    ref = _need_account(state, data["account_ref"])
     lock(s, "audit")  # before the clock is read: a report's time and its place in the chain cannot disagree
     now = state.now()
-    arm = s.get(AuditRow, data["arm_id"])
-    auto = control.auto_of(arm)
-    if arm is None or auto is None or auto.get("ny_date") != data["ny_date"]:
+    if is_ahead(data["ts"], now, SERVICE_AHEAD):
+        raise ApiError(422, "AHEAD_OF_CLOCK", errors=["/ts: is ahead of the server's clock"])
+    arm = control.automatic_arming(s, ref, data["ny_date"], data["issued_at"])
+    if arm is None:
         raise ApiError(422, "NO_SUCH_ARMING")
-    if arm.account_ref not in state.config.account_refs:
-        raise ApiError(422, "NO_SUCH_ARMING")
-    payload = {"record": data, "via": key.key_id}
+    payload = {"record": data, "via": key.key_id, "arm_seq": arm.seq}
     text = canonical_json(payload)
     same = s.execute(
         select(AuditRow.seq).where(AuditRow.action == "arm_taken", AuditRow.payload == text).limit(1)
@@ -419,9 +419,7 @@ def _store_arm_taken(state: AppState, s: Session, data: dict[str, Any], key: Mac
     if same is not None:
         return Outcome(200, "duplicate", {"status": "duplicate"})
     try:
-        row = audit.append(
-            s, now=now, actor=key.key_id, action="arm_taken", payload=payload, account_ref=arm.account_ref
-        )
+        row = audit.append(s, now=now, actor=key.key_id, action="arm_taken", payload=payload, account_ref=ref)
         standing.record_withdrawals(state, s, now)
         s.commit()
     except audit.AuditError as e:

@@ -117,7 +117,7 @@ ITEMS: Final = ("session_today", "previous_reconcile_ok", "no_reconcile_block", 
                 "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
                 "arm_window_check_passed", "pipeline_check_passed", "account_flat", "no_working_order",
                 "figures_match", "images_approved", "deploy_lock_free", "disk_ok", "clock_ok")  # fmt: skip
-YES_STANDS: Final = "no kill is in force and the standing yes still stands: Disarm ends it, once it is accepted"
+YES_STANDS: Final = "no kill is in force, and a standing yes that was given still stands: Disarm ends it, once accepted"
 _SHA: Final = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _DECISION_NAME: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.json", re.ASCII)  # never the `.confirm.json` beside it
 
@@ -302,7 +302,7 @@ def _end_the_yes(state: AppState, s: Session, owner: Owner) -> str | None:
         with contextlib.suppress(SQLAlchemyError):
             s.rollback()
         log_event("control", outcome="standing_yes_not_ended", level=logging.CRITICAL)
-        return "STANDING_YES_NOT_ENDED" if control.auto_env(state.config) else None
+        return "STANDING_YES_NOT_ENDED"
     return "STANDING_YES_ENDED"
 
 

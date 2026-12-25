@@ -5,19 +5,22 @@ nights open again. Against the real app, audit chain and kill files."""
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import json
 import os
 import threading
+import time
 import zlib
 from collections.abc import Callable
 from typing import Any
 
 import pytest
-from quantdesk_core.kill import KillError, KillFiles, KillState
-from sqlalchemy import text
+from quantdesk_core import kill
+from quantdesk_core.kill import KillFiles, KillState
+from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
 
-from quantdesk_api import audit, control, desk_watch, standing
+from quantdesk_api import audit, contracts, control, desk_watch, standing
 from quantdesk_api.config import StartupError, load_config
 from tests.conftest import World
 from tests.unit import test_standing as t
@@ -82,6 +85,23 @@ def test_a_read_does_not_wait_while_another_holds_the_lock(night: World, when: t
     assert withdrawn(night) == []  # nobody had the lock to write it
     t.state(night)
     assert len(withdrawn(night)) == (1 if late_ else 0)
+
+
+@pytest.mark.postgres
+def test_the_lock_a_read_took_is_given_back_with_its_row(night: World) -> None:
+    """`try_lock` ends with its transaction: another connection has the lock while the reader's own is still open."""
+    if night.engine.dialect.name != "postgresql":
+        pytest.skip("the lock is Postgres's")
+    arm_tonight(night)
+    at_ny(night, 9, 59)
+    with night.engine.connect() as other, night.state.session_factory() as s:
+        other.execute(text("SELECT 1"))  # a connection of its own before the reader takes one
+        standing.settle(night.state, s, night.state.now())
+        s.execute(text("SELECT 1"))  # the reader goes on, in its next transaction
+        q = text("SELECT pg_try_advisory_xact_lock(:k)")
+        assert other.execute(q, {"k": zlib.crc32(b"audit") - 2**31}).scalar_one() is True
+        other.rollback()
+    assert len(withdrawn(night)) == 1
 
 
 # ---- a kill ends tonight's automatic arming, taken or not -----------------------------------------------------------
@@ -179,69 +199,327 @@ def test_a_taken_arming_whose_yes_cannot_be_found_is_not_served(night: World, se
 
 
 # ---- a kill that could not be written -------------------------------------------------------------------------------
-@pytest.fixture
-def no_write(night: World, monkeypatch: pytest.MonkeyPatch) -> World:
-    """The disk is full: core cannot write the kill file, and the folder stays as it was."""
-
-    def full(*_a: Any, **_k: Any) -> Any:
-        raise KillError("KILL_WRITE_FAILED", "OSError")
-
-    monkeypatch.setattr(KillFiles, "set", full)
-    return night
-
-
 STOP = {"state": 3, "scope": "root"}
+NOT_WRITTEN, NONE_THERE = "KILL_WRITE_FAILED", "NO_KILL_IN_FORCE"
+YES_OVER, YES_LEFT = "STANDING_YES_ENDED", "STANDING_YES_NOT_ENDED"
+ARMING_OVER, ARMING_LEFT = "ARMING_ENDED", "ARMING_NOT_ENDED"
 
 
-def test_a_kill_that_cannot_be_written_ends_the_yes(no_write: World) -> None:
-    w = no_write
-    assert auto(w)["granted"] is True
-    r = w.control("kill", STOP)
-    assert r.status_code == 500 and r.json()["error"] == "KILL_WRITE_FAILED"
-    assert codes(r) == ["KILL_WRITE_FAILED", "STANDING_YES_ENDED"]
-    (row,) = rows(w, "standing_revoke")
-    assert row.account_ref == REF and row.actor == "owner" and payload(row)["cause"] == "KILL_WRITE_FAILED"
-    assert rows(w, "kill") == [] and auto(w)["granted"] is False
-    a = ask(w)
-    assert a.status_code == 422 and codes(a) == ["NO_GRANT"] and rows(w, "arm") == []
+def read_only(mp: pytest.MonkeyPatch) -> None:
+    """The folder takes no new file: core does not get as far as its lock file, and the folder stays as it was."""
+    real: Callable[..., int] = os.open
+
+    def refused(path: Any, *a: Any, **k: Any) -> int:
+        if str(path).endswith(kill.LOCK_FILE):
+            raise OSError(errno.EROFS, "read-only")
+        return real(path, *a, **k)
+
+    mp.setattr(os, "open", refused)
 
 
-def test_a_kill_that_cannot_be_written_ends_a_pending_arming(no_write: World) -> None:
-    arm_tonight(no_write)
-    assert no_write.control("kill", STOP).status_code == 500
-    assert served(no_write) == GONE
+def no_space(mp: pytest.MonkeyPatch) -> None:
+    """Core's temporary file is made, and then there is no space: it is taken away and the old file stays."""
+
+    def full(_fd: int) -> None:
+        raise OSError(errno.ENOSPC, "no space")
+
+    mp.setattr(os, "fsync", full)
 
 
-def test_when_the_yes_cannot_be_ended_either_the_answer_says_so(
-    no_write: World, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    w = no_write
+def not_synced(mp: pytest.MonkeyPatch) -> None:
+    """The kill file is in its place; only the folder could not be synced after the rename."""
+
+    def lost(_d: Any) -> None:
+        raise OSError(errno.EIO, "io")
+
+    mp.setattr(kill, "_fsync_dir", lost)
+
+
+def no_row(mp: pytest.MonkeyPatch) -> None:
+    """The database is there to be read and takes no row."""
 
     def lost(*_a: Any, **_k: Any) -> Any:
         raise OperationalError("lost", {}, Exception("lost"))
 
-    monkeypatch.setattr(audit, "append", lost)
-    r = w.control("kill", STOP)
-    assert r.status_code == 500 and r.json()["error"] == "KILL_WRITE_FAILED"
-    assert codes(r) == ["KILL_WRITE_FAILED", "STANDING_YES_NOT_ENDED"]
-    (said,) = r.json()["errors"]
-    assert "still stands" in said and "Disarm" in said
-    monkeypatch.undo()
-    assert auto(w)["granted"] is True and rows(w, "standing_revoke") == []
-    assert w.control("disarm", {"account_ref": REF}).status_code == 200 and auto(w)["granted"] is False
+    mp.setattr(audit, "append", lost)
 
 
-def test_a_kill_that_cannot_be_written_with_no_yes_is_answered_as_before(no_write: World) -> None:
-    revoked(no_write)
-    before = len(rows(no_write, "standing_revoke"))
-    r = no_write.control("kill", STOP)
-    assert r.status_code == 500 and codes(r) == ["KILL_WRITE_FAILED"] and "errors" not in r.json()
-    assert len(rows(no_write, "standing_revoke")) == before
+Fault = Callable[[pytest.MonkeyPatch], None]
+FAULTS: list[tuple[Fault, str]] = [(read_only, NONE_THERE), (no_space, NONE_THERE), (not_synced, "KILL_3_IN_FORCE")]
 
 
-def test_a_kill_that_is_refused_ends_no_yes(night: World) -> None:
+def stop(w: World, *faults: Fault, **over: Any) -> Any:
+    """He presses Stop while `faults` are there."""
+    w.clock.advance(5)
+    with pytest.MonkeyPatch.context() as mp:
+        for f in faults:
+            f(mp)
+        r = w.control("kill", {**STOP, **over})
+    assert r.status_code == 500 and r.json()["error"] == NOT_WRITTEN, r.text
+    return r
+
+
+def his_own_arming(w: World) -> None:
+    r = w.arm(account_ref=REF, env="paper", expires_at=NIGHT.replace(hour=16, minute=0).isoformat())
+    assert r.status_code == 200, r.text
+
+
+def noted(w: World) -> None:
+    assert take(w, arm_tonight(w), True).status_code == 200
+
+
+def disarmed_by_the_kill(w: World) -> None:
+    """One row, the owner's disarm as his Disarm writes it, with the cause beside the record."""
+    (row,) = rows(w, "disarm")
+    p = payload(row)
+    assert (row.account_ref, row.actor, p["cause"], p["via"]) == (REF, "owner", NOT_WRITTEN, "access")
+    assert contracts.errors("control", p["record"]) == []
+    assert {k: p["record"][k] for k in ("type", "account_ref", "reason_code", "actor")} == {
+        "type": "disarm", "account_ref": REF, "reason_code": "OWNER", "actor": "owner"}  # fmt: skip
+    assert rows(w, "standing_revoke") == [] and rows(w, "kill") == []
+    with w.state.session_factory() as s:
+        assert audit.verify(s) == []
+
+
+@pytest.mark.parametrize(("fault", "there"), FAULTS)
+def test_a_kill_that_cannot_be_written_ends_the_yes(night: World, fault: Fault, there: str) -> None:
+    assert auto(night)["granted"] is True
+    r = stop(night, fault)
+    assert codes(r) == [NOT_WRITTEN, there, YES_OVER] and "errors" not in r.json()
+    disarmed_by_the_kill(night)
+    assert auto(night)["granted"] is False
+    a = ask(night)
+    assert a.status_code == 422 and "GRANT_STOPPED" in codes(a) and rows(night, "arm") == []
+
+
+@pytest.mark.parametrize(("fault", "there"), FAULTS)
+@pytest.mark.parametrize("made", [arm_tonight, noted])
+def test_a_kill_that_cannot_be_written_ends_tonights_arming_noted_or_not(
+    night: World, made: Callable[[World], Any], fault: Fault, there: str
+) -> None:
+    made(night)
+    r = stop(night, fault)
+    assert codes(r) == [NOT_WRITTEN, there, YES_OVER, ARMING_OVER] and "errors" not in r.json()
+    disarmed_by_the_kill(night)
+    a = served(night)
+    assert a["armed"] is False and a["record"]["type"] == "disarm" and auto(night)["granted"] is False
+
+
+@pytest.mark.parametrize(("fault", "there"), FAULTS)
+def test_a_kill_that_cannot_be_written_ends_his_own_arming(world: World, fault: Fault, there: str) -> None:
+    """With no yes there is nothing to say of one."""
+    w = t.setup(world)
+    at(w, NIGHT)
+    his_own_arming(w)
+    assert codes(stop(w, fault)) == [NOT_WRITTEN, there, ARMING_OVER]
+    disarmed_by_the_kill(w)
+    assert served(w)["armed"] is False
+
+
+def test_an_engines_kill_that_cannot_be_written_ends_it_all_too(night: World) -> None:
+    noted(night)
+    r = stop(night, no_space, state=1, scope="engine", engine="options_clone")
+    assert codes(r) == [NOT_WRITTEN, NONE_THERE, YES_OVER, ARMING_OVER]
+    disarmed_by_the_kill(night)
+
+
+def test_a_former_accounts_yes_is_ended_with_a_row_of_its_own(night: World) -> None:
+    with night.engine.begin() as c:
+        c.execute(text("UPDATE audit SET account_ref='former-paper' WHERE action='standing_grant'"))
+    his_own_arming(night)
+    assert codes(stop(night, no_space)) == [NOT_WRITTEN, NONE_THERE, YES_OVER, ARMING_OVER]
+    assert [r.account_ref for r in rows(night, "disarm")] == ["former-paper", REF]
+    assert [payload(r)["record"]["account_ref"] for r in rows(night, "disarm")] == ["former-paper", REF]
+
+
+def nothing_given(_w: World) -> None:
+    pass
+
+
+def an_arming_that_is_over(w: World) -> None:
+    noted(w)
+    revoked(w)
+    at_ny(w, 16, 0)
+
+
+def killed_after_the_take(w: World) -> None:
+    noted(w)
+    killed_and_cleared(w)
+
+
+def revoked_before_the_take(w: World) -> None:
+    arm_tonight(w)
+    revoked(w)
+
+
+@pytest.mark.parametrize(
+    "before", [revoked, killed_and_cleared, an_arming_that_is_over, killed_after_the_take, revoked_before_the_take]
+)
+def test_with_nothing_left_to_end_no_row_is_written(night: World, before: Callable[[World], None]) -> None:
+    before(night)
+    r = stop(night, no_space)
+    assert codes(r) == [NOT_WRITTEN, NONE_THERE] and "errors" not in r.json()
+    assert rows(night, "disarm") == []
+
+
+def test_a_revoked_yes_leaves_the_noted_arming_to_be_ended(night: World) -> None:
+    noted(night)
+    revoked(night)
+    assert codes(stop(night, no_space)) == [NOT_WRITTEN, NONE_THERE, ARMING_OVER]
+    assert served(night)["armed"] is False and len(rows(night, "disarm")) == 1
+
+
+def test_a_kill_that_is_refused_ends_nothing(night: World) -> None:
+    noted(night)
     r = night.control("kill", {"state": 1, "scope": "engine", "engine": "nobody"})
-    assert r.status_code == 422 and codes(r) == ["UNKNOWN_ENGINE"] and auto(night)["granted"] is True
+    assert r.status_code == 422 and codes(r) == ["UNKNOWN_ENGINE"]
+    assert auto(night)["granted"] is True and served(night)["armed"] is True and rows(night, "disarm") == []
+
+
+# what became of them is read, never assumed
+def test_with_no_row_and_nothing_changed_both_are_said_to_stand(night: World) -> None:
+    noted(night)
+    r = stop(night, read_only, no_row)
+    assert codes(r) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
+    said = r.json()["errors"]
+    assert len(said) == 2 and all("Disarm" in x and "no kill" not in x for x in said)
+    assert "standing yes" in said[0] and "arming" in said[1]
+    assert auto(night)["granted"] is True and served(night)["armed"] is True and rows(night, "disarm") == []
+    assert night.control("disarm", {"account_ref": REF}).status_code == 200
+    assert auto(night)["granted"] is False and served(night)["armed"] is False
+
+
+@pytest.mark.parametrize(("fault", "there"), FAULTS[1:])
+def test_with_no_row_the_change_of_the_kill_folder_ends_what_is_automatic(
+    night: World, fault: Fault, there: str
+) -> None:
+    noted(night)
+    assert codes(stop(night, fault, no_row)) == [NOT_WRITTEN, there, YES_OVER, ARMING_OVER]
+    assert auto(night)["granted"] is False and served(night)["armed"] is False and rows(night, "disarm") == []
+
+
+@pytest.mark.parametrize(("fault", "there"), FAULTS)
+def test_with_no_row_his_own_arming_goes_on_and_the_answer_says_so(world: World, fault: Fault, there: str) -> None:
+    w = t.setup(world)
+    at(w, NIGHT)
+    his_own_arming(w)
+    r = stop(w, fault, no_row)
+    assert codes(r) == [NOT_WRITTEN, there, ARMING_LEFT] and len(r.json()["errors"]) == 1
+    assert served(w)["armed"] is True
+
+
+def test_a_row_that_does_not_end_the_arming_is_not_taken_for_its_end(
+    night: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    noted(night)
+    real = audit.append
+
+    def elsewhere(s: Any, **k: Any) -> Any:
+        return real(s, **{**k, "account_ref": "other-main"})
+
+    monkeypatch.setattr(audit, "append", elsewhere)
+    assert codes(stop(night, read_only)) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
+
+
+def test_with_the_database_gone_nothing_is_said_to_have_ended(night: World) -> None:
+    noted(night)
+
+    def gone(*_a: Any) -> None:
+        raise OperationalError("gone", {}, Exception("gone"))
+
+    event.listen(night.engine, "before_cursor_execute", gone)
+    try:
+        r = stop(night, no_space)
+    finally:
+        event.remove(night.engine, "before_cursor_execute", gone)
+    assert codes(r) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT] and len(r.json()["errors"]) == 2
+
+
+def test_a_database_that_is_back_for_the_second_look_is_believed(night: World) -> None:
+    """The first look failed, so nothing was written and nothing known; the second one finds both standing."""
+    noted(night)
+    n = [0]
+
+    def once(*_a: Any) -> None:
+        n[0] += 1
+        if n[0] == 1:
+            raise OperationalError("gone", {}, Exception("gone"))
+
+    event.listen(night.engine, "before_cursor_execute", once)
+    try:
+        r = stop(night, read_only)
+    finally:
+        event.remove(night.engine, "before_cursor_execute", once)
+    assert codes(r) == [NOT_WRITTEN, NONE_THERE, YES_LEFT, ARMING_LEFT]
+
+
+# which kill is in force after it
+def older(state: int, **where: str) -> Callable[[World], None]:
+    def go(w: World) -> None:
+        body = {"state": state, "scope": "root", **where}
+        assert w.control("kill", body).status_code == 200
+
+    return go
+
+
+def damaged(w: World) -> None:
+    (w.runtime.control_dir / "ROOT").write_text("{")
+
+
+def a_stray_name(w: World) -> None:
+    (w.runtime.control_dir / "halt").touch()
+
+
+def two_and_a_stray_name(w: World) -> None:
+    older(2)(w)
+    a_stray_name(w)
+
+
+def folder_gone(w: World) -> None:
+    w.runtime.control_dir.rmdir()
+    w.runtime.control_dir.write_text("a file where the folder should be")
+
+
+ENGINE = {"scope": "engine", "engine": "options_clone"}
+OTHER = {"scope": "engine", "engine": "gap_hunter"}
+
+
+@pytest.mark.parametrize("db", [(), (no_row,)], ids=["row", "no row"])
+@pytest.mark.parametrize(
+    ("before", "asked", "fault", "there"),
+    [
+        (nothing_given, {}, no_space, NONE_THERE),
+        (nothing_given, {}, not_synced, "KILL_3_IN_FORCE"),
+        (nothing_given, {"state": 1}, not_synced, "KILL_1_IN_FORCE"),
+        (older(1), {}, no_space, "KILL_1_IN_FORCE"),
+        (older(1), {}, not_synced, "KILL_3_IN_FORCE"),
+        (older(2), {}, no_space, "KILL_2_IN_FORCE"),
+        (older(1), {**ENGINE, "state": 2}, no_space, "KILL_1_IN_FORCE"),  # the whole desk's covers the engine
+        (older(1, **ENGINE), {**ENGINE, "state": 2}, no_space, "KILL_1_IN_FORCE"),
+        (older(1, **OTHER), {**ENGINE, "state": 2}, no_space, NONE_THERE),
+        (older(1, **OTHER), {}, no_space, NONE_THERE),  # one engine's kill does not stop the desk
+        (damaged, {}, no_space, "KILL_UNREADABLE"),
+        (a_stray_name, {}, no_space, "KILL_UNREADABLE"),
+        (two_and_a_stray_name, {}, no_space, "KILL_2_IN_FORCE"),
+        (folder_gone, {}, no_space, "KILL_UNREADABLE"),
+    ],
+)
+def test_the_answer_says_which_kill_is_in_force_after_a_failed_one(
+    world: World, before: Callable[[World], None], asked: dict[str, Any], fault: Fault, there: str, db: tuple[Fault]
+) -> None:
+    w = t.setup(world)
+    before(w)
+    assert codes(stop(w, fault, *db, **asked)) == [NOT_WRITTEN, there]
+
+
+def test_a_reading_that_breaks_is_no_reading(night: World) -> None:
+    def broken(mp: pytest.MonkeyPatch) -> None:
+        def no(_self: Any) -> Any:
+            raise RuntimeError("no")
+
+        mp.setattr(KillFiles, "read", no)
+
+    assert "KILL_UNREADABLE" in codes(stop(night, no_space, broken))
 
 
 # ---- an attempt that cannot be read, or is dated ahead --------------------------------------------------------------
@@ -380,6 +658,42 @@ def test_the_owners_arm_and_the_nightly_request_at_the_same_moment(
     monkeypatch.undo()
     assert got == [200]
     refused_as_armed(night, r, before)
+
+
+def waiting(w: World, n: int) -> None:
+    """Until `n` wait for the audit chain's lock."""
+    q = text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+    for _ in range(200):
+        with w.engine.connect() as c:
+            queue = int(c.execute(q).scalar_one())
+        if queue == n:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"not {n} waiting")
+
+
+@pytest.mark.postgres
+def test_the_nightly_request_is_ahead_of_the_owners_arm_in_the_queue(night: World) -> None:
+    """Both wait for the lock, the nightly request first: his second look comes after its row, not before."""
+    if night.engine.dialect.name != "postgresql":
+        pytest.skip("two writers at once are Postgres's")
+    before = t.counter(night)
+    got: dict[str, Any] = {}
+    nightly = threading.Thread(target=lambda: got.update(auto=ask(night)))
+    owner = threading.Thread(target=lambda: got.update(owner=night.arm(account_ref=REF, env="paper")))
+    with night.engine.connect() as c:
+        c.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": zlib.crc32(b"audit") - 2**31})
+        try:
+            nightly.start()
+            waiting(night, 1)
+            owner.start()
+            waiting(night, 2)
+        finally:
+            c.rollback()
+    nightly.join(60)
+    owner.join(60)
+    assert got["auto"].status_code == 200, got["auto"].text
+    refused_as_armed(night, got["owner"], before)
 
 
 @pytest.mark.parametrize(

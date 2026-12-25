@@ -6,7 +6,8 @@ It is a module of its own because the armed state (`control.arm_state`) asks it 
 A yes stops counting at the first disarm, kill or kill_clear row after it. A kill set and cleared on the host leaves no
 row and no file, only the folder's own time of last change: the yes keeps that time beside its record
 (`control_mtime_ns`) and stands only while the folder's is exactly that one, and not later than the yes. So neither a
-yes stamped by a fast clock nor a folder time set back makes a yes outlive a kill."""
+yes stamped by a fast clock nor a folder time set back makes a yes outlive a kill. A kill ends an automatic arming by the
+same two traces (`killed_since`), whether or not its take was noted."""
 
 from __future__ import annotations
 
@@ -20,7 +21,8 @@ from sqlalchemy.orm import Session
 from quantdesk_api.models import AuditRow
 from quantdesk_api.state import AppState
 
-STOPS: Final = ("disarm", "kill", "kill_clear")  # any of these after a standing yes ends it
+KILLS: Final = ("kill", "kill_clear")  # either of these after an automatic arming ends it
+STOPS: Final = ("disarm", *KILLS)  # any of these after a standing yes ends it
 FOLDER_TIME: Final = "control_mtime_ns"  # beside the record in the yes's own audit row
 
 
@@ -55,6 +57,17 @@ def stop_after(s: Session, g: AuditRow, ref: str) -> AuditRow | None:
         (AuditRow.account_ref == ref) | AuditRow.account_ref.is_(None),
     )
     return s.execute(q.order_by(AuditRow.seq).limit(1)).scalar_one_or_none()
+
+
+def killed_since(state: AppState, s: Session, arm: AuditRow, grant_seq: object) -> bool:
+    """A kill was set or cleared after the automatic arming `arm`, made under the yes at `grant_seq`: by the api (its row
+    comes after the arming) or on the host (the kill folder is not as it was at that yes). A yes that is not there
+    cannot say, and counts as a kill."""
+    q = select(AuditRow.seq).where(AuditRow.seq > arm.seq, AuditRow.action.in_(KILLS)).limit(1)
+    if s.execute(q).first() is not None:
+        return True
+    g = s.get(AuditRow, grant_seq) if type(grant_seq) is int else None
+    return g is None or g.action != "standing_grant" or not _folder_unchanged(state, g)
 
 
 def standing_grant(state: AppState, s: Session, ref: str) -> tuple[AuditRow | None, list[str]]:

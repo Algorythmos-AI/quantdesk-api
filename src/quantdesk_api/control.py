@@ -242,6 +242,11 @@ def own_yes_stands(state: AppState, s: Session, row: AuditRow) -> bool:
     return g is not None and not codes and (auto_of(row) or {}).get("grant_seq") == g.seq and not any_kill(state)
 
 
+def _killed(state: AppState, s: Session, row: AuditRow) -> bool:
+    """A kill is in force, or was set or cleared since the automatic arming in `row`."""
+    return any_kill(state) or standing_yes.killed_since(state, s, row, (auto_of(row) or {}).get("grant_seq"))
+
+
 def _issued_by(row: AuditRow, now: dt.datetime) -> bool:
     """The arming in `row` was issued by `now`, within what every service's clock is allowed. A clock put back past the
     arming's day must not find it there; a time that cannot be read says nothing, and gives no arming."""
@@ -254,12 +259,15 @@ def _issued_by(row: AuditRow, now: dt.datetime) -> bool:
 def arm_state(state: AppState, s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
     """`{"account_ref", "armed", "record", "seq"}` as every reader is served it: what the chain says (`arm_on_chain`),
     except that an automatic arming is no arming at all on an api that does not run as the paper account's, whatever
-    the account's label, or on a clock that stands before the arming's own time, and one whose take is not noted is
-    none once its own yes no longer stands."""
+    the account's label, or on a clock that stands before the arming's own time. A kill ends it for good, its take noted
+    or not and also once the kill is cleared, and one whose take is not noted is none once its own yes no longer stands.
+    The owner's own arming is served beside a kill, as ever."""
     cur, auto, noted = arm_on_chain(s, ref, now)
     if auto is not None and not auto_env(state.config):
         return _no_arming(ref)
     if auto is not None and not _issued_by(auto, now):
+        return _no_arming(ref)
+    if cur["armed"] and auto is not None and _killed(state, s, auto):
         return _no_arming(ref)
     if cur["armed"] and auto is not None and not noted and not own_yes_stands(state, s, auto):
         return _no_arming(ref)

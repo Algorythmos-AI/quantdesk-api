@@ -36,7 +36,8 @@ arm_taken the order service's word on the arming (`POST /ingest/arm_taken`, scop
           the night is `pending`; but while no take is noted, only as long as the very yes it was made under stands and no
           kill is in force (`control.arm_state`): after that no arm record is served and no take is noted, a new yes
           does not bring it back, and its `auto_withdrawn` row is written at 09:59 as for any other. An arming whose
-          take was noted is not ended by a revoke, which stops later nights only. A "taken" report before 09:59 keeps
+          take was noted is not ended by a revoke, which stops later nights only. A kill ends tonight's, take noted or
+          not: from it on no arm record is served, also after its clear, and no row beside the kill's own says so. A "taken" report before 09:59 keeps
           it to the session's close, or until the order service lets it go. A refusal withdraws it at once, at any
           time up to the close and after a noted take too, and silence withdraws it at 09:59:
           `/control/state` then serves no arm record, the owner's own arm is not blocked and the standing yes stands.

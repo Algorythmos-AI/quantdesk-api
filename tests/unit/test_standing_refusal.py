@@ -97,7 +97,7 @@ def test_a_refusal_is_noted_late_whatever_became_of_the_yes(night: World, ground
         assert t.revoke(night, headers=night.owner()).status_code == 200
     else:
         assert night.control("kill", {"state": 1, "scope": "root"}).status_code == 200
-    assert served(night)["armed"] is True
+    assert served(night)["armed"] is (ground == "revoke")  # a kill has ended the night already
     assert take(night, arming, False, "KILL_IN_FORCE").status_code == 200
     assert served(night) == GONE and len(withdrawn(night)) == 1
 

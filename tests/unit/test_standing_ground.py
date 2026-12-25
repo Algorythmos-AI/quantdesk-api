@@ -78,7 +78,9 @@ def host_killed_and_cleared(w: World) -> None:
 
 
 def said_again(w: World) -> None:
-    new_yes(w)
+    """A new yes and nothing else: the kill folder is as it was."""
+    w.clock.advance(31)
+    assert t.grant(w).status_code == 200 and auto(w)["granted"] is True
 
 
 STOPS = [revoked, owner_disarmed, service_disarmed, killed, killed_and_cleared, host_killed, host_killed_and_cleared]

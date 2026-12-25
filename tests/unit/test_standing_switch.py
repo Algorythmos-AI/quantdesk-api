@@ -9,9 +9,11 @@ import json
 from typing import Any
 
 import pytest
-from sqlalchemy import text
+from quantdesk_core.kill import KillState
+from sqlalchemy import text, update
 
 from quantdesk_api import audit, contracts
+from quantdesk_api.models import AuditRow
 from quantdesk_api.scopes import parse_scopes
 from tests.conftest import World
 from tests.unit import test_standing as t
@@ -22,7 +24,7 @@ SCHEMA = "quantdesk/auto_suspended@1"
 PATH = "/ingest/auto_suspended"
 SINCE = "2026-12-01T14:31:07+00:00"
 STOPPED = {"suspended": True, "reason_code": "KILL", "since": SINCE}
-NOTHING = {"reason_code": None, "since": None, "reported_at": None}
+NOTHING = {"reason_code": None, "since": None, "reported_at": None, "ended_by": None}
 
 
 @pytest.fixture
@@ -61,7 +63,7 @@ def test_off_when_nothing_is_granted_whatever_was_reported(world: World) -> None
     assert switch(w) == {"state": "off", **NOTHING}
     told(w)
     at = w.clock.t.isoformat()
-    assert switch(w) == {"state": "off", "reason_code": None, "since": None, "reported_at": at}
+    assert switch(w) == {"state": "off", "reason_code": None, "since": None, "reported_at": at, "ended_by": None}
     w.clock.advance(1)
     told(w, **STOPPED)
     got = switch(w)
@@ -77,7 +79,7 @@ def test_on_after_a_fresh_not_suspended_report(night: World) -> None:
     told(night)
     at = night.clock.t.isoformat()
     night.clock.advance(30)
-    assert switch(night) == {"state": "on", "reason_code": None, "since": None, "reported_at": at}
+    assert switch(night) == {"state": "on", "reason_code": None, "since": None, "reported_at": at, "ended_by": None}
     owners = night.client.get("/control/state", headers=night.owner()).json()["auto"]["switch"]
     assert owners == switch(night)  # the console and the machines read one answer
 
@@ -85,7 +87,13 @@ def test_on_after_a_fresh_not_suspended_report(night: World) -> None:
 def test_suspended_with_the_markers_own_reason_and_time(night: World) -> None:
     told(night, **STOPPED)
     at = night.clock.t.isoformat()
-    assert switch(night) == {"state": "suspended", "reason_code": "KILL", "since": SINCE, "reported_at": at}
+    assert switch(night) == {
+        "state": "suspended",
+        "reason_code": "KILL",
+        "since": SINCE,
+        "reported_at": at,
+        "ended_by": None,
+    }
     assert auto(night)["granted"] is True  # the report is a report: it stops no standing yes
 
 
@@ -107,12 +115,7 @@ def test_the_newest_report_counts_both_ways(night: World) -> None:
     assert switch(night)["state"] == "suspended"
     night.clock.advance(1)
     told(night)  # the marker was cleared
-    assert switch(night) == {
-        "state": "on",
-        "reason_code": None,
-        "since": None,
-        "reported_at": night.clock.t.isoformat(),
-    }
+    assert switch(night) == {**NOTHING, "state": "on", "reported_at": night.clock.t.isoformat()}
 
 
 @pytest.mark.parametrize("stop", ["revoke", "disarm", "kill"])
@@ -143,6 +146,90 @@ def test_off_on_an_api_of_the_other_environment(night: World) -> None:
     lv = _on(night, "live", [REF])
     told(lv)
     assert lv.client.get("/control/state", headers=lv.owner()).json()["auto"]["switch"]["state"] == "off"
+
+
+# ---- why it is off ---------------------------------------------------------------------------------------------------
+def ended(w: World) -> Any:
+    got = switch(w)
+    assert got["state"] == "off" and auto(w)["granted"] is False
+    return got["ended_by"]
+
+
+def service_disarm(w: World, reason: str) -> Any:
+    doc = {"schema": "quantdesk/control@1", "type": "disarm", "account_ref": REF, "reason_code": reason,
+           "actor": "execution", "ts": w.clock.t.isoformat()}  # fmt: skip
+    return w.post("/ingest/disarm", doc)
+
+
+def test_ended_by_the_order_services_disarm(night: World) -> None:
+    told(night, **STOPPED)
+    assert service_disarm(night, "LATCH").status_code == 200
+    (row,) = rows(night, "disarm")
+    assert ended(night) == {"action": "disarm", "reason": "LATCH", "ts": row.ts}
+    got = switch(night)
+    assert got["reason_code"] is None and got["since"] is None  # those are the marker's, and only for `suspended`
+
+
+def test_ended_by_the_owners_disarm(night: World) -> None:
+    assert night.control("disarm", {"account_ref": REF}).status_code == 200
+    (row,) = rows(night, "disarm")
+    assert ended(night) == {"action": "disarm", "reason": "OWNER", "ts": row.ts}
+
+
+def test_ended_by_the_first_stop_after_the_yes_not_the_last(night: World) -> None:
+    assert night.control("kill", {"state": 1, "scope": "root", "reason_code": "LOOKS_WRONG"}).status_code == 200
+    want = {"action": "kill", "reason": "LOOKS_WRONG", "ts": rows(night, "kill")[0].ts}
+    assert ended(night) == want
+    night.clock.advance(60)
+    assert night.control("kill_clear", {"scope": "root", "reason_code": "FIXED"}).status_code == 200
+    night.clock.advance(60)
+    assert service_disarm(night, "LATCH").status_code == 200
+    assert ended(night) == want
+
+
+def test_ended_by_a_kill_clear(night: World) -> None:
+    """A kill set on the host leaves no row; its clear through the api does."""
+    t.kf(night).set(KillState.NO_ENTRIES, "root", "host", "HOST", night.clock.t)
+    assert ended(night) is None  # no row to read a reason from
+    assert night.control("kill_clear", {"scope": "root", "reason_code": "FIXED"}).status_code == 200
+    assert ended(night) == {"action": "kill_clear", "reason": "FIXED", "ts": rows(night, "kill_clear")[0].ts}
+
+
+def test_not_ended_by_anything_once_the_owner_withdrew(night: World) -> None:
+    assert t.revoke(night, headers=night.owner()).status_code == 200
+    assert ended(night) is None
+    assert night.control("disarm", {"account_ref": REF}).status_code == 200  # after the withdrawal it ended nothing
+    assert ended(night) is None
+
+
+def test_the_owner_withdrawing_after_a_stop_has_the_last_word(night: World) -> None:
+    assert service_disarm(night, "LATCH").status_code == 200
+    assert t.revoke(night, headers=night.owner()).status_code == 200
+    assert ended(night) is None
+
+
+def test_a_stop_before_any_yes_ended_nothing(world: World) -> None:
+    w = t.setup(world)
+    assert w.control("disarm", {"account_ref": REF}).status_code == 200
+    assert ended(w) is None
+
+
+def test_a_new_yes_leaves_the_old_stop_behind(night: World) -> None:
+    assert service_disarm(night, "LATCH").status_code == 200
+    assert ended(night) is not None
+    night.clock.advance(60)
+    assert t.grant(night).status_code == 200
+    assert switch(night) == {**NOTHING, "state": "not_known"}
+
+
+@pytest.mark.parametrize("stored", ["{", "[]", '{"record": null}', '{"record": {"reason_code": 7}}'])
+def test_a_stop_whose_reason_cannot_be_read_is_still_named(night: World, stored: str) -> None:
+    assert service_disarm(night, "LATCH").status_code == 200
+    (row,) = rows(night, "disarm")
+    with night.state.session_factory() as s:
+        s.execute(update(AuditRow).where(AuditRow.seq == row.seq).values(payload=stored))
+        s.commit()
+    assert ended(night) == {"action": "disarm", "reason": None, "ts": row.ts}
 
 
 # ---- the age of a report -------------------------------------------------------------------------------------------
@@ -193,7 +280,13 @@ def test_a_report_older_than_the_one_held_is_refused_and_changes_nothing(night: 
     night.clock.advance(1)
     r = tell(night, ts=ago(night, 2))  # sent before the stop, delivered after it
     assert r.status_code == 409 and r.json()["status"] == "older", r.text
-    assert switch(night) == {"state": "suspended", "reason_code": "KILL", "since": SINCE, "reported_at": at}
+    assert switch(night) == {
+        "state": "suspended",
+        "reason_code": "KILL",
+        "since": SINCE,
+        "reported_at": at,
+        "ended_by": None,
+    }
 
 
 def test_two_reports_of_one_instant_the_suspended_one_stands(night: World) -> None:

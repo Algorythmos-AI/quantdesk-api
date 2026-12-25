@@ -1,8 +1,10 @@
-"""The limits a standing yes covers, as `/control/state` says them (`auto.grant_figures`), and whether an arming issued
-now would carry them (`auto.figures_match`: true, false, or null when that cannot be read). Invented figures."""
+"""The limits a standing yes covers, as `/control/state` says them (`auto.grant_figures`), and whether they are the ones
+the server holds (`auto.figures_match`): the hash the host wrote in its newest readable night decision, whose time is
+`auto.figures_checked_at`, and the policy file. True, false, or null when that is not known. Invented figures."""
 
 from __future__ import annotations
 
+import datetime as dt
 import io
 import json
 import logging
@@ -44,6 +46,24 @@ def rewrite(w: World, change: Callable[[dict[str, Any]], object]) -> None:
         s.commit()
 
 
+def server(w: World, day: dt.date | None = None, **over: Any) -> str:
+    """The host's decision, by default tonight's, naming the hash of the standing yes; `over` changes it. Its time."""
+    doc = t.decision(w, **{"figures_sha256": auto(w)["grant_figures_sha256"], **over})
+    if day is not None:
+        doc = {**doc, "ny_date": day.isoformat(), **over}
+    t.decide(w, doc, day)
+    return str(doc["ts"])
+
+
+def checked(w: World) -> tuple[Any, Any]:
+    a = auto(w)
+    return a["figures_match"], a["figures_checked_at"]
+
+
+def utc(ts: str) -> str:
+    return dt.datetime.fromisoformat(ts).astimezone(dt.UTC).isoformat()
+
+
 def policy(w: World, **over: Any) -> None:
     """The owner's policy file as a new process would read it: other ceilings or engines."""
     cfg = w.state.config
@@ -74,12 +94,14 @@ def test_true_means_tonights_arming_carries_exactly_these_figures(night: World) 
 @pytest.mark.parametrize("amount", [7, 7.0, 7.25])
 def test_one_amount_has_one_hash_however_it_was_written(night: World, amount: float) -> None:
     assert t.grant(night, per_trade_max_loss_usd=amount).status_code == 200
+    server(night, figures_sha256=known_hash(t.grant_body(night, per_trade_max_loss_usd=amount)))
     figures, match = said(night)
     assert figures["per_trade_max_loss_usd"] == amount and match is True
 
 
 def test_the_newest_yes_is_the_one_shown(night: World) -> None:
     assert t.grant(night, max_positions=1).status_code == 200
+    server(night)
     assert said(night) == (six(night, max_positions=1), True)
 
 
@@ -141,6 +163,105 @@ def test_null_when_the_figures_of_the_yes_cannot_be_read(night: World, field: st
     rewrite(night, lambda rec: rec.pop(field))
     a = auto(night)
     assert (a["granted"], a["grant_figures"], a["figures_match"], a["switch"]["state"]) == (False, None, None, "off")
+
+
+# ---- what the server said --------------------------------------------------------------------------------------------
+YESTERDAY, FRIDAY = dt.date(2026, 11, 30), dt.date(2026, 11, 27)
+
+
+def test_checked_at_is_the_time_of_the_decision_that_was_compared(night: World) -> None:
+    ts = server(night)
+    assert checked(night) == (True, utc(ts)) and utc(ts) == "2026-12-01T14:40:00+00:00"
+
+
+def test_no_decision_yet_is_not_known(night: World) -> None:
+    t.decide(night, None)
+    assert checked(night) == (None, None) and said(night)[0] == six(night)
+
+
+def test_no_folder_is_not_known(night: World) -> None:
+    object.__setattr__(night.runtime, "decisions_dir", night.runtime.decisions_dir / "absent")
+    assert checked(night) == (None, None)
+
+
+def test_false_when_the_server_holds_other_figures(night: World) -> None:
+    ts = server(night, figures_sha256=known_hash(t.grant_body(night, max_positions=1)))
+    assert checked(night) == (False, utc(ts))
+
+
+@pytest.mark.parametrize("bad", [None, "abc", "A" * 64, 7])
+def test_null_when_the_servers_hash_cannot_be_read(night: World, bad: object) -> None:
+    server(night, YESTERDAY)
+    ts = server(night, figures_sha256=bad)
+    assert checked(night) == (None, utc(ts))  # the newest is the one that counts: yesterday's match is not used
+
+
+def test_a_red_or_an_old_decision_still_says_what_the_server_holds(night: World) -> None:
+    """Whether the night may arm is the request's own check. Here only the figures are compared."""
+    ts = server(night, green=False, red=["disk_ok"], ts="2026-12-01T14:10:00+00:00", session_close=None)
+    assert checked(night) == (True, ts)
+
+
+def test_the_newest_decision_counts_until_the_next_one(night: World) -> None:
+    t.decide(night, None)
+    server(night, FRIDAY, ts="2026-11-27T14:40:00+00:00", figures_sha256="0" * 64)
+    assert checked(night) == (False, "2026-11-27T14:40:00+00:00")
+    server(night, YESTERDAY, ts="2026-11-30T14:40:00+00:00")
+    assert checked(night) == (True, "2026-11-30T14:40:00+00:00")
+    server(night, figures_sha256="0" * 64)
+    assert checked(night)[0] is False
+
+
+@pytest.mark.parametrize(
+    "broken",
+    ["{", "[]", {"schema": "quantdesk-infra/arm-decision@2"}, {"ny_date": "2026-11-30"}, {"ts": None},
+     {"ts": "2026-12-01T14:40:00"}, {"ts": "2026-12-01T14:48:01+00:00"}],
+    ids=str,
+)  # fmt: skip
+def test_a_decision_that_cannot_be_read_is_passed_over(night: World, broken: str | dict[str, Any]) -> None:
+    server(night, YESTERDAY, ts="2026-11-30T14:40:00+00:00")
+    if isinstance(broken, str):
+        t.decide(night, broken)
+    else:
+        server(night, **{"figures_sha256": "0" * 64, **broken})
+    assert checked(night) == (True, "2026-11-30T14:40:00+00:00")
+    t.decide(night, None, YESTERDAY)
+    assert checked(night) == (None, None)
+
+
+def test_only_dated_decisions_up_to_today_are_read(night: World) -> None:
+    ts = server(night)
+    other = json.dumps(t.decision(night, figures_sha256="0" * 64))
+    folder = night.runtime.decisions_dir
+    for name in ("2026-12-01.confirm.json", "2026-12-01.json.tmp", "latest.json", "2026-13-01.json"):
+        (folder / name).write_text(other)
+    (folder / "2026-12-02.json").write_text(other.replace("2026-12-01", "2026-12-02"))
+    (folder / "real.txt").write_text(other)
+    assert checked(night) == (True, utc(ts))
+    t.decision_path(night).unlink()
+    t.decision_path(night).symlink_to(folder / "real.txt")  # a link is not followed
+    assert checked(night) == (None, None)
+
+
+def test_a_policy_that_refuses_the_figures_is_false_with_no_decision_too(night: World) -> None:
+    t.decide(night, None)
+    policy(night, max_positions=1)
+    assert checked(night) == (False, None)
+
+
+def test_nothing_is_compared_when_nothing_is_granted(night: World) -> None:
+    server(night)
+    assert t.revoke(night, headers=night.owner()).status_code == 200
+    assert checked(night) == (None, None)
+
+
+def test_the_nightly_request_is_held_to_tonights_decision_as_before(night: World) -> None:
+    """Yesterday's match shown in the state arms nothing."""
+    server(night, YESTERDAY, ts="2026-11-30T14:40:00+00:00")
+    t.decide(night, None)
+    assert checked(night)[0] is True
+    r = t.ask(night)
+    assert r.status_code == 422 and r.json()["codes"] == ["NO_DECISION"]
 
 
 # ---- never in a log ------------------------------------------------------------------------------------------------

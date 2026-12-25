@@ -574,3 +574,76 @@ def test_revoke_takes_no_other_field(w: World) -> None:
         headers={**w.owner(), "x-qd-step-up": w.code()},
     )
     assert r.status_code == 422 and r.json()["error"] == "INVALID" and rows(w, "standing_revoke") == []
+
+
+# ---- a withdrawal that names no account ----------------------------------------------------------------------------
+def withdraw(w: World, body: dict[str, Any], headers: dict[str, str] | None = None) -> Any:
+    return w.client.post("/control/standing_revoke", json=body, headers=w.owner() if headers is None else headers)
+
+
+@pytest.mark.parametrize("body", [{}, {"account_ref": None}], ids=["empty", "null"])
+def test_a_withdrawal_without_an_account_ends_the_yes_with_no_code(w: World, body: dict[str, Any]) -> None:
+    assert grant(w).status_code == 200
+    spent = counter(w)
+    r = withdraw(w, body)
+    assert r.status_code == 200 and r.json()["was_granted"] is True, r.text
+    (row,) = rows(w, "standing_revoke")
+    assert row.account_ref == REF == r.json()["record"]["account_ref"] and row.actor == "owner"
+    assert r.json()["audit"] == {"seq": row.seq, "hash": row.hash} and counter(w) == spent
+    assert owner_state(w)["auto"]["granted"] is False
+
+
+def test_a_withdrawal_without_an_account_with_nothing_granted_says_so_and_is_audited(w: World) -> None:
+    r = withdraw(w, {})
+    assert r.status_code == 200 and r.json()["was_granted"] is False, r.text
+    assert [x.account_ref for x in rows(w, "standing_revoke")] == [REF] and rows(w, "step_up_failed") == []
+
+
+def test_a_withdrawal_without_an_account_ends_a_former_accounts_yes_too(w: World) -> None:
+    """The api moved to another account while a yes stood for the first: moving back must not find it standing."""
+    assert grant(w).status_code == 200
+    second = _on(w, "paper", ["paper-second"])
+    second.clock.advance(60)
+    assert grant(second, account_ref="paper-second").status_code == 200
+    r = withdraw(second, {})
+    assert r.status_code == 200 and r.json()["was_granted"] is True
+    assert r.json()["record"]["account_ref"] == "paper-second"
+    ended = rows(second, "standing_revoke")
+    assert sorted(str(x.account_ref) for x in ended) == [REF, "paper-second"]
+    assert all(payload(x)["record"]["account_ref"] == x.account_ref for x in ended)
+    assert withdraw(second, {}).status_code == 200  # again: the api's own account only, the other holds no yes now
+    assert len(rows(second, "standing_revoke")) == 3
+    assert owner_state(_on(second, "paper", [REF]))["auto"]["granted"] is False
+    with w.state.session_factory() as s:
+        assert audit.verify(s) == []
+
+
+def test_a_withdrawal_that_cannot_be_recorded_whole_leaves_nothing(w: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert grant(w).status_code == 200
+    second = _on(w, "paper", ["paper-second"])
+    real, calls = audit.append, []
+
+    def broken(s: Any, **kw: Any) -> Any:
+        calls.append(kw["action"])
+        if calls.count("standing_revoke") == 2:
+            raise audit.AuditError("x")
+        return real(s, **kw)
+
+    monkeypatch.setattr(audit, "append", broken)
+    r = withdraw(second, {})
+    assert r.status_code == 503 and r.json()["error"] == "AUDIT_UNAVAILABLE" and rows(w, "standing_revoke") == []
+
+
+@pytest.mark.parametrize("bad", ["other-main", "", "PAPER", 7])
+def test_a_withdrawal_with_a_wrong_account_is_refused(w: World, bad: object) -> None:
+    assert grant(w).status_code == 200
+    assert withdraw(w, {"account_ref": bad}).status_code == 422
+    assert rows(w, "standing_revoke") == [] and owner_state(w)["auto"]["granted"] is True
+
+
+def test_a_withdrawal_without_an_account_is_the_owners_alone(w: World) -> None:
+    assert grant(w).status_code == 200
+    assert withdraw(w, {}, headers={}).status_code == 401
+    for key in ("gateway-1", "auto-arm", "console"):
+        assert w.post("/control/standing_revoke", {}, key).status_code == 403
+    assert rows(w, "standing_revoke") == []

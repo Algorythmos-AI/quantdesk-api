@@ -17,7 +17,8 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `arm_taken` (execution, see "Automatic paper arming"), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
 | `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
 | `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
-| `POST /control/standing_grant`, `/control/standing_revoke` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | The owner's standing yes for the paper account, and its revoke: see "Automatic paper arming". No machine key reaches either. |
+| `POST /control/standing_grant` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | The owner's standing yes for the paper account: see "Automatic paper arming". No machine key reaches it. |
+| `POST /control/standing_revoke` | owner: Access JWT (no code, like `disarm`) | The revoke of the standing yes: accepted and audited whether or not one stands. No machine key reaches it. |
 | `POST /control/auto_arm` | machine key whose `control` scope lists `auto_arm`; the owner's token is not accepted | The one request a night for the automatic paper arming, when the owner has switched it on. The body carries no limit. |
 | `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. |
 | `POST /control/kill_clear` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Removes a kill file (or lowers it with `lower_to`), then the audit row. Needs a reason code. |
@@ -126,7 +127,8 @@ For the paper account only (`paper` is a literal on this path: an api whose own 
    (`account_ref`, `env: "paper"`, budgets, the three loss limits, `max_positions`, `max_gross_usd`) and no end time. It is
    checked like an arm (ceilings, no kill in force) and stored as one audit row `standing_grant` with the limits and their
    `figures_sha256` (sha256 of the six figures in core's canonical JSON). It arms nothing. A new one while one stands is accepted
-   and is the one that counts. `POST /control/standing_revoke` `{account_ref}` (owner, Access and a code) ends it. It also stops
+   and is the one that counts. `POST /control/standing_revoke` `{account_ref}` (the signed-in owner, no code: off is easier than on) ends it, is accepted
+   and audited also when nothing is granted, and answers `was_granted`. It also stops
    counting at the first `disarm` (the owner's or a service's), `kill` or `kill_clear` after it, and at any change of the kill
    folder after it.
 2. **The one request a night.** `POST /control/auto_arm` `{account_ref, ny_date, figures_sha256}` from a machine key whose scope

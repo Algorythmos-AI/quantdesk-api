@@ -3,8 +3,9 @@
 grant     the owner (Access) and a step-up code, exactly as an arming is protected; a machine key is refused first.
           One audit row with the account, the limits and the hash of the six figures. It arms nothing. A new one
           while one stands is accepted: the newest counts, and its time is what "switched on again" is read from.
-revoke    the owner (Access) and a step-up code. One audit row. A disarm or a kill, which need no code, also stop a
-          standing yes.
+revoke    the signed-in owner (Access) and nothing more: off is easier than on, so no step-up code is asked for or
+          looked at. Accepted and audited (one row) whether or not anything was granted; the answer says which. A
+          machine key is refused first. A disarm or a kill, which need no code either, also stop a standing yes.
 
 auto_arm  one machine key scope, no owner. The request carries no limit: account, New York day and the hash of the
           figures the host holds. It is answered inside 09:48 to 09:55 New York only; outside, it is refused and the
@@ -204,19 +205,33 @@ def grant(state: AppState, s: Session, owner: Owner, req: GrantRequest, code: st
     return _record(s, now, owner, "standing_grant", rec, counter)
 
 
-def revoke(state: AppState, s: Session, owner: Owner, req: RevokeRequest, code: str | None) -> dict[str, Any]:
-    now = state.now()
-    counter = control._verify_step_up(state, s, owner, code, req.account_ref, now)
-    if req.account_ref not in state.config.account_refs:
+def revoke(state: AppState, s: Session, owner: Owner, req: RevokeRequest) -> dict[str, Any]:
+    """The owner's word that the standing yes is over. Off is easier than on: the signed-in owner is enough, no code is
+    asked for or looked at, and it is accepted and audited whether or not anything was granted (`was_granted`)."""
+    now, ref = state.now(), req.account_ref
+    if ref not in state.config.account_refs:
         raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
+    newest = _newest(s, ref, "standing_grant", "standing_revoke")
     rec: dict[str, Any] = {
         "schema": REVOKE_SCHEMA,
         "type": "standing_revoke",
-        "account_ref": req.account_ref,
+        "account_ref": ref,
         "actor": owner.actor,
         "ts": to_utc_iso(now),
     }
-    return _record(s, now, owner, "standing_revoke", rec, counter)
+    try:
+        row = audit.append(
+            s, now=now, actor=owner.actor, action="standing_revoke", payload={"record": rec, "via": "access"},
+            account_ref=ref,
+        )  # fmt: skip
+        s.commit()
+    except audit.AuditError as e:
+        s.rollback()
+        log_event("control", outcome="standing_revoke_not_recorded", level=logging.ERROR)
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    log_event("control", outcome="standing_revoke", audit_seq=row.seq)
+    was = newest is not None and newest.action == "standing_grant"
+    return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}, "was_granted": was}
 
 
 # ---- the night's decision, read by the api itself ------------------------------------------------------------------

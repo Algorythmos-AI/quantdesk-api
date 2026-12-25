@@ -7,8 +7,8 @@ Auth model, by route:
   machine key only     POST /control/auto_arm (the key's `control` scope lists `auto_arm`; the owner's token is not
                        accepted): the one request a night for the automatic paper arming, which carries no limit
   owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear,standing_grant,standing_revoke} (a machine key on
-                       these is refused; arm, kill_clear and the two standing routes also need the step-up code in
-                       `x-qd-step-up`); and every GET below
+                       these is refused; arm, kill_clear and standing_grant also need the step-up code in
+                       `x-qd-step-up`; standing_revoke, like disarm, needs none); and every GET below
   nobody               GET /livez (the container health check; answers up or down and nothing else)
   machine key only     GET /metrics (scope `metrics`; the owner's token is not accepted)
 
@@ -209,11 +209,10 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
     @app.post("/control/standing_revoke")
     async def control_standing_revoke(request: Request) -> JSONResponse:
         owner, req = await _owned(request, standing.RevokeRequest)
-        code = request.headers.get("x-qd-step-up")
 
         def act() -> dict[str, Any]:
             with state.session_factory() as s:
-                return standing.revoke(state, s, owner, req, code)
+                return standing.revoke(state, s, owner, req)  # no code: off is easier than on
 
         return reply(200, await run_in_threadpool(act))
 

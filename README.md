@@ -139,8 +139,9 @@ started again as another, also when the account has the same label.
    while the folder's time is exactly that one and not later than the yes. A row without it does not stand.
    When the owner's kill cannot be written (`500 KILL_WRITE_FAILED`: the disk is full), no kill is in force, so the api ends the
    standing yes in the same request, as his revoke would (one `standing_revoke` row with `cause`), and adds
-   `STANDING_YES_ENDED` to `codes`. When that cannot be written either, `codes` has `STANDING_YES_NOT_ENDED` and `errors` says that the yes still stands and
-   that Disarm ends it.
+   `STANDING_YES_ENDED` to `codes`. When that cannot be written either, `codes` has `STANDING_YES_NOT_ENDED` and `errors` says
+   that the yes still stands and that Disarm ends it. An arming whose take was noted goes on after such a kill, as after a
+   revoke: disarm ends it.
 2. **The one request a night.** `POST /control/auto_arm` `{account_ref, ny_date, figures_sha256}` from a machine key whose scope
    is `{"control": ["auto_arm"], "read": ["control"]}` and nothing else. Outside 09:48 to 09:55 New York, for another day or
    account, it is refused (`AUTO_WINDOW`, `UNKNOWN_ACCOUNT_REF`; audit row `auto_refused`) and the night stays open. Inside, the

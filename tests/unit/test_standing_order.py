@@ -21,6 +21,7 @@ from quantdesk_core import kill
 from quantdesk_core.kill import KillFiles, KillState
 from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, contracts, control, desk_watch, standing, standing_yes
 from quantdesk_api.config import StartupError, load_config
@@ -871,6 +872,9 @@ def arm_now(w: World) -> Any:
     return w.arm(account_ref=REF, env="paper", expires_at=NIGHT.replace(hour=16, minute=0).isoformat())
 
 
+ASKS = {"arm": arm_now, "yes": t.grant}
+
+
 def failed_kill(w: World) -> None:
     with pytest.MonkeyPatch.context() as mp:
         read_only(mp)
@@ -883,21 +887,24 @@ def without_a_yes(w: World) -> None:
     w.clock.advance(1)
 
 
-def held_up(w: World, send: Callable[[World], Any], meanwhile: Callable[[World], None]) -> Any:
-    """`send`'s request has looked once and is held; `meanwhile` is done and answered; then the request goes on."""
-    real = control._consume_step_up
+def held_up(
+    w: World, send: Callable[[World], Any], meanwhile: Callable[[World], None], at_step: str = "_consume_step_up"
+) -> Any:
+    """`send`'s request has looked once and is held at `at_step`; `meanwhile` is done and answered; then the request
+    goes on."""
+    real = getattr(control, at_step)
     done: list[bool] = []
 
-    def slow(*a: Any) -> bool:
+    def slow(*a: Any) -> Any:
         if not done:
             done.append(True)
             if w.engine.dialect.name == "sqlite":  # what it read there is one snapshot, and no row can follow another's
-                a[0].rollback()
+                next(x for x in a if isinstance(x, Session)).rollback()
             meanwhile(w)
         return real(*a)
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(control, "_consume_step_up", slow)
+        mp.setattr(control, at_step, slow)
         r = send(w)
     assert done
     return r
@@ -943,6 +950,31 @@ def test_the_code_of_the_arm_that_was_refused_arms_when_he_asks_again(
     assert codes(held_up(night, arm_now, stopped)) == [SINCE]
     r = night.arm(code, account_ref=REF, env="paper")
     assert r.status_code == 200 and served(night)["armed"] is True
+
+
+@pytest.mark.parametrize("kind", ["arm", "yes"])
+def test_the_first_look_is_the_first_thing_a_request_does(night: World, kind: str) -> None:
+    """Held while its code is checked, before a word of it is judged: the stop then is a stop since."""
+    without_a_yes(night)
+    spent = t.counter(night)
+    r = held_up(night, ASKS[kind], owner_disarmed, "_verify_step_up")
+    refused_as_stopped(night, r, spent, kind)
+
+
+def killed_and_cleared_with_the_folders_time_put_back(w: World) -> None:
+    """Only the rows tell of it."""
+    kept = w.runtime.control_dir.stat()
+    killed(w)
+    (w.runtime.control_dir / "ROOT").unlink()
+    os.utime(w.runtime.control_dir, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+
+
+@pytest.mark.parametrize("kind", ["arm", "yes"])
+def test_the_row_of_a_kill_refuses_it_whatever_the_folder_says(night: World, kind: str) -> None:
+    without_a_yes(night)
+    spent = t.counter(night)
+    r = held_up(night, ASKS[kind], killed_and_cleared_with_the_folders_time_put_back)
+    refused_as_stopped(night, r, spent, kind)
 
 
 def test_a_kill_there_at_the_second_look_refuses_the_arm_whatever_the_folders_time_says(night: World) -> None:
@@ -1020,7 +1052,6 @@ def _stop(action: str, body: dict[str, Any]) -> Callable[[World], Any]:
     return lambda w: w.control(action, body)
 
 
-ASKS = {"arm": arm_now, "yes": t.grant}
 ROWED = {"disarm": _stop("disarm", {"account_ref": REF}), "failed": _stop("kill", STOP), "revoke": t.revoke}
 
 

@@ -183,6 +183,8 @@ class Runtime:
     # The night's arming decisions, `<New York date>.json`, written by the host and mounted read-only: the api only
     # ever reads there. Absent or unreadable means no automatic arming.
     decisions_dir: Path = Path("/auto-arm/decisions")
+    # The owner's quiet hours as given (`quiet.QuietHours.parse` reads it; anything unusable means none). No default.
+    quiet_hours: str | None = None
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str]) -> Runtime:

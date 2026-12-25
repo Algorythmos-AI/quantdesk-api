@@ -61,6 +61,13 @@ class AccessConfig(_Strict):
     jwks_refresh_s: int = Field(default=3600, ge=60, le=86400)
     leeway_s: int = Field(default=30, ge=0, le=120)
 
+    @field_validator("owner_actor")
+    @classmethod
+    def _owner_actor(cls, v: str) -> str:
+        if v.startswith("auto."):  # the actors of what arms by itself: his own arming would read as one of those
+            raise ValueError("owner_actor: must not start with auto.")
+        return v
+
     @property
     def issuer(self) -> str:
         return f"https://{self.team_domain}"

@@ -44,6 +44,7 @@ from sqlalchemy.orm import Session
 
 from quantdesk_api import audit, contracts, standing_yes, totp
 from quantdesk_api.config import ACCOUNT_REF_FIELD, ENGINE_FIELD, SECRET_TOTP, ApiConfig
+from quantdesk_api.db import lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditRow, StepUpState
@@ -492,6 +493,10 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
     if not _consume_step_up(s, counter, now):
         s.rollback()
         raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, req.account_ref)
+    lock(s, "audit")  # then look again: the nightly request may have armed since the first look
+    if arm_state(state, s, req.account_ref, state.now())["armed"]:
+        s.rollback()  # the code is not spent
+        raise _refuse(s, now, owner, "arm_refused", ["ALREADY_ARMED"], 422, req.account_ref)
     try:
         row = audit.append(
             s,

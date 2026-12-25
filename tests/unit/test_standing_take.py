@@ -35,6 +35,12 @@ def withdrawn(w: World) -> list[dict[str, Any]]:
     return [payload(r) for r in rows(w, "auto_withdrawn")]
 
 
+def late(w: World, r: Any, code: str, *, noted: int = 0) -> None:
+    """The report is turned away with `code`: never a 200, and no `arm_taken` row beyond those noted before."""
+    assert r.status_code == 422 and r.json()["error"] == code, r.text
+    assert len(rows(w, "arm_taken")) == noted
+
+
 # ---- the report ----------------------------------------------------------------------------------------------------
 def test_a_take_report_is_one_chained_row_and_no_disarm(night: World) -> None:
     arming = arm_tonight(night)
@@ -65,12 +71,21 @@ def test_the_same_report_again_is_a_duplicate(night: World) -> None:
     assert len(rows(night, "arm_taken")) == 1
 
 
-def test_a_report_sent_again_with_a_new_time_is_kept_and_changes_nothing(night: World) -> None:
+def test_a_take_sent_again_before_the_deadline_is_kept_and_changes_nothing(night: World) -> None:
     arming = arm_tonight(night)
     assert take(night, arming, True).json()["status"] == "stored"
-    at_ny(night, 9, 59, 10)  # the order service never saw the first answer and sends again, after the deadline
+    night.clock.advance(5)  # the order service never saw the first answer and sends again, with its new time
     assert take(night, arming, True).json()["status"] == "stored"
     assert len(rows(night, "arm_taken")) == 2 and served(night)["armed"] is True and outcome(night) == "taken"
+
+
+def test_a_take_sent_again_after_the_deadline_is_refused_and_the_noted_take_stands(night: World) -> None:
+    """The api noted the take in time; what comes after 09:59 is answered as late whatever came before."""
+    arming = arm_tonight(night)
+    assert take(night, arming, True).status_code == 200
+    at_ny(night, 9, 59, 10)
+    late(night, take(night, arming, True), "NOT_TAKEN_BY_DEADLINE", noted=1)
+    assert served(night)["armed"] is True and outcome(night) == "taken" and withdrawn(night) == []
 
 
 @pytest.mark.parametrize(
@@ -161,7 +176,7 @@ def test_the_deadline_is_judged_by_the_apis_clock_not_the_reports(night: World) 
     arming = arm_tonight(night)
     at_ny(night, 9, 59, 0)
     early = dt.datetime(2026, 12, 1, 9, 58, 0, tzinfo=ET).isoformat()  # it says it took it a minute ago
-    assert take(night, arming, True, ts=early).status_code == 200
+    late(night, take(night, arming, True, ts=early), "NOT_TAKEN_BY_DEADLINE")
     assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
 
 
@@ -183,9 +198,8 @@ def test_a_report_never_touches_the_owners_arming_of_the_same_second(night: Worl
     mine = night.arm(account_ref=REF, env="paper")
     assert mine.status_code == 200, mine.text
     assert mine.json()["record"]["issued_at"] == arming["record"]["issued_at"]
-    assert take(night, arming, False, "AUTO_STALE").status_code == 200
-    (row,) = rows(night, "arm_taken")
-    assert payload(row)["arm_seq"] == arming["audit"]["seq"] != mine.json()["audit"]["seq"]
+    late(night, take(night, arming, True), "ARMING_WITHDRAWN")  # the automatic one is meant, and it is not served
+    late(night, take(night, arming, False, "AUTO_STALE"), "ARMING_WITHDRAWN")
     at_ny(night, 10, 30)
     st = served(night)
     assert st["armed"] is True and st["seq"] == mine.json()["audit"]["seq"] and st["record"]["actor"] == "owner"
@@ -234,12 +248,26 @@ def test_a_take_one_second_before_the_deadline_keeps_the_arming(night: World) ->
     assert served(night)["armed"] is True and withdrawn(night) == []
 
 
-def test_a_take_at_the_deadline_is_too_late(night: World) -> None:
+def test_a_take_one_second_before_the_deadline_is_noted(night: World) -> None:
+    arming = arm_tonight(night)
+    at_ny(night, 9, 58, 59)
+    r = take(night, arming, True)
+    assert r.status_code == 200 and r.json() == {"status": "stored", "audit_seq": rows(night, "arm_taken")[0].seq}
+    assert served(night)["armed"] is True and outcome(night) == "taken"
+
+
+def test_a_take_at_the_deadline_is_refused_and_leaves_no_row(night: World) -> None:
     arming = arm_tonight(night)
     at_ny(night, 9, 59, 0)
-    r = take(night, arming, True)
-    assert r.status_code == 200 and r.json()["status"] == "stored"  # kept as history, and it changes nothing
+    late(night, take(night, arming, True), "NOT_TAKEN_BY_DEADLINE")
     assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
+    assert [p["codes"] for p in withdrawn(night)] == [["NOT_TAKEN_BY_DEADLINE"]]
+
+
+def test_a_refusal_after_the_deadline_is_answered_as_late_too(night: World) -> None:
+    arming = arm_tonight(night)
+    at_ny(night, 9, 59, 0)
+    late(night, take(night, arming, False, "AUTO_STALE"), "NOT_TAKEN_BY_DEADLINE")
     assert [p["codes"] for p in withdrawn(night)] == [["NOT_TAKEN_BY_DEADLINE"]]
 
 
@@ -247,7 +275,7 @@ def test_a_late_take_never_brings_a_withdrawn_arming_back(night: World) -> None:
     arming = arm_tonight(night)
     at_ny(night, 9, 59, 30)
     assert served(night)["armed"] is False
-    assert take(night, arming, True).status_code == 200
+    late(night, take(night, arming, True), "NOT_TAKEN_BY_DEADLINE")
     at_ny(night, 10, 15)
     assert served(night) == {"account_ref": REF, "armed": False, "record": None, "seq": None}
     assert outcome(night) == "did_not_arm" and len(withdrawn(night)) == 1
@@ -266,14 +294,59 @@ def test_a_refused_take_withdraws_the_arming_at_once(night: World) -> None:
     assert rows(night, "disarm") == []
 
 
-def test_a_take_after_a_refused_take_does_not_arm(night: World) -> None:
+def test_a_take_after_a_refused_take_is_answered_withdrawn(night: World) -> None:
     arming = arm_tonight(night)
     assert take(night, arming, False, "KILL_IN_FORCE").status_code == 200
     night.clock.advance(5)
-    assert take(night, arming, True).status_code == 200
+    late(night, take(night, arming, True), "ARMING_WITHDRAWN", noted=1)
+    late(night, take(night, arming, False, "KILL_IN_FORCE"), "ARMING_WITHDRAWN", noted=1)
     assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
     at_ny(night, 10, 0)
     assert served(night)["armed"] is False and len(withdrawn(night)) == 1
+
+
+def _revoked(w: World) -> None:
+    assert t.revoke(w).status_code == 200
+
+
+def _owner_disarmed(w: World) -> None:
+    assert w.control("disarm", {"account_ref": REF}).status_code == 200
+
+
+def _killed(w: World) -> None:
+    assert w.control("kill", {"state": 1, "scope": "root"}).status_code == 200
+
+
+def _killed_on_the_host_and_cleared(w: World) -> None:
+    from quantdesk_core.kill import KillState
+
+    t.kf(w).set(KillState.NO_ENTRIES, "root", "host", "HOST", w.clock.t)
+    t.kf(w).clear("root", "host", "HOST", w.clock.t)
+    t.touch(w, w.clock.t)
+
+
+@pytest.mark.parametrize("stop", [_revoked, _owner_disarmed, _killed, _killed_on_the_host_and_cleared])
+def test_a_take_of_an_arming_whose_ground_is_gone_is_answered_withdrawn(night: World, stop: Any) -> None:
+    """A revoke, a disarm or a kill between the arming and the take: the api notes no take of it, so the arming is
+    never kept past 09:59."""
+    arming = arm_tonight(night)
+    night.clock.advance(30)
+    stop(night)
+    night.clock.advance(5)
+    late(night, take(night, arming, True), "ARMING_WITHDRAWN")
+    at_ny(night, 9, 59, 0)
+    assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
+    assert [p["arm_seq"] for p in withdrawn(night)] == [arming["audit"]["seq"]]
+
+
+@pytest.mark.parametrize("stop", [_revoked, _killed])
+def test_a_refusal_is_still_noted_after_a_revoke_or_a_kill(night: World, stop: Any) -> None:
+    """Told that the order service refused it, the api withdraws at once: that word is never turned away while the
+    arming is still served."""
+    arming = arm_tonight(night)
+    stop(night)
+    assert take(night, arming, False, "KILL_IN_FORCE").status_code == 200
+    assert served(night)["armed"] is False and [p["codes"] for p in withdrawn(night)] == [["TAKE_REFUSED"]]
 
 
 def test_a_refused_take_after_a_take_withdraws_the_arming(night: World) -> None:
@@ -292,8 +365,11 @@ def test_a_take_of_last_nights_arming_does_not_keep_tonights(night: World) -> No
     at(night, NIGHT + dt.timedelta(days=1))
     t.ready(night)
     second = arm_tonight(night)
-    assert take(night, first, True, ny_date="2026-12-01", codes=["AGAIN"]).status_code == 200  # yesterday's, re-sent
-    assert take(night, first, True).status_code == 422  # yesterday's id under today's date
+    late(
+        night, take(night, first, True, ny_date="2026-12-01"), "NOT_TAKEN_BY_DEADLINE", noted=1
+    )  # yesterday's, re-sent
+    r = take(night, first, True)  # yesterday's arming under today's date
+    assert r.status_code == 422 and r.json()["error"] == "NO_SUCH_ARMING"
     at_ny(night, 9, 59, 0)
     assert served(night)["armed"] is False and outcome(night) == "did_not_arm"
     assert [p["arm_seq"] for p in withdrawn(night)] == [second["audit"]["seq"]]
@@ -510,20 +586,21 @@ def test_reads_at_the_same_moment_write_one_withdrawal(night: World, round_: int
         assert audit.verify(s) == []
 
 
-def test_a_read_and_a_refused_take_at_the_same_moment_write_one_withdrawal(night: World) -> None:
+@pytest.mark.parametrize("second", [58 * 60 + 59, 59 * 60], ids=["before_the_deadline", "at_the_deadline"])
+def test_a_read_and_a_refused_take_at_the_same_moment_write_one_withdrawal(night: World, second: int) -> None:
     import threading
 
     arming = arm_tonight(night)
-    at_ny(night, 9, 59, 0)
-    gate, got = threading.Barrier(4), []
+    at_ny(night, 9, second // 60, second % 60)
+    gate, reads, reports = threading.Barrier(4), [], []
 
     def read(i: int) -> None:
         gate.wait()
-        got.append(night.get("/control/state", "auto-arm", ts=night.clock.ts + i).status_code)
+        reads.append(night.get("/control/state", "auto-arm", ts=night.clock.ts + i).status_code)
 
     def report() -> None:
         gate.wait()
-        got.append(take(night, arming, False, "AUTO_STALE").status_code)
+        reports.append(take(night, arming, False, "AUTO_STALE").status_code)
 
     threads = [threading.Thread(target=read, args=(i,)) for i in range(3)] + [threading.Thread(target=report)]
     for th in threads:
@@ -531,7 +608,7 @@ def test_a_read_and_a_refused_take_at_the_same_moment_write_one_withdrawal(night
     for th in threads:
         th.join()
     if night.engine.dialect.name == "postgresql":  # the unit double has one writer at a time and may turn one away
-        assert got == [200] * 4
+        assert reads == [200] * 3 and reports == [200 if second < 59 * 60 else 422]
     assert len(withdrawn(night)) == 1 and served(night)["armed"] is False
     with night.state.session_factory() as s:
         assert audit.verify(s) == []

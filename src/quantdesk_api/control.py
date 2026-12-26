@@ -275,7 +275,8 @@ class Look(NamedTuple):
 
 
 def first_look(state: AppState, s: Session) -> Look:
-    return Look(audit.head(s)[0], standing_yes.folder_time(state))
+    folder = standing_yes.folder_time(state)  # first: the database may let us wait, and a kill set meanwhile is seen
+    return Look(audit.head(s)[0], folder)
 
 
 def stopped_since(state: AppState, s: Session, ref: str, first: Look, *also: str) -> bool:
@@ -724,9 +725,9 @@ def _stop_row_or_unknown(s: Session, first: Look) -> bool:
 
 
 def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest, code: str | None) -> dict[str, Any]:
-    now = state.now()
     try:
         first = first_look(state, s)  # before anything else: what stops from here on is not his to clear unseen
+        now = state.now()  # after it, as for an arm: a clear that had to wait is held to its code's own time
         counter = _verify_step_up(state, s, owner, code, None, now)
         if req.engine is not None and req.engine not in state.config.engines:
             raise ApiError(422, "UNKNOWN_ENGINE")
@@ -780,7 +781,7 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
         code_ = e.codes[0] if isinstance(e, KillError) else "KILL_CLEAR_FAILED"
         log_event("control", outcome="kill_clear_failed", code=code_, level=logging.ERROR)  # the code was spent
         status = 409 if code_ == "KILL_NOT_LOWER" else (422 if "REASON" in code_ else 500)
-        raise ApiError(status, code_, code_, CODE_SPENT) from e
+        raise ApiError(status, code_, code_, CODE_SPENT, kill_there(state, req.engine)) from e
     entry = _record_kill(state, s, owner, "kill_clear", cleared, now)
     if lowered is not None:
         _record_kill(state, s, owner, "kill", lowered, now)

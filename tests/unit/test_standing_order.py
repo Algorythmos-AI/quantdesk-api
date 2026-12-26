@@ -1267,6 +1267,69 @@ def test_a_kill_between_the_spent_code_and_the_clear_stays(night: World, how: st
     assert clear(night, kind).status_code == 200  # the kill he has now seen
 
 
+def the_database_lets_it_wait(
+    w: World, mp: pytest.MonkeyPatch, seconds: float, *stops: Callable[[World], None]
+) -> None:
+    """The first question a request asks the database has its answer only `seconds` later; `stops` are answered
+    meanwhile. A stop needs no database for its file, and asks for the head itself: that one does not wait."""
+    real, waited = audit.head, [False]
+
+    def head(s: Session) -> Any:
+        if not waited[0]:
+            waited[0] = True
+            for stopped in stops:
+                stopped(w)
+            w.clock.advance(seconds)
+        return real(s)
+
+    mp.setattr(audit, "head", head)
+
+
+@both_clears
+@pytest.mark.parametrize("seconds", [1, 45, 600])
+def test_a_stop_set_while_a_clear_waits_for_the_database_stays(night: World, kind: str, seconds: float) -> None:
+    under_a_kill(night)
+    code = night.code()
+    with pytest.MonkeyPatch.context() as mp:
+        the_database_lets_it_wait(night, mp, seconds, older(3))
+        r = clear(night, kind, code)
+    assert r.status_code in (403, 422), r.text
+    assert json.loads(kill_files(night)["ROOT"])["state"] == 3 and rows(night, "kill_clear") == []
+
+
+@both_clears
+def test_a_clear_that_waited_past_its_codes_time_is_refused(night: World, kind: str) -> None:
+    """No stop meanwhile: the code is judged by the time at which the request could look, as an arm's and a yes's are."""
+    under_a_kill(night)
+    before, code = kill_files(night), night.code()
+    with pytest.MonkeyPatch.context() as mp:
+        the_database_lets_it_wait(night, mp, 600)
+        r = clear(night, kind, code)
+    assert r.status_code == 403 and codes(r) == ["STEP_UP_INVALID"] and kill_files(night) == before
+
+
+@both_clears
+def test_a_clear_that_waited_a_moment_with_no_stop_meanwhile_clears(night: World, kind: str) -> None:
+    under_a_kill(night)
+    code = night.code()
+    with pytest.MonkeyPatch.context() as mp:
+        the_database_lets_it_wait(night, mp, 1)
+        assert clear(night, kind, code).status_code == 200
+
+
+@pytest.mark.parametrize(("kind", "now"), [("clear", NONE_THERE), ("lower", "KILL_1_IN_FORCE")])
+def test_a_clear_that_failed_after_the_file_was_changed_says_what_is_in_force(
+    night: World, kind: str, now: str
+) -> None:
+    """The change is made and its last write to the disk fails: the answer is a failure, and the kill is gone."""
+    under_a_kill(night)
+    with pytest.MonkeyPatch.context() as mp:
+        not_synced(mp)
+        r = clear(night, kind)
+    assert r.status_code == 500 and codes(r)[1:] == [SPENT, now], r.text
+    assert (night.runtime.control_dir / "ROOT").exists() is (kind == "lower")
+
+
 def test_the_code_of_the_clear_that_was_refused_clears_when_he_asks_again(night: World) -> None:
     under_a_kill(night)
     held = Held(night, "clear", older(3), "_consume_step_up")
@@ -1345,7 +1408,7 @@ def test_a_file_that_is_no_longer_there_to_lower_says_that_the_code_is_spent(
     under_a_kill(night)
     monkeypatch.setattr(KillFiles, "lower", gone)
     r = clear(night, "lower")
-    assert r.status_code == 409 and codes(r) == ["KILL_NOT_LOWER", SPENT]
+    assert r.status_code == 409 and codes(r) == ["KILL_NOT_LOWER", SPENT, "KILL_2_IN_FORCE"]
 
 
 def at_the_mark(mp: pytest.MonkeyPatch, w: World, meanwhile: Callable[[], None]) -> None:
@@ -1438,7 +1501,7 @@ def test_a_clear_that_cannot_have_the_folders_lock_leaves_the_kill_and_says_so(
         no_lock(mp)
         r = clear(night, kind)
     assert r.status_code == 500 and r.json()["error"] == "KILL_CLEAR_FAILED", r.text
-    assert codes(r) == ["KILL_CLEAR_FAILED", SPENT]
+    assert codes(r) == ["KILL_CLEAR_FAILED", SPENT, "KILL_2_IN_FORCE"]
     assert kill_files(night) == before and rows(night, "kill_clear") == [] and len(rows(night, "step_up_used")) == 1
     assert "kill_clear_failed" in str([vars(r) for r in caplog.records])
     night.clock.advance(31)

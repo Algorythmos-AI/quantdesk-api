@@ -9,7 +9,9 @@ The owner alone:
 - opens and funds the brokerage account;
 - holds and enters keys (including the ingest keys, the TOTP secret and the Access configuration);
 - sets every dollar limit (the ceilings in `api.json`);
-- arms trading sessions.
+- arms trading sessions, and gives or withdraws the standing yes for the paper account. Under that yes, and only for the paper
+  account, the system may also arm by itself, once a night (README, "Automatic paper arming"). No other account is ever armed
+  by anyone but the owner.
 
 Agents never see a key, reach the host or the cloud project, arm trading, or place an order. No agent calls `/control/*`
 on a deployed api, creates a TOTP secret for a real deployment, or edits the owner's policy files there.
@@ -23,7 +25,8 @@ on a deployed api, creates a TOTP secret for a real deployment, or edits the own
    `ENV_MISMATCH` check and the console's label may). Test doubles live only under `tests/` (the SQLite engine of the unit layer is one); the `doubles` check
    fails the build on any shipped file or folder named `*fake*`, `*stub*`, `*shadow*`, `*sim*` or `tests`. The runtime
    builds a Postgres URL and nothing else.
-2. **Keys and arming are the owner's.** No code, script or test reads, writes, prints or hard-codes a credential. Secrets
+2. **Keys and arming are the owner's.** The one arming that is not the owner's own act is the nightly one under the owner's
+   standing yes, paper only. No code, script or test reads, writes, prints or hard-codes a credential. Secrets
    come only from `/run/secrets/qd_*` files. No dotenv. Test keys, TOTP secrets and JWT keys are generated per run.
 3. **Copy, never import, from `trading-lab-research`**, and only at `96b66c09` via `git show`. Every ported file starts with
    `# Ported from trading-lab-research@96b66c09 <path>; changes: <one line>`. Nothing RESTRICTED is copied: no

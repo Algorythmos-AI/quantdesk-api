@@ -36,6 +36,9 @@ marker at 60 s (0.3.0's rule), so a job would take a relayed page's marker insid
 passes its role. The shared `Alerts` keeps the channels it was built with: restart the api after rotating a pager
 secret (a pair that could not be built, or a missing Pushover pair, is retried without a restart: `alerts_for`).
 
+In the owner's quiet hours no page makes a sound, whatever its priority (`quiet.py`); its route, its latch, its spool,
+its loss and the answer above are the same.
+
 The whole send runs under the pager lock (`pager_lock`), shared with the flush thread and the jobs.
 """
 
@@ -56,7 +59,7 @@ from quantdesk_core.clock import ET
 from quantdesk_core.config import ConfigError
 from quantdesk_core.sanitise import scrub
 
-from quantdesk_api import page_lost, pager_lock
+from quantdesk_api import page_lost, pager_lock, quiet
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.state import AppState
@@ -93,8 +96,11 @@ def alerts_for(state: AppState) -> Alerts:
         if kept is not None and (kept.pushover_configured or not pushover.load(state.runtime.secrets_dir).configured):
             return kept
         try:
-            fresh = Alerts.from_secrets(
-                state.runtime.data_dir / "alerts", state.runtime.secrets_dir, proxy=state.runtime.proxy_url, owner=ROLE
+            run = state.runtime
+            fresh = quiet.on(
+                Alerts.from_secrets(run.data_dir / "alerts", run.secrets_dir, proxy=run.proxy_url, owner=ROLE),
+                run.quiet_hours,
+                state.now,
             )
         except ConfigError as e:
             raise ApiError(503, "PAGER_UNAVAILABLE") from e

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.algorythmos.com/quantdesk/auto_suspended.schema.json",
+  "title": "Whether the order service has suspended automatic arming (api-local)",
+  "description": "What the order service's own suspended marker says: present or not, and when present its reason and time. Sent at its start, at every change of the marker and every 60 s. A report only: the marker is the control. Closed object, codes only, no free text. Local to quantdesk-api until quantdesk-core adopts it.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "account_ref", "suspended", "reason_code", "since", "ts"],
+  "properties": {
+    "schema": { "const": "quantdesk/auto_suspended@1" },
+    "account_ref": { "type": "string", "pattern": "^(?!.*[0-9]{4})[a-z][a-z0-9-]{1,31}(?![\\s\\S])" },
+    "suspended": { "type": "boolean" },
+    "reason_code": {
+      "description": "The marker's reason; null when there is no marker, or when it gives none.",
+      "type": ["string", "null"],
+      "pattern": "^[A-Z0-9_]{1,64}(?![\\s\\S])"
+    },
+    "since": {
+      "description": "The marker's own time; null when there is no marker, or when it gives none.",
+      "anyOf": [{ "$ref": "#/$defs/ts" }, { "type": "null" }]
+    },
+    "ts": { "description": "The reporter's own clock when it read the marker.", "$ref": "#/$defs/ts" }
+  },
+  "if": { "required": ["suspended"], "properties": { "suspended": { "const": false } } },
+  "then": { "properties": { "reason_code": { "type": "null" }, "since": { "type": "null" } } },
+  "$defs": {
+    "ts": { "type": "string", "maxLength": 40, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})(?![\\s\\S])" }
+  }
+}

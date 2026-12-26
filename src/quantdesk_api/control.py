@@ -272,18 +272,19 @@ class Look(NamedTuple):
 
     seq: int
     folder: int | None
+    came: dt.datetime
 
 
 def first_look(state: AppState, s: Session) -> Look:
-    folder = standing_yes.folder_time(state)  # first: the database may let us wait, and a kill set meanwhile is seen
-    return Look(audit.head(s)[0], folder)
+    came, folder = state.now(), standing_yes.folder_time(state)  # both before the database, which may let us wait
+    return Look(audit.head(s)[0], folder, came)
 
 
 def stopped_since(state: AppState, s: Session, ref: str, first: Look, *also: str) -> bool:
     """He, or a service, stopped after `first`: a disarm, kill or kill clear has its row (or one of the actions in
     `also`), the kill folder is not as it was, or a kill is there. Asked under the audit chain's lock, so that what he
     sent before a stop and what was held up until after it never goes into force behind it."""
-    return standing_yes.stop_row_since(s, first.seq, ref, *also) or folder_moved(state, first) or any_kill(state)
+    return standing_yes.stop_row_since(s, first, ref, *also) or folder_moved(state, first) or any_kill(state)
 
 
 def folder_moved(state: AppState, first: Look) -> bool:
@@ -717,7 +718,7 @@ def _clear_overtaken(s: Session, owner: Owner, now: dt.datetime, *also: str) -> 
 def _stop_row_or_unknown(s: Session, first: Look) -> bool:
     """A stop has its row since `first`, or the database does not say."""
     try:
-        return standing_yes.stop_row_since(s, first.seq, None)
+        return standing_yes.stop_row_since(s, first, None)
     except SQLAlchemyError:
         return True
     finally:
@@ -743,7 +744,7 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
             raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, None)
         lock(s, "audit")
         # Any account's disarm and any engine's kill. Not `stopped_since`: here a kill is there, it is what he clears.
-        if standing_yes.stop_row_since(s, first.seq, None) or folder_moved(state, first):
+        if standing_yes.stop_row_since(s, first, None) or folder_moved(state, first):
             s.rollback()  # the code is not spent
             raise _clear_overtaken(s, owner, now)
         audit.append(

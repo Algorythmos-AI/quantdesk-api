@@ -83,7 +83,7 @@ automatic arming that the higher kill had not ended already, whichever engine it
 The clear looks at both once more right before the kill file is touched, for a stop that landed after the code was spent. The answer is the
 same, also when the database does not say or takes no row, and the kill stays, but **the code is spent**: `codes` then holds
 `STEP_UP_SPENT` too, as it does when the kill file could not be changed afterwards, and the next clear needs the next code. That last
-answer also names what is in force (`NO_KILL_IN_FORCE`, `KILL_1_IN_FORCE` to `KILL_3_IN_FORCE`, `KILL_UNREADABLE`): the file may have
+answer also names what is in force for what he tried to clear, the engine he named or the whole desk (`NO_KILL_IN_FORCE`, `KILL_1_IN_FORCE` to `KILL_3_IN_FORCE`, `KILL_UNREADABLE`): the file may have
 been changed before the failure. Look at what is in force now, and clear again only if that is still wanted. While the kill folder is gone or cannot be read nothing can be
 cleared; a new kill makes a folder that is gone.
 
@@ -300,7 +300,9 @@ running api does not know is refused whole, so add them to `scopes.json` only on
 - **A request held up before its first look.** An arm, a yes or a clear that is held up on its way to the api, or that waits there for a
   free thread or database connection, has not looked yet. A stop that is answered meanwhile is then an earlier one for it. The step-up
   code sets the limit: it is good for at most 60 s from when it first shows. A wait for the database's first answer is not such a
-  case for a kill: the kill folder is looked at before it.
+  case: the time and the kill folder are looked at before it, and a stop whose row is dated after that time counts as one since.
+- **A stop dated ahead.** When this host's clock is set back, a stop from before counts as one since for every arm, yes and clear
+  until the clock has passed its time: they are refused (`STOP_SINCE_REQUEST`). A disarm, a revoke and a kill are not.
 - **A Stop waits for the kill folder's lock.** While another process holds that lock (`qd-kill`, a clear), a `kill` has no answer and
   has set nothing, with no limit; the console stops waiting after 15 s and says "Not confirmed". A Disarm does not need the lock: press
   Disarm.

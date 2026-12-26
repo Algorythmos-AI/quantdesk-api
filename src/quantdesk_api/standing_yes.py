@@ -13,13 +13,17 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from quantdesk_api.models import AuditRow
 from quantdesk_api.state import AppState
+from quantdesk_api.timeutil import iso_utc
+
+if TYPE_CHECKING:
+    from quantdesk_api.control import Look
 
 KILLS: Final = ("kill", "kill_clear")  # either of these after an automatic arming ends it
 STOPS: Final = ("disarm", *KILLS)  # any of these after a standing yes ends it
@@ -64,10 +68,12 @@ def kill_row_after(s: Session, arm: AuditRow) -> bool:
     return s.execute(q).first() is not None
 
 
-def stop_row_since(s: Session, seq: int, ref: str | None, *also: str) -> bool:
-    """A stop of `ref` or of the whole desk came after the row `seq`, or one of the actions in `also`. With no `ref`:
-    a stop of any account."""
-    q = select(AuditRow.seq).where(AuditRow.seq > seq, AuditRow.action.in_((*STOPS, *also)))
+def stop_row_since(s: Session, first: Look, ref: str | None, *also: str) -> bool:
+    """A stop of `ref` or of the whole desk, or one of the actions in `also`, came after `first`: its row follows the one
+    seen then, or is dated after the request came (the database may answer that look late, with the stop already in
+    it). With no `ref`: a stop of any account."""
+    since = (AuditRow.seq > first.seq) | (AuditRow.ts > iso_utc(first.came))
+    q = select(AuditRow.seq).where(since, AuditRow.action.in_((*STOPS, *also)))
     if ref is not None:
         q = q.where((AuditRow.account_ref == ref) | AuditRow.account_ref.is_(None))
     return s.execute(q.limit(1)).first() is not None

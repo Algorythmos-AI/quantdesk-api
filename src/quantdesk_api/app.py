@@ -4,8 +4,11 @@ Auth model, by route:
 
   machine key (HMAC)   POST /ingest/{doc}, POST /internal/alerts; and, when the key's scope
                        lists the read, every GET below
-  owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear} (a machine key on these is refused; arm and
-                       kill_clear also need the step-up code in `x-qd-step-up`); and every GET below
+  machine key only     POST /control/auto_arm (the key's `control` scope lists `auto_arm`; the owner's token is not
+                       accepted): the one request a night for the automatic paper arming, which carries no limit
+  owner (Access JWT)   POST /control/{arm,disarm,kill,kill_clear,standing_grant,standing_revoke} (a machine key on
+                       these is refused; arm, kill_clear and standing_grant also need the step-up code in
+                       `x-qd-step-up`; standing_revoke, like disarm, needs none); and every GET below
   nobody               GET /livez (the container health check; answers up or down and nothing else)
   machine key only     GET /metrics (scope `metrics`; the owner's token is not accepted)
 
@@ -32,7 +35,7 @@ from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from quantdesk_api import alerts_relay, audit, control, desk, health, ingest, metrics, migrate, reads, sse
+from quantdesk_api import alerts_relay, audit, control, desk, health, ingest, metrics, migrate, reads, sse, standing
 from quantdesk_api.alerts_flush import AlertsFlush
 from quantdesk_api.desk_watch import DeskWatch
 from quantdesk_api.errors import ApiError, unauthorized
@@ -192,6 +195,46 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
 
         return reply(200, await run_in_threadpool(act))
 
+    @app.post("/control/standing_grant")
+    async def control_standing_grant(request: Request) -> JSONResponse:
+        owner, req = await _owned(request, standing.GrantRequest)
+        code = request.headers.get("x-qd-step-up")
+
+        def act() -> dict[str, Any]:
+            with state.session_factory() as s:
+                return standing.grant(state, s, owner, req, code)
+
+        return reply(200, await run_in_threadpool(act))
+
+    @app.post("/control/standing_revoke")
+    async def control_standing_revoke(request: Request) -> JSONResponse:
+        owner, req = await _owned(request, standing.RevokeRequest)
+
+        def act() -> dict[str, Any]:
+            with state.session_factory() as s:
+                return standing.revoke(state, s, owner, req)  # no code: off is easier than on
+
+        return reply(200, await run_in_threadpool(act))
+
+    @app.post("/control/auto_arm")
+    async def control_auto_arm(request: Request) -> JSONResponse:
+        """The nightly request for the automatic paper arming: a machine key with `auto_arm` in its `control` scope
+        and nothing else. The owner's token is not an entry here, and the body carries no limit."""
+        body = await read_body(request, SMALL_BODY)
+        if not has_machine_headers(request):
+            raise unauthorized()
+        key = await run_in_threadpool(machine_auth, state, request, body)
+        if "auto_arm" not in key.scope.control:
+            log_event("auth", outcome="refused", code="KEY_SCOPE", reason="auto_arm_not_in_scope", key_id=key.key_id)
+            raise ApiError(403, "KEY_SCOPE")
+        req = parse(standing.AutoArmRequest, body)
+
+        def act() -> dict[str, Any]:
+            with state.session_factory() as s:
+                return standing.auto_arm(state, s, key.key_id, req)
+
+        return reply(200, await run_in_threadpool(act))
+
     @app.post("/control/disarm")
     async def control_disarm(request: Request) -> JSONResponse:
         owner, req = await _owned(request, control.DisarmRequest)
@@ -218,7 +261,7 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
 
         def act() -> dict[str, Any]:
             with state.session_factory() as s:
-                return control.kill(state, s, owner, req)
+                return standing.kill(state, s, owner, req)  # disarms when the kill file cannot be written
 
         return reply(200, await run_in_threadpool(act))
 
@@ -250,7 +293,7 @@ def create_app(state: AppState, watch: DeskWatch | None = None, flush: AlertsFlu
 
     @app.get("/control/state")
     def get_control_state(request: Request) -> JSONResponse:
-        return _read(request, "control", lambda s: control.control_state(state, s))
+        return _read(request, "control", lambda s: standing.state_of(state, s))
 
     @app.get("/snapshot/{engine}")
     def get_snapshot(engine: str, request: Request) -> JSONResponse:

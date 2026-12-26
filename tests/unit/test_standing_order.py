@@ -1330,6 +1330,91 @@ def test_a_clear_that_failed_after_the_file_was_changed_says_what_is_in_force(
     assert (night.runtime.control_dir / "ROOT").exists() is (kind == "lower")
 
 
+def a_moment_later(stopped: Callable[[World], None]) -> Callable[[World], None]:
+    def go(w: World) -> None:
+        w.clock.advance(0.001)
+        stopped(w)
+
+    return go
+
+
+def and_an_older_request_has_its_row_last(stopped: Callable[[World], None]) -> Callable[[World], None]:
+    """The newest row of the chain is dated before the stop: its request began earlier and was slow."""
+
+    def go(w: World) -> None:
+        began = w.state.now()
+        stopped(w)
+        with w.state.session_factory() as s:
+            audit.append(s, now=began, actor="x", action="grant_refused", payload={"codes": []}, account_ref=REF)
+            s.commit()
+
+    return go
+
+
+WAITED_FOR = [
+    *(pytest.param("arm", x, id=f"arm-{x.__name__}") for x in (owner_disarmed, service_disarmed, failed_kill)),
+    *(pytest.param("yes", x, id=f"yes-{x.__name__}") for x in (owner_disarmed, service_disarmed, failed_kill, revoked)),
+]
+
+
+@pytest.mark.parametrize("seconds", [0, 1, 20])
+@pytest.mark.parametrize(("kind", "stopped"), WAITED_FOR)
+def test_a_stop_answered_while_an_arm_or_a_yes_waits_for_the_database_holds(
+    night: World, kind: str, stopped: Callable[[World], None], seconds: float
+) -> None:
+    """He pressed Arm (or gave the yes), saw nothing happen, and pressed Disarm: off is his last word."""
+    without_a_yes(night)
+    spent = t.counter(night)
+    with pytest.MonkeyPatch.context() as mp:
+        the_database_lets_it_wait(night, mp, seconds, a_moment_later(stopped))
+        r = ASKS[kind](night)
+    refused_as_stopped(night, r, spent, kind)
+
+
+@pytest.mark.parametrize(("kind", "stopped"), WAITED_FOR)
+def test_a_stop_answered_during_that_wait_holds_also_when_an_older_row_comes_after_it(
+    night: World, kind: str, stopped: Callable[[World], None]
+) -> None:
+    without_a_yes(night)
+    before = len(rows(night, "grant_refused"))
+    with pytest.MonkeyPatch.context() as mp:
+        the_database_lets_it_wait(night, mp, 1, a_moment_later(and_an_older_request_has_its_row_last(stopped)))
+        r = ASKS[kind](night)
+    assert r.status_code == 422 and codes(r) == [SINCE], r.text
+    assert served(night)["armed"] is False and auto(night)["granted"] is False
+    assert len(rows(night, "grant_refused")) == before + (2 if kind == "yes" else 1)
+
+
+@pytest.mark.parametrize("kind", ["arm", "yes"])
+def test_an_arm_or_a_yes_that_waited_with_no_stop_meanwhile_goes_into_force(night: World, kind: str) -> None:
+    without_a_yes(night)
+    owner_disarmed(night)  # his disarm of before: not one since
+    night.clock.advance(0.001)
+    with pytest.MonkeyPatch.context() as mp:
+        the_database_lets_it_wait(night, mp, 1)
+        assert ASKS[kind](night).status_code == 200
+
+
+@both_clears
+def test_a_disarm_answered_while_a_clear_waits_for_the_database_keeps_the_kill(night: World, kind: str) -> None:
+    under_a_kill(night)
+    before, code = kill_files(night), night.code()
+    with pytest.MonkeyPatch.context() as mp:
+        the_database_lets_it_wait(night, mp, 1, a_moment_later(owner_disarmed))
+        r = clear(night, kind, code)
+    assert r.status_code == 422 and codes(r) == [SINCE] and kill_files(night) == before
+
+
+def test_a_clear_of_one_engine_that_failed_says_what_is_in_force_for_that_engine(night: World) -> None:
+    """Only that engine is stopped, not the desk: the answer is about the engine he named."""
+    older(2, **ENGINE)(night)
+    night.clock.advance(31)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(KillFiles, "clear", lambda *_a, **_k: (_ for _ in ()).throw(OSError(errno.EIO, "io")))
+        r = night.control("kill_clear", {"reason_code": "OWNER", **ENGINE}, code=night.code())
+    assert r.status_code == 500 and codes(r)[1:] == [SPENT, "KILL_2_IN_FORCE"], r.text
+
+
 def test_the_code_of_the_clear_that_was_refused_clears_when_he_asks_again(night: World) -> None:
     under_a_kill(night)
     held = Held(night, "clear", older(3), "_consume_step_up")

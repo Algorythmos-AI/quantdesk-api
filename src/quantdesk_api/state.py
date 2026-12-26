@@ -24,6 +24,26 @@ class PagerSlot:
 
 
 @dataclass(frozen=True)
+class SuspendedReport:
+    """The order service's last word on its suspended marker (`suspended.py`)."""
+
+    suspended: bool
+    reason_code: str | None
+    since: str | None  # the marker's own time, as it was sent
+    ts: dt.datetime  # the reporter's clock
+    received_at: dt.datetime  # this api's clock
+    sha256: str
+
+
+@dataclass
+class SuspendedSlot:
+    """The one report held, for the api's one account; None until the first. Written under `lock`."""
+
+    last: SuspendedReport | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+@dataclass(frozen=True)
 class AppState:
     runtime: Runtime
     config: ApiConfig
@@ -37,6 +57,7 @@ class AppState:
     files: FileCache = field(default_factory=FileCache)  # parsed keys, scopes and JWKS files, by file identity
     verdicts: dict[str, Any] = field(default_factory=dict)  # short-lived results of costly checks (health)
     pager: PagerSlot = field(default_factory=PagerSlot)  # the api's one `Alerts` (alerts_relay.alerts_for)
+    suspended: SuspendedSlot = field(default_factory=SuspendedSlot)  # the last `auto_suspended` report (suspended.py)
 
     def now(self) -> dt.datetime:
         t = self.clock()

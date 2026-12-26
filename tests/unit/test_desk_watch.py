@@ -822,9 +822,9 @@ def test_a_slow_statement_ends_in_db_unreadable(world: World, monkeypatch: pytes
     real = control.arm_state
     monkeypatch.setattr(desk_watch, "READ_TIMEOUT_MS", 100)
 
-    def slow(s: Any, ref: str, now: dt.datetime) -> dict[str, Any]:
+    def slow(state: Any, s: Any, ref: str, now: dt.datetime) -> dict[str, Any]:
         s.execute(text("SELECT pg_sleep(2)"))
-        out: dict[str, Any] = real(s, ref, now)
+        out: dict[str, Any] = real(state, s, ref, now)
         return out
 
     monkeypatch.setattr("quantdesk_api.control.arm_state", slow)

@@ -10,12 +10,15 @@ Effects:
              be written, so nothing is armed without a record. The record is the control contract's `arm`, with
              `issued_at` and `actor` set here, never taken from the request.
   * kill     a core kill file under the control directory (fsynced), then the audit row. A failed audit never undoes
-             a kill: it is logged, paged and spooled to a local chained file, and the response says so.
+             a kill: it is logged, paged and spooled to a local chained file, and the response says so. A kill file
+             that cannot be written is `KILL_WRITE_FAILED`, and what is armed is disarmed instead (`standing.kill`).
   * disarm   the audit row; execution sees it in the state.
   * kill_clear  the step-up code is consumed together with a `step_up_used` audit row, committed first; then core
              removes (or lowers) the kill file; then the `kill_clear` audit row. A request that would be refused
              anyway (unknown engine, a `lower_to` that is not lower, an unreadable file with `lower_to`) is refused
-             before the code is consumed. Without the database or a writable chain nothing is cleared.
+             before the code is consumed. Without the database or a writable chain nothing is cleared. A stop since the
+             request was first looked at refuses it, and the kill stays: looked for in the transaction that consumes the
+             code, and in the rows and the kill folder once more right before core touches it.
 
 Arming is refused when the request's `env` (what the owner's dialog showed) is not the policy file's (`ENV_MISMATCH`,
 D-032), above the ceilings in the policy file, for a dollar limit or listed budget of zero or below $1, or
@@ -25,28 +28,33 @@ unexpired arming exists (disarm first), and for more than the shortest of the ce
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import logging
+import os
+from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, NamedTuple
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from quantdesk_core.clock import ET, to_utc_iso
-from quantdesk_core.config import ConfigError, read_secret
+from quantdesk_core.config import ConfigError, Environment, read_secret
 from quantdesk_core.kill import KillError, KillFiles, KillState
 from quantdesk_core.safety import ARM_LATEST_ET, ArmingError, ArmingRecord
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit, contracts, totp
-from quantdesk_api.config import ACCOUNT_REF_FIELD, ENGINE_FIELD, SECRET_TOTP
+from quantdesk_api import audit, contracts, standing_yes, totp
+from quantdesk_api.config import ACCOUNT_REF_FIELD, ENGINE_FIELD, SECRET_TOTP, ApiConfig
+from quantdesk_api.db import lock
 from quantdesk_api.errors import ApiError
 from quantdesk_api.logs import log_event
 from quantdesk_api.models import AuditRow, StepUpState
 from quantdesk_api.security import Owner
 from quantdesk_api.state import AppState
+from quantdesk_api.suspended import AHEAD
 from quantdesk_api.timeutil import iso_utc
 
 ROOT_PROBE: Final = "api_control"  # a name that is never an engine: reads the root kill file alone
@@ -54,7 +62,16 @@ LOCKOUT_FAILS: Final = 5
 LOCKOUT_WINDOW: Final = dt.timedelta(minutes=10)
 FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
+STOPPED_SINCE: Final = "STOP_SINCE_REQUEST"  # an arm, a standing yes or a kill clear that a stop overtook
+CODE_SPENT: Final = "STEP_UP_SPENT"  # second to why a clear failed or was refused once its code was used
+KILL_NOT_WRITTEN: Final = (
+    "KILL_WRITE_FAILED"  # core says so also when the file is in place and only the last sync failed
+)
 MIN_LIMIT_USD: Final = Decimal(1)  # the smallest option contract: a 0.01 premium x 100
+AUTO_ACTOR: Final = "auto.standing"  # the actor of an automatic arming; never the owner's label
+AUTO_LOOKBACK: Final = 8  # a take report may name one of the newest automatic armings, no older one
+AUTO_TAKE_BY_ET: Final = dt.time(9, 59)  # New York: an automatic arming nobody reported as taken by then is withdrawn
+UNCONFIRMED: Final = "AUTO_UNCONFIRMED"  # the order service took it and was never confirmed: nothing was armed
 
 
 class _Req(BaseModel):
@@ -66,7 +83,9 @@ class BudgetIn(_Req):
     usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
 
 
-class ArmRequest(_Req):
+class LimitsIn(_Req):
+    """The account, the environment the dialog showed and the limits: what an arming and a standing yes both carry."""
+
     account_ref: str = Field(pattern=ACCOUNT_REF_FIELD)
     env: Literal["live", "paper"]  # what the owner's dialog showed (D-032); it must be the api's own `env`
     budgets: list[BudgetIn] = Field(min_length=1, max_length=16)
@@ -75,6 +94,9 @@ class ArmRequest(_Req):
     per_week_max_loss_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
     max_positions: int = Field(ge=0, le=100)
     max_gross_usd: float = Field(ge=0, le=100_000_000, allow_inf_nan=False)
+
+
+class ArmRequest(LimitsIn):
     expires_at: AwareDatetime
 
 
@@ -120,9 +142,191 @@ def _record_of(row: AuditRow) -> dict[str, Any]:
     return rec if isinstance(rec, dict) else {}
 
 
-def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
-    """`{"account_ref", "armed", "record"}`: armed only when the newest arm/disarm row for the account is an arm whose
-    window has not ended."""
+@dataclass(frozen=True)
+class Take:
+    """What became of one automatic arming. It is served as armed only until the order service's word on it: a "taken"
+    report before 09:59 New York keeps it, silence withdraws it at 09:59, and a refusal withdraws it at once, before
+    09:59 or after, and after a noted take too. A withdrawal is final: no later report brings the arming back."""
+
+    arm_seq: int
+    ny_date: str | None
+    taken: bool  # a take was noted; still so when the order service let it go later, unless it was never confirmed
+    withdrawn: bool
+    recorded: bool  # an `auto_withdrawn` row names this arming
+    reason: str | None
+    at: dt.datetime | None  # when the withdrawal took effect
+    deadline: dt.datetime | None = None  # 09:59 New York of the arming's day; None when the day cannot be read
+
+
+def auto_of(row: AuditRow | None) -> dict[str, Any] | None:
+    """The `auto` block of an automatic arming's row; None for any other row, the owner's arming included. A row that
+    says it is automatic and carries no such block gives an empty one, which no night matches."""
+    if row is None or row.action != "arm":
+        return None
+    try:
+        payload = json.loads(row.payload)
+        auto, actor = payload.get("auto"), payload["record"].get("actor")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return {} if row.actor == AUTO_ACTOR else None
+    if isinstance(auto, dict):
+        return auto
+    return {} if AUTO_ACTOR in (row.actor, actor) or auto is not None else None
+
+
+def automatic_arming(s: Session, ref: str, ny_date: str, issued_at: str) -> AuditRow | None:
+    """The automatic arming of `ref` on `ny_date` whose record was issued at `issued_at`: the name the order service
+    has for it. Looked up among automatic armings only, where one attempt a night makes it unique; the owner's own
+    arming is never found, whatever its time."""
+    try:
+        issued = dt.datetime.fromisoformat(issued_at)
+        if issued.utcoffset() is None:
+            return None
+    except ValueError:
+        return None
+    rows = s.execute(
+        select(AuditRow)
+        .where(AuditRow.account_ref == ref, AuditRow.action == "arm", AuditRow.actor == AUTO_ACTOR)
+        .order_by(AuditRow.seq.desc())
+        .limit(AUTO_LOOKBACK)
+    ).scalars()
+    for row in rows:
+        try:
+            if (auto_of(row) or {}).get("ny_date") != ny_date:
+                continue
+            if dt.datetime.fromisoformat(str(json.loads(row.payload)["record"]["issued_at"])) == issued:
+                return row
+        except (ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def auto_take(s: Session, row: AuditRow, now: dt.datetime) -> Take | None:
+    """The take of the automatic arming in `row`, read from the chain and the clock alone; None when the arming is
+    not automatic. Whatever cannot be read counts against the arming."""
+    auto = auto_of(row)
+    if auto is None:
+        return None
+    try:
+        day = dt.date.fromisoformat(auto["ny_date"])
+    except (KeyError, TypeError, ValueError):
+        return Take(row.seq, None, False, True, False, "AUTO_UNREADABLE", None)
+    deadline = dt.datetime.combine(day, AUTO_TAKE_BY_ET, tzinfo=ET)
+    later = s.execute(
+        select(AuditRow)
+        .where(AuditRow.seq > row.seq, AuditRow.action.in_(("arm_taken", "auto_withdrawn")))
+        .order_by(AuditRow.seq)
+    ).scalars()
+    in_time, recorded, refused_at, let_go = False, False, None, False
+    for r in later:
+        try:
+            p = json.loads(r.payload)
+            if r.action == "auto_withdrawn":
+                recorded = recorded or p["arm_seq"] == row.seq
+                continue
+            rec = p["record"]
+            if p["arm_seq"] != row.seq:
+                continue
+            seen = dt.datetime.fromisoformat(r.ts)
+            if rec["taken"] is True and seen < deadline:
+                in_time = True
+            elif rec["taken"] is not True and refused_at is None:
+                let_go = UNCONFIRMED not in rec["codes"]
+                refused_at = seen
+        except (ValueError, KeyError, TypeError):
+            refused_at = refused_at or deadline  # a row about armings that cannot be read keeps none of them
+    late = now >= deadline and not in_time
+    reason = "TAKE_REFUSED" if refused_at is not None else "NOT_TAKEN_BY_DEADLINE" if late else None
+    withdrawn = recorded or reason is not None
+    at = refused_at if refused_at is not None else deadline if late else None
+    taken = in_time and (let_go or not withdrawn)
+    return Take(row.seq, day.isoformat(), taken, withdrawn, recorded, reason, at, deadline)
+
+
+def _no_arming(ref: str) -> dict[str, Any]:
+    return {"account_ref": ref, "armed": False, "record": None, "seq": None}
+
+
+def own_yes_stands(state: AppState, s: Session, row: AuditRow) -> bool:
+    """The automatic arming in `row` still has its ground: the very yes it was made under is the one that stands now,
+    and no kill is in force."""
+    g, codes = standing_yes.standing_grant(state, s, row.account_ref or "")
+    return g is not None and not codes and (auto_of(row) or {}).get("grant_seq") == g.seq and not any_kill(state)
+
+
+def _killed(state: AppState, s: Session, row: AuditRow) -> bool:
+    """A kill is in force, or was set or cleared since the automatic arming in `row`."""
+    return any_kill(state) or standing_yes.killed_since(state, s, row, (auto_of(row) or {}).get("grant_seq"))
+
+
+def _issued_by(row: AuditRow, now: dt.datetime) -> bool:
+    """The arming in `row` was issued by `now`, within what every service's clock is allowed. A clock put back past the
+    arming's day must not find it there; a time that cannot be read says nothing, and gives no arming."""
+    try:
+        return dt.datetime.fromisoformat(str(_record_of(row)["issued_at"])) <= now + AHEAD
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
+class Look(NamedTuple):
+    """Where the audit chain and the kill folder stood when a request of the owner's was first looked at."""
+
+    seq: int
+    folder: int | None
+    came: dt.datetime
+
+
+def first_look(state: AppState, s: Session) -> Look:
+    came, folder = state.now(), standing_yes.folder_time(state)  # both before the database, which may let us wait
+    return Look(audit.head(s)[0], folder, came)
+
+
+def stopped_since(state: AppState, s: Session, ref: str, first: Look, *also: str) -> bool:
+    """He, or a service, stopped after `first`: a disarm, kill or kill clear has its row (or one of the actions in
+    `also`), the kill folder is not as it was, or a kill is there. Asked under the audit chain's lock, so that what he
+    sent before a stop and what was held up until after it never goes into force behind it."""
+    return standing_yes.stop_row_since(s, first, ref, *also) or folder_moved(state, first) or any_kill(state)
+
+
+def folder_moved(state: AppState, first: Look) -> bool:
+    """The kill folder is not as it was at `first`, or that cannot be read."""
+    folder = standing_yes.folder_time(state)
+    return folder is None or folder != first.folder
+
+
+def in_force_by_the_rows(s: Session, ref: str, now: dt.datetime) -> bool:
+    """An arming, automatic or his own, that no row has ended yet, and for an automatic one no row about its yes or a
+    kill. Without a look at the kill folder, whose time a kill that failed may have changed just now."""
+    cur, auto, noted = arm_on_chain(s, ref, now)
+    if not cur["armed"] or auto is None:
+        return bool(cur["armed"])
+    if standing_yes.kill_row_after(s, auto):
+        return False
+    g = standing_yes.given(s, ref)
+    return noted or (g is not None and (auto_of(auto) or {}).get("grant_seq") == g.seq)
+
+
+def arm_state(state: AppState, s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
+    """`{"account_ref", "armed", "record", "seq"}` as every reader is served it: what the chain says (`arm_on_chain`),
+    except that an automatic arming is no arming at all on an api that does not run as the paper account's, whatever
+    the account's label, or on a clock that stands before the arming's own time. A kill ends it for good, its take noted
+    or not and also once the kill is cleared, and one whose take is not noted is none once its own yes no longer stands.
+    The owner's own arming is served beside a kill, as ever."""
+    cur, auto, noted = arm_on_chain(s, ref, now)
+    if auto is not None and not auto_env(state.config):
+        return _no_arming(ref)
+    if auto is not None and not _issued_by(auto, now):
+        return _no_arming(ref)
+    if cur["armed"] and auto is not None and _killed(state, s, auto):
+        return _no_arming(ref)
+    if cur["armed"] and auto is not None and not noted and not own_yes_stands(state, s, auto):
+        return _no_arming(ref)
+    return cur
+
+
+def arm_on_chain(s: Session, ref: str, now: dt.datetime) -> tuple[dict[str, Any], AuditRow | None, bool]:
+    """The arming by the chain and the clock alone, its row when it is an automatic one, and whether its take is noted.
+    Armed only when the newest arm/disarm row for the account is an arm whose window has not ended. An automatic
+    arming that was withdrawn (`auto_take`) is no arming at all."""
     row = s.execute(
         select(AuditRow)
         .where(AuditRow.account_ref == ref, AuditRow.action.in_(("arm", "disarm")))
@@ -130,7 +334,10 @@ def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
         .limit(1)
     ).scalar_one_or_none()
     if row is None:
-        return {"account_ref": ref, "armed": False, "record": None, "seq": None}
+        return _no_arming(ref), None, False
+    take = auto_take(s, row, now) if row.action == "arm" else None
+    if take is not None and take.withdrawn:
+        return _no_arming(ref), None, False
     rec = _record_of(row)
     armed = False
     if row.action == "arm":
@@ -138,7 +345,8 @@ def arm_state(s: Session, ref: str, now: dt.datetime) -> dict[str, Any]:
             armed = dt.datetime.fromisoformat(str(rec["expires_at"])) > now
         except (KeyError, ValueError):
             armed = False
-    return {"account_ref": ref, "armed": armed, "record": rec, "seq": row.seq}
+    cur = {"account_ref": ref, "armed": armed, "record": rec, "seq": row.seq}
+    return cur, row if take is not None else None, take is not None and take.taken
 
 
 def kill_state(state: AppState) -> dict[str, Any]:
@@ -162,12 +370,19 @@ def any_kill(state: AppState) -> bool:
     )
 
 
+def kill_folder_unreadable(state: AppState) -> bool:
+    """The kill folder's time, the folder or a file in it cannot be read."""
+    k = kill_state(state)
+    bad = k["root"]["unreadable"] or any(v["unreadable"] for v in k["engines"].values())
+    return bool(bad) or standing_yes.folder_time(state) is None
+
+
 def control_state(state: AppState, s: Session) -> dict[str, Any]:
     now = state.now()
     seq, head = audit.head(s)
     return {
         "as_of": iso_utc(now),
-        "arms": [arm_state(s, ref, now) for ref in state.config.account_refs],
+        "arms": [arm_state(state, s, ref, now) for ref in state.config.account_refs],
         "kill": kill_state(state),
         "audit_head": {"seq": seq, "hash": head},
         "close_deliveries": close_deliveries(s, now),
@@ -177,13 +392,16 @@ def control_state(state: AppState, s: Session) -> dict[str, Any]:
 # ---- arming --------------------------------------------------------------------------------------------------------
 
 
+REFUSED: Final = {"step_up_failed": "STEP_UP_REFUSED", "kill_clear_refused": "KILL_CLEAR_REFUSED"}
+
+
 def _refuse(
     s: Session, now: dt.datetime, owner: Owner, action: str, codes: list[str], status: int, ref: str | None
 ) -> ApiError:
     audit.append(s, now=now, actor=owner.actor, action=action, payload={"codes": codes}, account_ref=ref)
     s.commit()
     log_event("control", outcome="refused", action=action, codes=codes)
-    return ApiError(status, "STEP_UP_REFUSED" if action == "step_up_failed" else "ARM_REFUSED", *codes)
+    return ApiError(status, REFUSED.get(action, "ARM_REFUSED"), *codes)
 
 
 def _verify_step_up(
@@ -219,10 +437,24 @@ def _consume_step_up(s: Session, counter: int, now: dt.datetime) -> bool:
     return bool(won.rowcount == 1)  # type: ignore[attr-defined]
 
 
-def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | None) -> dict[str, Any]:
-    now = state.now()
-    counter = _verify_step_up(state, s, owner, code, req.account_ref, now)
-    cfg, ceil = state.config, state.config.ceilings
+# The one environment a standing yes and an automatic arming exist for. A literal, never read from a file or a request.
+# It and the one word `standing.GrantRequest.env` takes are the named exception to D-032's rule that no api code holds an
+# environment: both can only refuse what is not paper. `test_d032_env_isolation` fails on any other name or place.
+AUTO_ENV: Final = "paper"
+
+
+def auto_env(cfg: ApiConfig) -> bool:
+    """This api's own account is the one anything automatic may arm."""
+    return cfg.env is Environment.PAPER
+
+
+def says_auto_env(record: dict[str, Any]) -> bool:
+    return record.get("env") == AUTO_ENV
+
+
+def limit_codes(cfg: ApiConfig, req: LimitsIn) -> list[str]:
+    """What the policy file's account, environment, engines and ceilings refuse in `req`."""
+    ceil = cfg.ceilings
     codes: list[str] = []
     if req.account_ref not in cfg.account_refs:
         codes.append("UNKNOWN_ACCOUNT_REF")
@@ -265,6 +497,15 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
         codes.append("ARM_ZERO_LIMIT")
     if req.max_positions < 1:
         codes.append("ARM_ZERO_LIMIT")
+    return codes
+
+
+def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | None) -> dict[str, Any]:
+    first = first_look(state, s)  # before anything else: a stop from here on refuses this arm
+    now = state.now()
+    counter = _verify_step_up(state, s, owner, code, req.account_ref, now)
+    cfg, ceil = state.config, state.config.ceilings
+    codes = limit_codes(cfg, req)
     issued = now.replace(microsecond=0)
     if req.expires_at <= now:
         codes.append("EXPIRES_IN_PAST")
@@ -278,7 +519,7 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
             codes.append("ARM_AFTER_1630_ET")
     if any_kill(state):
         codes.append("KILL_IN_FORCE")
-    if req.account_ref in cfg.account_refs and arm_state(s, req.account_ref, now)["armed"]:
+    if req.account_ref in cfg.account_refs and arm_state(state, s, req.account_ref, now)["armed"]:
         codes.append("ALREADY_ARMED")
     rec: dict[str, Any] = {
         "schema": "quantdesk/control@1",
@@ -309,6 +550,15 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
     if not _consume_step_up(s, counter, now):
         s.rollback()
         raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, req.account_ref)
+    # Then look again under the lock: he may have stopped since the first look, or the nightly request may have armed.
+    lock(s, "audit")
+    if stopped_since(state, s, req.account_ref, first):
+        codes.append(STOPPED_SINCE)
+    if arm_state(state, s, req.account_ref, state.now())["armed"]:
+        codes.append("ALREADY_ARMED")
+    if codes:
+        s.rollback()  # the code is not spent
+        raise _refuse(s, now, owner, "arm_refused", sorted(codes), 422, req.account_ref)
     try:
         row = audit.append(
             s,
@@ -327,29 +577,31 @@ def arm(state: AppState, s: Session, owner: Owner, req: ArmRequest, code: str | 
     return {"record": rec, "audit": {"seq": row.seq, "hash": row.hash}}
 
 
-def disarm(state: AppState, s: Session, owner: Owner, req: DisarmRequest) -> dict[str, Any]:
-    now = state.now()
-    if req.account_ref not in state.config.account_refs:
-        raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
+def disarm_row(
+    s: Session, owner: Owner, ref: str, now: dt.datetime, cause: str | None = None
+) -> tuple[dict[str, Any], AuditRow]:
+    """The owner's disarm of `ref` as one row inside the caller's transaction. `cause` is kept beside the record when it
+    was not the disarm route he called."""
     rec: dict[str, Any] = {
         "schema": "quantdesk/control@1",
         "type": "disarm",
-        "account_ref": req.account_ref,
+        "account_ref": ref,
         "reason_code": "OWNER",
         "actor": owner.actor,
         "ts": to_utc_iso(now),
     }
     if contracts.errors("control", rec):  # pragma: no cover
         raise ApiError(500, "RECORD_INVALID")
+    payload = {"record": rec, "via": "access", **({"cause": cause} if cause is not None else {})}
+    return rec, audit.append(s, now=now, actor=owner.actor, action="disarm", payload=payload, account_ref=ref)
+
+
+def disarm(state: AppState, s: Session, owner: Owner, req: DisarmRequest) -> dict[str, Any]:
+    now = state.now()
+    if req.account_ref not in state.config.account_refs:
+        raise ApiError(422, "UNKNOWN_ACCOUNT_REF")
     try:
-        row = audit.append(
-            s,
-            now=now,
-            actor=owner.actor,
-            action="disarm",
-            payload={"record": rec, "via": "access"},
-            account_ref=req.account_ref,
-        )
+        rec, row = disarm_row(s, owner, req.account_ref, now)
         s.commit()
     except audit.AuditError as e:
         s.rollback()
@@ -367,15 +619,10 @@ def kill_files(state: AppState, engine: str) -> KillFiles:
 
 
 def _file_state(kf: KillFiles, scope: str) -> tuple[int | None, bool]:
-    """(state, unreadable) of the one file `scope` names, never the merge of root and engine."""
-    path = kf.root_path if scope == "root" else kf.engine_path
-    try:
-        if not path.exists() and not path.is_symlink():
-            return None, False
-        doc = json.loads(path.read_text(encoding="utf-8"))
-        return int(doc["state"]), False
-    except (OSError, ValueError, KeyError, TypeError):
-        return 1, True
+    """(state, unreadable) of the one file `scope` names, never the merge of root and engine. Core's own reading of it:
+    a record that breaks the contract, or sits in the wrong file, is unreadable there (state 1) whatever number it
+    carries."""
+    return kf._read_one(kf.root_path if scope == "root" else kf.engine_path)
 
 
 def _record_kill(
@@ -407,38 +654,87 @@ def _record_kill(
         return None
 
 
+def kill_there(state: AppState, engine: str | None) -> str:
+    """The kill files read again after a failed write, in one code: what is in force for the engine he named (the whole
+    desk's kill covers it), or for the whole desk when he named none; one engine's kill does not stop the desk. What
+    cannot be read counts as state 1 and is said to be unreadable; a higher state that was read is in force."""
+    try:
+        r = kill_files(state, engine or ROOT_PROBE).read()
+    except Exception:  # noqa: BLE001 — the kill has failed already: the answer must still go out
+        return "KILL_UNREADABLE"
+    if r.state is None:
+        return "NO_KILL_IN_FORCE"
+    if r.unreadable and r.state is KillState.NO_ENTRIES:
+        return "KILL_UNREADABLE"
+    return f"KILL_{int(r.state)}_IN_FORCE"
+
+
+def _more_in_force(kf: KillFiles, req: KillRequest) -> bool:
+    cur, unreadable = _file_state(kf, req.scope)
+    return cur is not None and not unreadable and cur > req.state
+
+
+def _set_kill(state: AppState, kf: KillFiles, owner: Owner, req: KillRequest, now: dt.datetime) -> dict[str, Any]:
+    """Core's `set`. A stop with less than what is in force writes nothing (`KILL_WOULD_LOWER`) and is still his last
+    word, so the kill folder's time tells a clear that is on its way (`folder_moved`). A folder that does not take the
+    time does not let a file go either. A clear that was past its last look by then may have taken the higher kill away:
+    so the file is looked at once more after the mark, and the stop is set when nothing higher is there now. Once, no
+    loop. No standing yes is lost by the mark: the higher kill, of whichever engine, ended every one, and none is given
+    beside it."""
+    wanted, args = KillState(req.state), (req.scope, owner.actor, req.reason_code, now)
+    if not _more_in_force(kf, req):
+        try:
+            return kf.set(wanted, *args)
+        except KillError as e:
+            if "KILL_WOULD_LOWER" not in e.codes:
+                raise
+    with contextlib.suppress(OSError):
+        os.utime(state.runtime.control_dir)
+    if _more_in_force(kf, req):
+        raise KillError("KILL_WOULD_LOWER")
+    return kf.set(wanted, *args)
+
+
 def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[str, Any]:
     now = state.now()
     if req.engine is not None and req.engine not in state.config.engines:
         raise ApiError(422, "UNKNOWN_ENGINE")
-    kf = kill_files(state, req.engine or ROOT_PROBE)
-    cur, unreadable = _file_state(kf, req.scope)
-    if cur is not None and not unreadable and cur > req.state:
-        raise ApiError(409, "KILL_WOULD_LOWER")  # clear it (with a reason) before setting a lower state
     try:
-        rec = kf.set(KillState(req.state), req.scope, owner.actor, req.reason_code, now)
-    except KillError as e:
-        if "KILL_WOULD_LOWER" in e.codes:
-            raise ApiError(409, "KILL_WOULD_LOWER") from e
+        rec = _set_kill(state, kill_files(state, req.engine or ROOT_PROBE), owner, req, now)
+    except (KillError, OSError) as e:  # core wraps every OSError but that of the folder's lock itself
+        if isinstance(e, KillError) and "KILL_WOULD_LOWER" in e.codes:
+            raise ApiError(409, "KILL_WOULD_LOWER") from e  # clear it (with a reason) before setting a lower state
         log_event("control", outcome="kill_not_written", level=logging.CRITICAL)
-        raise ApiError(500, "KILL_WRITE_FAILED") from e
+        raise ApiError(500, KILL_NOT_WRITTEN) from e
     entry = _record_kill(state, s, owner, "kill", rec, now)
     log_event("control", outcome="kill", state=req.state, scope=req.scope, audited=entry is not None)
     return {"record": rec, "audit": entry}
 
 
-def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest, code: str | None) -> dict[str, Any]:
-    now = state.now()
+def _clear_overtaken(s: Session, owner: Owner, now: dt.datetime, *also: str) -> ApiError:
+    return _refuse(s, now, owner, "kill_clear_refused", [STOPPED_SINCE, *also], 422, None)
+
+
+def _stop_row_or_unknown(s: Session, first: Look) -> bool:
+    """A stop has its row since `first`, or the database does not say."""
     try:
+        return standing_yes.stop_row_since(s, first, None)
+    except SQLAlchemyError:
+        return True
+    finally:
+        s.rollback()  # it only read: nothing stays open while core waits for the folder's lock
+
+
+def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest, code: str | None) -> dict[str, Any]:
+    try:
+        first = first_look(state, s)  # before anything else: what stops from here on is not his to clear unseen
+        now = state.now()  # after it, as for an arm: a clear that had to wait is held to its code's own time
         counter = _verify_step_up(state, s, owner, code, None, now)
         if req.engine is not None and req.engine not in state.config.engines:
             raise ApiError(422, "UNKNOWN_ENGINE")
         kf = kill_files(state, req.engine or ROOT_PROBE)
         if req.lower_to is not None:  # what core would refuse is refused here, before the code is spent
-            # Core's own reading of the file, so that this refuses exactly what `lower` would: a record that breaks
-            # the contract, or sits in the wrong file, is unreadable there (state 1) whatever number it carries.
-            target = kf.root_path if req.scope == "root" else kf.engine_path
-            cur, unreadable = kf._read_one(target)
+            cur, unreadable = _file_state(kf, req.scope)  # core's own reading: refuses exactly what `lower` would
             if cur is None or unreadable or cur <= req.lower_to:
                 raise ApiError(409, "KILL_NOT_LOWER")
         # The code is spent, and a chain row says so, in ONE transaction committed BEFORE the kill file is touched:
@@ -446,6 +742,11 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
         if not _consume_step_up(s, counter, now):
             s.rollback()
             raise _refuse(s, now, owner, "step_up_failed", ["STEP_UP_REUSED"], 403, None)
+        lock(s, "audit")
+        # Any account's disarm and any engine's kill. Not `stopped_since`: here a kill is there, it is what he clears.
+        if standing_yes.stop_row_since(s, first, None) or folder_moved(state, first):
+            s.rollback()  # the code is not spent
+            raise _clear_overtaken(s, owner, now)
         audit.append(
             s,
             now=now,
@@ -464,15 +765,24 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
         s.rollback()
         log_event("control", outcome="step_up_unavailable", action="kill_clear", level=logging.ERROR)
         raise ApiError(503, "STEP_UP_UNAVAILABLE") from e
+    # A stop that landed after the commit, also one that failed or was refused: the kill stays, the code is spent.
+    if _stop_row_or_unknown(s, first) or folder_moved(state, first):
+        try:
+            raise _clear_overtaken(s, owner, now, CODE_SPENT)
+        except (audit.AuditError, SQLAlchemyError) as e:  # said also when it takes no row
+            s.rollback()
+            log_event("control", outcome="kill_clear_not_recorded", level=logging.ERROR)
+            raise ApiError(422, "KILL_CLEAR_REFUSED", STOPPED_SINCE, CODE_SPENT) from e
     try:
         if req.lower_to is not None:  # core's `lower`: clear and the lower kill in one rename, both recorded
             cleared, lowered = kf.lower(KillState(req.lower_to), req.scope, owner.actor, req.reason_code, now)
         else:
             cleared, lowered = kf.clear(req.scope, owner.actor, req.reason_code, now), None
-    except KillError as e:
-        code_ = e.codes[0]
+    except (KillError, OSError) as e:  # core wraps every OSError but that of the folder's lock itself
+        code_ = e.codes[0] if isinstance(e, KillError) else "KILL_CLEAR_FAILED"
         log_event("control", outcome="kill_clear_failed", code=code_, level=logging.ERROR)  # the code was spent
-        raise ApiError(409 if code_ == "KILL_NOT_LOWER" else (422 if "REASON" in code_ else 500), code_) from e
+        status = 409 if code_ == "KILL_NOT_LOWER" else (422 if "REASON" in code_ else 500)
+        raise ApiError(status, code_, code_, CODE_SPENT, kill_there(state, req.engine)) from e
     entry = _record_kill(state, s, owner, "kill_clear", cleared, now)
     if lowered is not None:
         _record_kill(state, s, owner, "kill", lowered, now)

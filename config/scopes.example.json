@@ -6,13 +6,23 @@
         "order_events",
         "health",
         "disarm",
-        "alerts"
+        "alerts",
+        "arm_taken",
+        "auto_suspended"
       ],
       "read": [
         "control"
       ],
       "services": [
         "execution"
+      ]
+    },
+    "auto-arm": {
+      "control": [
+        "auto_arm"
+      ],
+      "read": [
+        "control"
       ]
     },
     "market-data-1": {

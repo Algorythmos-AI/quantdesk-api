@@ -1,8 +1,8 @@
 """Configuration: one policy file, one scopes file, secrets from `/run/secrets` files only.
 
 Nothing here reads a secret from the environment. The environment holds only non-secret locations (`QD_API_CONFIG`,
-`QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_PROXY_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`,
-`QD_DB_NAME`, `QD_DB_USER`). The database password is the secret file `qd_api_db_password`.
+`QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_API_ARM_DECISIONS`, `QD_PROXY_URL`, `QD_CONTROL_DIR`,
+`QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`, `QD_DB_USER`). The database password is the secret file `qd_api_db_password`.
 
 The policy file (`api.json`) is required and closed: a missing or malformed one stops the api from starting, because
 without it the owner's identity and the arming ceilings are unknown. Its ceilings have no defaults on purpose, and
@@ -14,7 +14,9 @@ arming whose dialog showed another one (`ENV_MISMATCH`).
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +34,7 @@ ACCOUNT_REF_FIELD: Final = (
 )
 SERVICE_RE: Final = re.compile(r"[a-z][a-z0-9-]{1,39}")
 ACTOR_RE: Final = re.compile(r"[a-z][a-z0-9_.-]{1,31}")
+CONFIG_MAX_BYTES: Final = 1_000_000
 SECRET_INGEST_KEYS: Final = "qd_ingest_keys"  # noqa: S105 — a file name, not a value
 SECRET_TOTP: Final = "qd_totp_secret"  # noqa: S105 — a file name, not a value
 SECRET_TELEGRAM_TOKEN: Final = "qd_telegram_bot_token"  # noqa: S105 — a file name, not a value
@@ -57,6 +60,13 @@ class AccessConfig(_Strict):
     jwks_url: str | None = Field(default=None, pattern=r"^https://[a-z0-9.-]+/[A-Za-z0-9/_.-]*$")
     jwks_refresh_s: int = Field(default=3600, ge=60, le=86400)
     leeway_s: int = Field(default=30, ge=0, le=120)
+
+    @field_validator("owner_actor")
+    @classmethod
+    def _owner_actor(cls, v: str) -> str:
+        if v.startswith("auto."):  # the actors of what arms by itself: his own arming would read as one of those
+            raise ValueError("owner_actor: must not start with auto.")
+        return v
 
     @property
     def issuer(self) -> str:
@@ -127,6 +137,25 @@ class StartupError(RuntimeError):
         self.code = code
 
 
+def read_regular(path: Path, limit: int, flags: int = 0) -> bytes | None:
+    """The bytes of an ordinary file of at most `limit` bytes; None for anything else. It is opened without waiting, so
+    a pipe or a device in its place never holds a thread."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            raw = fh.read(limit + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return raw if len(raw) <= limit else None
+
+
 def load_config(path: Path) -> ApiConfig:
     try:
         return ApiConfig.model_validate_json(path.read_text(encoding="utf-8"))
@@ -134,6 +163,16 @@ def load_config(path: Path) -> ApiConfig:
         raise StartupError("CONFIG_UNREADABLE") from e
     except ValidationError as e:
         raise StartupError("CONFIG_INVALID") from e
+
+
+def same_on_disk(path: Path, loaded: ApiConfig) -> bool:
+    """The policy file still says what this process loaded. Unreadable, invalid or different is no; its new values are
+    never taken without a restart."""
+    raw = read_regular(path, CONFIG_MAX_BYTES)
+    try:
+        return raw is not None and ApiConfig.model_validate_json(raw) == loaded
+    except ValueError:  # pydantic's ValidationError is one
+        return False
 
 
 @dataclass(frozen=True)
@@ -148,6 +187,11 @@ class Runtime:
     proxy_url: str | None = None  # QD_PROXY_URL: core's HTTP clients ignore HTTPS_PROXY and take this explicitly
     readiness_path: Path = Path("/data/config/readiness.json")  # owner-maintained; absent means 404 NO_READINESS
     calendar_url: str = "http://market-data:8081/calendar"  # market-data on qd-internal; plain http, no credential
+    # The night's arming decisions, `<New York date>.json`, written by the host and mounted read-only: the api only
+    # ever reads there. Absent or unreadable means no automatic arming.
+    decisions_dir: Path = Path("/auto-arm/decisions")
+    # The owner's quiet hours as given (`quiet.QuietHours.parse` reads it; anything unusable means none). No default.
+    quiet_hours: str | None = None
 
     @classmethod
     def from_environ(cls, environ: Mapping[str, str]) -> Runtime:
@@ -159,6 +203,8 @@ class Runtime:
             proxy_url=environ.get("QD_PROXY_URL") or None,
             readiness_path=Path(environ.get("QD_API_READINESS", "/data/config/readiness.json")),
             calendar_url=environ.get("QD_API_CALENDAR_URL", "http://market-data:8081/calendar"),
+            decisions_dir=Path(environ.get("QD_API_ARM_DECISIONS", "/auto-arm/decisions")),
+            quiet_hours=environ.get("QD_QUIET_HOURS"),
         )
 
 

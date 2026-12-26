@@ -14,13 +14,16 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 
 | Route | Caller | Notes |
 |---|---|---|
-| `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
+| `POST /ingest/{doc}` | machine key | `doc`: `radar`, `options`, `journal` (cloud routines), `snapshot`, `order_events`, `health`, `disarm` (execution and services), `arm_taken`, `auto_suspended` (execution, see "Automatic paper arming"), `research` (quantdesk-research). Size cap 3.5 MB, ±300 s HMAC window, replay guard, per-key scope, contract + denylist, future-dated refusal (#723), run_id/as_of ordering. |
 | `GET /api/focus`, `GET /api/edition/{date}` | machine key (`focus`, `edition`) or owner | The clone's reads. `/api/focus` returns `{session, items:[{symbol, rank, bias}], as_of}`, the shape production's `/api/focus` had. |
 | `POST /control/arm` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Records the full control `arm` record; refuses anything above the ceilings in `api.json`. |
-| `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. |
+| `POST /control/standing_grant` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | The owner's standing yes for the paper account: see "Automatic paper arming". No machine key reaches it. |
+| `POST /control/standing_revoke` | owner: Access JWT (no code, like `disarm`) | The revoke of the standing yes: accepted and audited whether or not one stands. No machine key reaches it. |
+| `POST /control/auto_arm` | machine key whose `control` scope lists `auto_arm`; the owner's token is not accepted | The one request a night for the automatic paper arming, when the owner has switched it on. The body carries no limit. |
+| `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. A kill whose file cannot be written is `500 KILL_WRITE_FAILED`; whatever is armed is then disarmed in the same request (see "Automatic paper arming"). |
 | `POST /control/kill_clear` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Removes a kill file (or lowers it with `lower_to`), then the audit row. Needs a reason code. |
 | `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
-| `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. |
+| `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. Also `auto` (see "Automatic paper arming"). A read records a withdrawal that is due as one audit row, and never waits for the audit lock to do so. |
 | `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. One database poll a second serves every connected client (none while nobody is connected); a `: keep-alive` comment after 15 s without an event. The caller's authorization is asked again every 30 s while the stream is open: the stream ends when a machine key is removed, its secret replaced or its scope no longer lists `sse`, or when the owner's token has expired; the client reconnects and is answered like any new request. A keep-alive is sent only while the poll is completing: the stream ends when a poll fails or none has completed for 10 s (each read has a 5 s statement timeout on Postgres), and at shutdown. A client resuming from far back is sent at most 100 rows of each kind per second. |
 | `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. `now` is the api's own clock when it answered (microseconds); each reporting service has `clock_skew_s`, receipt time minus the time the service stamped on its heartbeat (transit plus clock difference; negative when the sender's clock is ahead), and `clock_skew_warn`, true when the sender is ahead by over `clock_skew_warn_s` (0.5) or behind by over `clock_skew_warn_behind_s` (10), never on a `down` service; both keys are absent for a service that never reported; see "Clock skew". |
 | `GET /metrics` | machine key (`metrics`) only | In-process counters as JSON, see "Request ids and metrics". The owner's token is not accepted here. |
@@ -43,11 +46,12 @@ routes keep working.
 **The owner** is a Cloudflare Access JWT (`Cf-Access-Jwt-Assertion`, RS256, audience, issuer and expiry checked, `email` equal to
 the owner's address in `api.json`; a service token has no email and never passes) against a JWKS file the host keeps fresh. An
 owner-write route refuses any request that carries a machine-key header, before anything else. The audit records the label
-`owner_actor` from the policy file, never the address.
+`owner_actor` from the policy file, never the address; a label that starts with `auto.` is refused at the start.
 
 **Arming** also needs `x-qd-step-up`: a 6-digit TOTP code from the secret `qd_totp_secret`, good once (and never an older
 step after a newer one), five failures in ten minutes lock it. The code and the arm record are written in one transaction, and
-arming is refused when the audit row cannot be written. `issued_at` and `actor` are set by the server. Kill and disarm are the
+arming is refused when the audit row cannot be written. `issued_at` and `actor` are set by the server. An arm
+that a stop overtook is refused with `STOP_SINCE_REQUEST` (see "Automatic paper arming"). Kill and disarm are the
 emergency exits and need the Access identity only; a kill takes effect even if the audit chain is down (it is then spooled to
 `/data/control-fallback.jsonl` and logged).
 
@@ -65,8 +69,28 @@ clear) needs the next 30-second code. The step-up answers are the same as for ar
 row in the audit chain, before the kill file is touched; if that row (or a refusal's row) cannot be written the answer is 503
 `AUDIT_UNAVAILABLE` and nothing is cleared. A request refused for its content before that point (unknown engine; a `lower_to`
 that is not lower, or on a kill file that cannot be read or is not a valid record for its place) does not spend the code; a failure while changing the file afterwards
-(409 or 500 from the kill folder) does. The step-up state and the chain live in the database, so a kill cannot be cleared while
+(409 or 500 from the kill folder; `KILL_CLEAR_FAILED` when its lock cannot be had, and the kill stays) does. The step-up state and the chain live in the database, so a kill cannot be cleared while
 the database is down; setting one always can.
+
+**A stop overtakes a clear too.** `kill_clear`, with or without `lower_to`, looks at the audit chain and the kill folder first of
+all, and again once it holds the audit chain's lock. When a `kill`, a `kill_clear` or a `disarm` came in between, of whatever engine or
+account, or when the kill folder has changed or cannot be read, the answer is 422 `KILL_CLEAR_REFUSED` with `STOP_SINCE_REQUEST`, the
+kill stays, the refusal is an audit row (`kill_clear_refused`) and the code is not spent. A `kill` that is refused with
+`KILL_WOULD_LOWER`, because more is in force already, is a stop as well: it leaves its mark on the kill folder's time. After the mark it
+looks at the kill file once more, and is set after all when nothing higher is there by then. The mark ends no standing yes and no
+automatic arming that the higher kill had not ended already, whichever engine it is for.
+
+The clear looks at both once more right before the kill file is touched, for a stop that landed after the code was spent. The answer is the
+same, also when the database does not say or takes no row, and the kill stays, but **the code is spent**: `codes` then holds
+`STEP_UP_SPENT` too, as it does when the kill file could not be changed afterwards, and the next clear needs the next code. That last
+answer also names what is in force for what he tried to clear, the engine he named or the whole desk (`NO_KILL_IN_FORCE`, `KILL_1_IN_FORCE` to `KILL_3_IN_FORCE`, `KILL_UNREADABLE`): the file may have
+been changed before the failure. Look at what is in force now, and clear again only if that is still wanted. While the kill folder is gone or cannot be read nothing can be
+cleared; a new kill makes a folder that is gone.
+
+**Limit: a stop in the last moment.** A kill that lands between that last look and core taking the folder's lock is not seen and is
+cleared, or lowered, with the older one. A `kill` that fails or is refused in that moment, or whose row is not written yet, is not seen
+either. Nor is, at any moment, a lower kill that core refuses on the host itself: only the api leaves
+the mark. When a stop and a clear were on their way at the same time, look at the state afterwards.
 
 ## Reading `close_delivery` requests (for execution)
 
@@ -110,6 +134,197 @@ back; anything else is replaced by a new 32-hex id. Every log line written while
 
 Adding the read to a key: `metrics` is a read name this version introduces. A scopes file that names a read the running api
 does not know is refused whole, so add `metrics` to `scopes.json` only once this version is the one running.
+
+## Automatic paper arming
+
+**Built, not switched on.** This section describes what the code does when the owner has switched it on. Nothing here runs
+until he has: it needs the scope names below in his `scopes.json`, the requesting key, the decisions folder on the host, and
+his standing yes. Until then every arming is the owner's own `POST /control/arm`, as before.
+
+For the paper account only. `paper` is a literal on this path: an api whose own account is another refuses the standing yes and
+the nightly request with `AUTO_NOT_PAPER`, and the record that is written says `paper` whatever any file or request says. The
+steps that only end or report something are not refused there: a revoke is accepted and `auto_suspended` is held. An automatic
+arming made while the api ran as the paper account's is not served, and no take of it is noted (`ARMING_WITHDRAWN`), by an api
+started again as another, also when the account has the same label.
+
+1. **The standing yes.** `POST /control/standing_grant` (owner, Access and a fresh TOTP code) takes the same limits as an arm
+   (`account_ref`, `env: "paper"`, budgets, the three loss limits, `max_positions`, `max_gross_usd`) and no end time. It is
+   checked like an arm (ceilings, no kill in force; `ARM_TOO_LONG` when `max_arm_hours` is shorter than 09:48 to 16:00 New York,
+   the longest a night can need) and stored as one audit row `standing_grant` with the limits and their
+   `figures_sha256` (sha256 of the six figures in core's canonical JSON). It arms nothing. A new one while one stands is accepted
+   and is the one that counts. `POST /control/standing_revoke` `{account_ref}` (the signed-in owner, no code: off is easier than on; with no `account_ref`
+   it ends every standing yes there is, one audit row each, and a wrong one is `422`) ends it, is accepted
+   and audited also when nothing is granted, and answers `was_granted`. It also stops
+   counting at the first `disarm` (the owner's or a service's), `kill` or `kill_clear` after it, and at any change of the kill
+   folder after it: the row keeps the folder's time of last change beside the record (`control_mtime_ns`), and a yes stands only
+   while the folder's time is exactly that one and not later than the yes. A row without it does not stand.
+   **A kill that cannot be written** (`500 KILL_WRITE_FAILED`: the disk is full, say) stops the desk all the same. In the same
+   request the api writes the owner's own disarm, one `disarm` row with `cause` beside the record, for its account, armed or not,
+   and for any other that still has a standing yes. It ends the yes and an arming in force, automatic or his own, its take noted
+   or not, and an arm or a yes still on its way is refused behind it (see "A stop overtakes"). The answer stays the failure,
+   whatever the kill's scope, and `codes` goes on with what is true after it, read again and not concluded:
+   - the kill in force for what he tried to stop, the whole desk or the engine he named: `KILL_1_IN_FORCE`, `KILL_2_IN_FORCE`,
+     `KILL_3_IN_FORCE`, `NO_KILL_IN_FORCE` or `KILL_UNREADABLE` (counts as state 1). An older, lower kill may still be there; and
+     when only the last sync of the folder failed, the new one is in place, though it may not outlive a power cut. A kill of one
+     engine is not one of the desk: it is not named when he tried to stop the desk;
+   - `STANDING_YES_ENDED` or `STANDING_YES_NOT_ENDED`, and `ARMING_ENDED` or `ARMING_NOT_ENDED`, each left out only when it is
+     known that there was none. `NOT_ENDED` also means that it could not be read. `errors` then says that Disarm ends it, once
+     accepted. When no row could be written, a change of the kill folder may have ended what is automatic; his own arming goes on
+     until a disarm. A folder that cannot be read ends nothing, it only hides what is automatic until it can be read again: with no
+     row that is `NOT_ENDED` too.
+
+   **A stop overtakes.** An arm or a standing yes that he sent before a stop and that was held up does not go into force after it.
+   `arm` and `standing_grant` look at the audit chain and the kill folder first of all, and again once they hold the audit
+   chain's lock. When a `disarm` of the account, a `kill` or a `kill_clear` came in between (for a yes also a `standing_revoke`),
+   when the kill folder has changed or cannot be read, or when a kill is there, the answer is `422` with `STOP_SINCE_REQUEST`, the
+   refusal is an audit row, and the step-up code is not spent. Ask again only if it is still wanted.
+2. **The one request a night.** `POST /control/auto_arm` `{account_ref, ny_date, figures_sha256}` from a machine key whose scope
+   is `{"control": ["auto_arm"], "read": ["control"]}` and nothing else. Outside 09:48 to 09:55 New York, for another day or
+   account, it is refused (`AUTO_WINDOW`, `UNKNOWN_ACCOUNT_REF`; audit row `auto_refused`) and the night stays open. Inside, the
+   api reads for itself:
+   - tonight's decision, `<New York date>.json` in the read-only folder `QD_API_ARM_DECISIONS` (default `/auto-arm/decisions`):
+     `NO_DECISION` (absent, a link, too large, not JSON, a repeated key, another schema), `DECISION_NOT_TODAY`, `DECISION_STALE`
+     (older than 15 minutes, or from the future), `DECISION_RED` (`green` not true, `red` not empty, `items` not exactly the twenty
+     names each exactly `true`, or no `session_kind` and `session_close` it can read: a close on another day, already past, or later than
+     16:00 New York is refused, never shortened), `DECISION_FIGURES_DIFFER`, `DECISION_ACCOUNT_DIFFERS` (its `account_ref` is
+     missing, not a string, or not the request's account; no other key about an account is judged);
+   - its own calendar for the day: `NO_SESSION_TODAY`, the calendar's own code when it cannot say, `DECISION_SESSION_DIFFERS`
+     when the close or the half-day flag is not the decision's;
+   - its own state, under the audit chain's lock: `KILL_IN_FORCE`, `ALREADY_ARMED`, `NO_GRANT`, `GRANT_STOPPED`,
+     `KILL_SINCE_GRANT`, `AUDIT_BROKEN`, `GRANT_INVALID`, `FIGURES_CHANGED`, the ceiling codes, `ARM_TOO_LONG`, and
+     `SETTINGS_CHANGED` when `api.json` cannot be read, is invalid or no longer says what this process loaded. New values count
+     only after a restart. The owner's own arm does not read the file again.
+
+   The clock is read again once the lock is held: a request that waited out of the window is `AUTO_WINDOW`, a decision that grew
+   too old meanwhile is `DECISION_STALE`, and `issued_at` is that later time.
+
+   One `auto_attempt` row carries every reason; with none, the `arm` row (actor `auto.standing`) is written in the same
+   transaction and the answer is `200` with the record. The arming ends at the session's close (13:00 New York on a half day),
+   which is never later than 16:00 New York. An attempt, refused or not, is the night's only one: a later request inside the
+   window is `409 ALREADY_ATTEMPTED`. Two more things shut a night, each with a second code beside that one: an attempt row that
+   cannot be read (`ATTEMPT_UNREADABLE`: it may be tonight's) and one for a later day (`ATTEMPT_AHEAD`: a clock that went on and
+   came back). **The way out of both is a new standing yes, given after that row**: rows older than the yes in force that cannot be
+   read or are dated ahead count no more. With no yes in force they count. A readable attempt for tonight always counts, whatever
+   yes came after it.
+3. **The take.** Execution reports on `POST /ingest/arm_taken` (scope word `arm_taken`; `src/quantdesk_api/schemas/arm_taken.schema.json`):
+   `{schema: "quantdesk/arm_taken@1", account_ref, ny_date, issued_at, taken, codes, ts}`, the arming named by its record's
+   `issued_at`. It is an audit row `arm_taken`, not a disarm, and stops no standing yes. Until 09:59 New York (the api's clock)
+   the arming is served as armed, but with no take noted only while the very yes it was made under stands and no kill is in
+   force: after a revoke, a disarm, a kill, a clear or a newer yes no arm record is served, no take is noted and a new yes does
+   not bring it back. On a clock that stands more than 60 s before its `issued_at` (a clock put back) it is not served and not
+   taken, noted take or not. A kill ends tonight's automatic arming for good, its take noted or not: from the kill on it is served as
+   not armed, also after the clear and under a new yes. The api sees a kill by its own `kill` or `kill_clear` row, by the kill
+   itself, and for one set and cleared on the host by the kill folder's time, which must still be the one kept at the yes. The
+   owner's own arming is served beside a kill, as ever. Once its take is noted, a revoke ends later nights only: a disarm ends this one. A `taken: true` report before 09:59 keeps it to
+   its end; one that carries any code is invalid. Silence withdraws it at 09:59.
+   A `taken: false` report withdraws it at once, at any time up to the session's close and after a noted take too. No later
+   report brings it back: `/control/state` then serves no arm record, the
+   owner's own arm is not blocked and the standing yes stands. A withdrawal is one audit row `auto_withdrawn`
+   (`NOT_TAKEN_BY_DEADLINE` or `TAKE_REFUSED`), never a `disarm`. A read of the state writes it when it gets the audit lock without
+   waiting, else the next reader does; the answer does not depend on it. The owner's own arming needs no report.
+   A report the api notes is answered `200`. One it does not note is answered `422` and leaves no `arm_taken` row:
+   `NO_SUCH_ARMING`; `NOT_TAKEN_BY_DEADLINE` at or after 09:59 New York of the arming's day, for any `taken: true` and for a
+   `taken: false` about an arming that was withdrawn, ended or is no longer the one served;
+   `ARMING_WITHDRAWN` before that, when the arming was refused or withdrawn, is no longer the one served, or, for a take, a
+   kill is in force or the yes it was made under is not the one that stands now, or this api does not serve it (it runs as
+   another environment, or its clock stands before the arming's own time).
+4. **The state.** `GET /control/state` carries `auto`: `granted`, `granted_at`, `grant_figures_sha256` and `grant_figures`, the
+   six figures the yes was given for (null when no yes stands), `figures_match` and
+   `figures_checked_at`. `figures_match` compares them with what the server holds: `true` when the `figures_sha256` of the
+   newest night decision that can be read (tonight's or an earlier one, red or green, whatever account it names; only the ten
+   newest files up to today are tried) is the yes's own and `api.json` still allows the figures; `false` when that hash differs, `api.json` refuses them or is no longer what this process loaded, or they no
+   longer give the stored hash; null when
+   no yes stands, none of those ten can be read or a hash cannot be read. `figures_checked_at` is that decision's time, or null.
+   It is for the owner's page: the nightly request is held to tonight's decision as in 2. Also
+   `night: {ny_date, attempted, refused, armed, taken, judged}` (`judged` from 09:59 New York on) and `outcome`: `pending`,
+   `taken` or `did_not_arm`. A night that was taken and then let go by execution stays `taken` with `night.armed` false; when
+   the refusal carries `AUTO_UNCONFIRMED` it is `did_not_arm`, with `night.taken` false. After a kill it stays what it was, with
+   `night.armed` false. `attempt_code` is `ATTEMPT_UNREADABLE` or `ATTEMPT_AHEAD` while that is what shuts the night, else null.
+
+5. **The switch.** Execution reports what its own suspended marker says on `POST /ingest/auto_suspended` (scope word
+   `auto_suspended`; `src/quantdesk_api/schemas/auto_suspended.schema.json`) at its start, at every change and every 60 s:
+   `{schema: "quantdesk/auto_suspended@1", account_ref, suspended, reason_code, since, ts}`; `reason_code` and `since` are null
+   when `suspended` is false. It is a report: it stops nothing and is no audit row. `auto.switch` is
+   `{state, reason_code, since, reported_at, ended_by}`, where `state` is `off` (no standing yes in force), `on` (one in force and
+   the last report says not suspended), `suspended` (one in force and the last report says so, with its `reason_code` and `since`)
+   or `not_known` (one in force, and no report or the last one older than 180 s). `not_known` is never to be shown as on.
+   `ended_by` is `{action, reason, ts}` from the audit row of the first `disarm`, `kill` or `kill_clear` after the yes, while that is
+   what keeps the switch `off`; null when the owner withdrew, never gave one, or the kill was set or cleared on the host (no row).
+   A report older by its `ts` than the one held is `409 older`; one for another account is `422`. The last report is held
+   in the running api's memory: after a restart the state is `not_known` until the next report.
+
+The key field `control` with its word `auto_arm`, and the `ingest` words `arm_taken` and `auto_suspended`, are scope names this
+version introduces (the `read` word `control` is older). A scopes file that names a field or a word the
+running api does not know is refused whole, so add them to `scopes.json` only once this version is the one running.
+
+**What ends or refuses an ordinary night.** Each of these is quickly done without a thought of the night:
+
+| What was done | What it does | What to do |
+|---|---|---|
+| `api.json` edited, the api not restarted | the night's request is refused (`SETTINGS_CHANGED`) and the night is used up; the yes stands | restart the api after every edit, before the night |
+| any file or folder made, renamed or removed in the kill folder, also core's own `.lock`, which the first kill or clear makes | the yes ends for good, and tonight's automatic arming with it, taken or not, also when the file is gone again; a name core does not know is a kill while it is there | leave the folder alone; give a new yes afterwards |
+| a kill set, and cleared again, by the api or on the host | the yes ends for good, and tonight's automatic arming with it, taken or not | give a new yes after the clear |
+| a new yes after tonight's arming and before its take is noted | tonight's arming is gone and the night is used up; the new yes counts from the next night | give it before 09:48 New York, or after the take |
+| the budgets of the figures written in another order | the hash is another one (`figures_sha256` covers the order of the list), so the night's request is refused (`FIGURES_CHANGED`) | keep one order on the page and on the host; after a change give a new yes |
+| a database put back to an earlier time | a yes that was ended after that time stands again, for the row that ended it is gone | after ANY restore first revoke, then give a new yes |
+| an attempt row that cannot be read, or one dated ahead | every night is refused (`ATTEMPT_UNREADABLE`, `ATTEMPT_AHEAD`) | give a new yes |
+| a kill that cannot be written (`KILL_WRITE_FAILED`) | the api disarms instead: tonight's arming, his own too, and the yes end | see what the answer's codes say still stands; free the disk; give a new yes |
+| a revoke or a disarm before the take is noted | tonight's arming is gone, and the yes with it | give a new yes for the next night |
+
+**Limits.** Known and left as they are:
+
+- **The kill folder gone and back with its old time.** The yes knows the folder by its time of last change. A folder taken away
+  and put back with exactly the old time, to the nanosecond, looks as if nothing had happened, and the yes stands.
+- **A withdrawal that could not be written, and a clock put back.** When nobody took the arming by 09:59 and the database could
+  not write that down, a clock that is then put back before 09:59 serves the arming again until 09:59.
+- **A key twice in a report's body.** In `arm_taken` and `auto_suspended` the last one counts; the report is not refused.
+- **Another account, another owner.** The yes belongs to the account it names. The disarm of another account does not end it, and
+  it still stands when `api.json` names another owner: withdraw it before such a change.
+- **A take sent again too late.** After 09:59 New York, or after a revoke, a take sent again is answered `422` on purpose, also when the
+  first one was noted and only its answer was lost: execution has dropped the arming by then. The state still shows the take that
+  was noted, `night.taken` true and after a mere revoke `armed: true`, until execution's refusal or a disarm arrives.
+- **Ceilings lowered between the arming and its take.** `api.json` is not held against an arming that is already made: with lower
+  ceilings and a restart it is still served and its take is noted, while `figures_match` turns `false`. The new ceilings count from
+  the next arming on. To end tonight's, disarm.
+- **`pending` after a stop.** After a revoke, a disarm or a kill before the take is noted, no arming is served, but `outcome` stays
+  `pending` until 09:59 New York, when it becomes `did_not_arm`. Read `night.armed`, not `outcome`, for what is armed now.
+- **A read in the very second after 09:59.** A take that came in time but is still being written down is not seen by it: such a read
+  may say `did_not_arm` once, and the next one says `taken`.
+- **A revoke after a noted take** ends later nights only. To end tonight's, disarm.
+- **A failed kill waits for the audit lock.** When the kill file cannot be written, the disarm that takes its place waits for the
+  audit chain's lock as long as another request holds it, with no limit: giving up would leave the desk armed. The console stops
+  waiting after 15 s and says "Not confirmed". Then look at the state, and press Disarm.
+- **A failed kill that leaves no trace.** When neither the kill file nor the disarm row can be written and the kill folder did not
+  change, an arm that is held up at that moment has nothing to see, and goes into force once the database takes rows again. Look at
+  the state after such an answer, and press Disarm.
+- **A request held up before its first look.** An arm, a yes or a clear that is held up on its way to the api, or that waits there for a
+  free thread or database connection, has not looked yet. A stop that is answered meanwhile is then an earlier one for it. The step-up
+  code sets the limit: it is good for at most 60 s from when it first shows. A wait for the database's first answer is not such a
+  case: the time and the kill folder are looked at before it, and a stop whose row is dated after that time counts as one since.
+- **A stop dated ahead.** When this host's clock is set back, a stop from before counts as one since for every arm, yes and clear
+  until the clock has passed its time: they are refused (`STOP_SINCE_REQUEST`). A disarm, a revoke and a kill are not.
+- **A Stop waits for the kill folder's lock.** While another process holds that lock (`qd-kill`, a clear), a `kill` has no answer and
+  has set nothing, with no limit; the console stops waiting after 15 s and says "Not confirmed". A Disarm does not need the lock: press
+  Disarm.
+- **The audit lock.** `auto_arm` checks the chain from the standing yes on while it holds the audit chain's lock, so every
+  other writer of an audit row waits that long: about 1 s at 27,000 rows, and longer as the rows after the yes grow in number.
+  A new yes starts the count again.
+
+### Going back to the version before automatic arming
+
+The version before this one knows no withdrawal: it reads the newest `arm` or `disarm` row, so it would serve an automatic arming
+that was withdrawn as `armed: true` again until its end. And it refuses every machine call with `503` while `scopes.json` holds
+the words above. So, in this order, each step done before the next:
+
+1. **Withdraw the yes**: `POST /control/standing_revoke` with no `account_ref`. `/control/state` says `auto.granted: false`.
+2. **Disarm**: `POST /control/disarm` for the account, also when the state already says not armed. The newest row is then a
+   `disarm`, which both versions read as not armed. This ends an arming of the owner's own too.
+3. **Take the new words out of `scopes.json`**: the field `control` (with `auto_arm`) of the requesting key, and `arm_taken` and
+   `auto_suspended` under `ingest`. Leave the word `control` under `read`: the old version knows it, and execution reads the
+   state with it. From here on this version refuses those requests and reports; the other machine calls go on.
+4. **Only then start the old image.** Check that `/control/state` says `armed: false` and that a machine call is answered.
+
+No table was changed, so there is no migration to undo. The audit rows of the new kinds stay in the chain, which still verifies.
 
 ## Clock skew
 
@@ -170,6 +385,29 @@ site without it brings back core 0.3.0's rule (claim every marker at 60 s) for t
   deadline. Either way the job logs `page_lost` and exits 1, so the host's `OnFailure` pages, the digest's existing
   rule for a lost page. A job never claims a relayed page's marker inside the grace.
 
+### Quiet hours (`QD_QUIET_HOURS`)
+
+In the owner's quiet hours no page of the api makes a sound: not its own (jobs, digest), not the engines' it relays, not
+core's notice that a channel did not take a page. A page may ring at night only for an open trade that cannot be protected or
+closed, and the order service raises those itself, on its own channels.
+
+- **The setting** is `HH:MM-HH:MM Area/City`, exactly: the start (in), the end (out) and an IANA time zone, for example
+  `22:00-07:00 Europe/Berlin`; the wall clock of that zone counts, over both daylight-saving changes. The zone has a
+  slash (`UTC` and `EST` are not usable), and start to end is at most twelve hours, so `07:00-22:00`, the two swapped, is
+  refused. It has no default. Missing, malformed or refused: there are no quiet hours, and every page is core's own request,
+  byte for byte. It is the order service's setting in the same form, and both the `api` and the `job` service need it. It is
+  read at the start.
+- **Without sound** is Pushover priority -1, nothing repeated, and Telegram's `disable_notification`. The page still says
+  `URGENT` or `ALERT`; on Telegram after core's word for a silent message: `QuantDesk INFO: URGENT, sent without sound: ...`.
+- **Nothing else changes**: priority, latches, spool, the 60 s marker, a lost page and the answer to the engine (`PAGE_LOST`).
+  The hours are asked when a page is sent: one spooled in the night and sent in the morning goes as core sends it. An error
+  once the request to Pushover has started leaves the page in the spool; it is never sent a second time at once, with sound.
+- The log says `quiet_hours` with a `state` when a pager is built: `on`, `unset`, `unreadable`, or `not_set` (core's channels
+  could not take the rule: every page rings), and with `quiet_now` (`true` or `false`), so a wrong setting shows at the
+  start. Never the hours or the zone.
+- The desk watch below is not a page of the api: its checks reach the phone through healthchecks.io's own integrations, and
+  this setting does not touch them.
+
 ## Desk watch (dead-man checks)
 
 `serve` starts one watcher in its own thread (never on the event loop: core's `HealthChecks` is synchronous and the
@@ -223,7 +461,7 @@ then answers 503 with `EFFECT_APPLIED`, the kill file having been written; the a
 
 ## Configuration
 
-Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_PROXY_URL`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
+Locations come from the environment (`QD_API_CONFIG`, `QD_API_SCOPES`, `QD_API_READINESS`, `QD_API_CALENDAR_URL`, `QD_API_ARM_DECISIONS`, `QD_PROXY_URL`, `QD_QUIET_HOURS`, `QD_CONTROL_DIR`, `QD_DATA_DIR`, `QD_DB_HOST`, `QD_DB_NAME`,
 `QD_DB_USER`); **secrets only from files in `/run/secrets/`**:
 
 | File | What |
@@ -274,8 +512,12 @@ deploys by image digest, so `main` does not change what runs until the owner run
 
 ## What it never does
 
-- It never places or cancels an order, holds a broker key, or arms trading by itself: only the owner, through Access and a TOTP code.
-- It never accepts an arm record, a kill or a clear from a machine key. A service may report a `disarm` (the safe direction).
+- It never places or cancels an order or holds a broker key. It arms trading only on the owner's word, through Access and a TOTP code:
+  his arm for one session, or, when the owner has switched it on, his standing yes for the paper account, on which the api arms
+  that account itself each night when every check is green ("Automatic paper arming": built, not switched on). Nothing automatic
+  exists for any other account.
+- It never accepts an arm record, a limit, a kill or a clear from a machine key. A service may report a `disarm` (the safe direction);
+  when the owner has switched it on, one narrow key may ask for the night's automatic paper arming, with no limit in its request.
 - It never reads a secret from the environment or a dotenv file, and never logs one: logs are JSON lines with a redaction rule and no request bodies.
 - It never contains a shadow mode, paper profile, simulator, dry-run flag or fixture switch. The SQLite engine of the unit layer exists only under `tests/`.
 - It never stores a headline, statement, setup name or review link (the denylist), and never puts a symbol, price or account number in a page.

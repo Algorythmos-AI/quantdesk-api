@@ -179,7 +179,7 @@ def _read(state: AppState, now: dt.datetime) -> list[_Account]:
     with state.session_factory() as s:
         _bound(s)
         for ref in state.config.account_refs:
-            arm = control.arm_state(s, ref, now)
+            arm = control.arm_state(state, s, ref, now)
             # Newest first by the (account_ref, id) index, a bounded number of rows: a time filter in SQL would make
             # Postgres walk the account's whole history whenever fewer rows than the limit match it.
             rows = [

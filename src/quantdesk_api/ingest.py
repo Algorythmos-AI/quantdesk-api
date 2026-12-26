@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from quantdesk_api import audit, contracts, focus
+from quantdesk_api import audit, contracts, control, focus, standing, suspended
 from quantdesk_api.db import lock
 from quantdesk_api.denylist import find_denied
 from quantdesk_api.errors import ApiError
@@ -57,6 +57,8 @@ CONTRACT_OF: Final = {
     "health": "health",
     "disarm": "control",
     "research": "report",
+    "arm_taken": "arm_taken",
+    "auto_suspended": "auto_suspended",
 }
 SCHEMA_OF: Final = {
     "radar": "stocksdelta/radar",
@@ -67,6 +69,8 @@ SCHEMA_OF: Final = {
     "health": "quantdesk/health@1",
     "disarm": "quantdesk/control@1",
     "research": "quantdesk/research-report",  # or the api-local gate report, "quantdesk/research_report@1"
+    "arm_taken": "quantdesk/arm_taken@1",  # api-local
+    "auto_suspended": "quantdesk/auto_suspended@1",  # api-local
 }
 GATE_SCHEMA: Final = "quantdesk/research_report@1"
 # For one release (core 0.4.0, D-032) an old execution's snapshot, without `env`, is taken too, against its own frozen
@@ -394,6 +398,87 @@ def _store_disarm(state: AppState, s: Session, data: dict[str, Any], key: Machin
     return Outcome(200, "stored", {"status": "stored", "audit_seq": row.seq})
 
 
+# ---- the take of an automatic arming ------------------------------------------------------------------------------
+
+
+def _store_arm_taken(state: AppState, s: Session, data: dict[str, Any], key: Machine) -> Outcome:
+    """The order service's word on one automatic arming. A noted report is a row of the audit chain and is answered
+    200; it is not a disarm and stops no standing yes, and a noted refusal withdraws the arming in the same
+    transaction. A report the api does not note is answered 422 and leaves no `arm_taken` row, so the order service
+    never reads a take as noted that the api does not hold:
+
+        NO_SUCH_ARMING         no automatic arming of that account, day and `issued_at`
+        NOT_TAKEN_BY_DEADLINE  it arrived at or after 09:59 New York of the arming's day, by this api's clock (never
+                               the report's): any take, whatever was noted before, and a refusal of an arming the
+                               api no longer lets stand
+        ARMING_WITHDRAWN       before that, for an arming the api no longer lets stand: it was refused or withdrawn,
+                               it is not the arming served now (a disarm or the owner's own arm came after it), or,
+                               for a take, a kill is in force or the yes it was made under is not the one that
+                               stands now (a revoke, a disarm, a kill or a kill clear after it, a change of the
+                               kill folder, a newer yes), or this api does not serve it: it runs as another
+                               environment than the paper account's, or its clock stands before the arming's own time
+
+    A refusal of the arming the api still lets stand is noted at any time up to the arming's end, the session's close:
+    the order service holds nothing any more, so an arming still served would only block the owner's own.
+    """
+    ref = _need_account(state, data["account_ref"])
+    lock(s, "audit")  # before the clock is read: a report's time and its place in the chain cannot disagree
+    now = state.now()
+    if is_ahead(data["ts"], now, SERVICE_AHEAD):
+        raise ApiError(422, "AHEAD_OF_CLOCK", errors=["/ts: is ahead of the server's clock"])
+    arm = control.automatic_arming(s, ref, data["ny_date"], data["issued_at"])
+    take = control.auto_take(s, arm, now) if arm is not None else None
+    if arm is None or take is None:
+        raise ApiError(422, "NO_SUCH_ARMING")
+    payload = {"record": data, "via": key.key_id, "arm_seq": arm.seq}
+    text = canonical_json(payload)
+    try:
+        why = _not_noted(state, s, ref, arm, take, data["taken"] is True, now)
+        if why is None:
+            same = s.execute(
+                select(AuditRow.seq).where(AuditRow.action == "arm_taken", AuditRow.payload == text).limit(1)
+            ).scalar_one_or_none()
+            if same is not None:
+                return Outcome(200, "duplicate", {"status": "duplicate"})
+            row = audit.append(s, now=now, actor=key.key_id, action="arm_taken", payload=payload, account_ref=ref)
+        standing.record_withdrawals(state, s, now)  # the refusal's own, or one that was due and not yet recorded
+        s.commit()
+    except audit.AuditError as e:
+        raise ApiError(503, "AUDIT_UNAVAILABLE") from e
+    if why is not None:
+        raise ApiError(422, why)
+    return Outcome(200, "stored", {"status": "stored", "audit_seq": row.seq})
+
+
+def _not_noted(
+    state: AppState, s: Session, ref: str, arm: AuditRow, take: control.Take, taken: bool, now: dt.datetime
+) -> str | None:
+    """Why the api does not note a report about `arm`; None when it does."""
+    if take.deadline is None:
+        return "ARMING_WITHDRAWN"
+    late = now >= take.deadline
+    if taken and late:
+        return "NOT_TAKEN_BY_DEADLINE"
+    # A refusal is judged by the chain alone: it is noted also for an arming whose yes is gone, which nobody is served.
+    served = control.arm_state(state, s, ref, now) if taken else control.arm_on_chain(s, ref, now)[0]
+    if take.withdrawn or not served["armed"] or served["seq"] != arm.seq:
+        return "NOT_TAKEN_BY_DEADLINE" if late else "ARMING_WITHDRAWN"
+    if taken and not control.own_yes_stands(state, s, arm):
+        return "ARMING_WITHDRAWN"
+    return None
+
+
+# ---- the order service's suspended marker -------------------------------------------------------------------------
+
+
+def _store_auto_suspended(state: AppState, data: dict[str, Any]) -> Outcome:
+    """What the order service's marker says, held for `auto.switch` (`suspended.py`). It stops nothing, starts nothing
+    and leaves no row."""
+    _need_account(state, data["account_ref"])
+    status = suspended.hold(state, data, sha_of(data))
+    return Outcome(200 if status in ("stored", "duplicate") else 409, status, {"status": status})
+
+
 # ---- research reports ---------------------------------------------------------------------------------------------
 
 
@@ -464,6 +549,10 @@ def ingest(state: AppState, doc: str, body: bytes, key: Machine) -> Outcome:
             out = _store_health(state, s, data, key, now)
         elif doc == "disarm":
             out = _store_disarm(state, s, data, key, now)
+        elif doc == "arm_taken":
+            out = _store_arm_taken(state, s, data, key)
+        elif doc == "auto_suspended":
+            out = _store_auto_suspended(state, data)
         else:
             out = _store_research(state, s, data, key, now)
     log_event("ingest", outcome=out.status, status=out.http, key_id=key.key_id, doc=doc, bytes=len(body))

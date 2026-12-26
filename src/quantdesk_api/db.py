@@ -54,7 +54,21 @@ def make_sessionmaker(engine: Engine) -> sessionmaker[Session]:
 def lock(session: Session, name: str) -> None:
     """A transaction-scoped lock named `name` on Postgres, so two writers of one chain or one slot take turns. Other
     backends serialise writers themselves and need nothing."""
+    if _advisory(session):
+        session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _key(name)})
+
+
+def try_lock(session: Session, name: str) -> bool:
+    """`lock`, without waiting: False when another transaction holds it."""
+    if not _advisory(session):
+        return True
+    return bool(session.execute(text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _key(name)}).scalar_one())
+
+
+def _advisory(session: Session) -> bool:
     bind: Any = session.get_bind()
-    if bind.dialect.name == "postgresql":
-        key = zlib.crc32(name.encode("utf-8")) - 2**31  # a stable signed 32-bit key
-        session.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": key})
+    return bool(bind.dialect.name == "postgresql")
+
+
+def _key(name: str) -> int:
+    return zlib.crc32(name.encode("utf-8")) - 2**31  # a stable signed 32-bit key

@@ -156,11 +156,21 @@ def test_an_entry_with_no_price_seen_says_null_and_is_still_listed(world: World,
     assert t["entry_seen"] is None and t["realised_usd"] == 1.6
 
 
-def test_the_entrys_own_reason_code_is_never_served(world: World) -> None:
+def _bought_for(code: Any) -> list[dict[str, Any]]:
     evs = _bought()
-    doc = json.loads(evs[0]["raw"]) | {"reason_code": "ENTRY_INVENTED"}
-    evs[0]["raw"] = json.dumps(doc)
-    assert "ENTRY_INVENTED" not in json.dumps(_read(world, [*evs, *_sold("p0", None)]))
+    evs[0]["raw"] = json.dumps(json.loads(evs[0]["raw"]) | {"reason_code": code})
+    return evs
+
+
+def test_the_entrys_own_reason_code_is_served_for_a_trade(world: World) -> None:
+    """The owner's decision of 27 December 2026: a trade says which setup it was bought for, as the bot coded it."""
+    assert _trade(world, [*_bought_for("ENTRY_INVENTED"), *_sold("p0", None)])["entry_reason"] == "ENTRY_INVENTED"
+
+
+@pytest.mark.parametrize("code", [None, "", 7, ["ENTRY_INVENTED"], "entry words", "ENTRY_" + "X" * 40])
+def test_an_entry_reason_that_is_not_a_code_is_null_and_the_trade_is_still_listed(world: World, code: Any) -> None:
+    t = _trade(world, [*_bought_for(code), *_sold("p0", None)])
+    assert t["entry_reason"] is None and t["realised_usd"] == 1.6
 
 
 def _withdrawn(n: int, qty: float | None = 0, leg: str = "e0", **over: Any) -> dict[str, Any]:

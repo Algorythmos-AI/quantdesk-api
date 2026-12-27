@@ -209,8 +209,9 @@ def trades(state: AppState, s: Session, engine: str | None, since: dt.datetime, 
     not this trade's: either way the trade is counted in `unpriced` and not listed (never guessed).
 
     Each trade also says how it ended (`_ending`), when it was bought, and the quote its entry was decided on.
-    `unfilled` counts the entries of the period that bought nothing. The entry's own reason code is not served: it names
-    the setup, which the denylist holds back.
+    `unfilled` counts the entries of the period that bought nothing. `entry_reason` is the bot's own code for the entry,
+    which names its setup: served here, for a trade, by the owner's decision of 27 December 2026. The denylist is as it
+    was: no document may carry a `setup` key.
 
     Only the account this api serves (D-032): a former account's fills are kept in the table and are neither listed nor
     counted here, so one account's realised dollars never stand in another's blotter.
@@ -300,6 +301,7 @@ def trades(state: AppState, s: Session, engine: str | None, since: dt.datetime, 
                 "opened_at": iso_utc(min(e.ts for _, v in entry for e in v if e.event in FILLS)),
                 "closed_at": iso_utc(closed_at),
                 "entry_seen": _price_seen(intent),
+                "entry_reason": _code(intent.get("reason_code")),
             }
         )
     wanted = {by for ends in closed_by for kind, v in ends if (by := _asked_by(kind, v)[1])}
@@ -338,7 +340,13 @@ def _intent_of(evs: list[OrderEvent]) -> dict[str, Any] | None:
 
 
 ATTEMPT: Final = re.compile(r"_R[0-9]+(?![\s\S])")  # a resend's suffix: the same reason, tried again
+REASON: Final = re.compile(r"[A-Z0-9_]{2,32}")
 NOT_KNOWN: Final = (None, None)
+
+
+def _code(v: Any) -> str | None:
+    """A reason code as core's contract spells one, or None."""
+    return v if isinstance(v, str) and REASON.fullmatch(v) else None
 
 
 def _price_seen(intent: dict[str, Any]) -> float | None:

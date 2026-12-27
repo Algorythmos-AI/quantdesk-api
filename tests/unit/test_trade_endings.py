@@ -85,7 +85,7 @@ def test_a_resend_has_the_reason_of_the_first(world: World, code: str, kind: str
     assert _ending(_trade(world, [*_bought(), _asked(ASK, code, kind), *_sold(leg)])) == ("bot", told)
 
 
-@pytest.mark.parametrize("code", ["a sentence, not a code", "<b>X</b>", "A" * 33, "_R2", 7])
+@pytest.mark.parametrize("code", ["a sentence, not a code", "<b>X</b>", "A" * 33, "_R2", 7, 42])
 def test_an_exit_reason_that_is_not_a_code_is_null_and_the_bot_still_ended_it(world: World, code: Any) -> None:
     assert _ending(_trade(world, [*_bought(), _asked(ASK, code), *_sold()])) == ("bot", None)
 

@@ -27,7 +27,9 @@ def _bought(entry: str = ENTRY, seen: float | None = 9.9) -> list[dict[str, Any]
     cid = f"{entry}-e0"
     return [
         order_event(1, entry, event="intent_received", raw=json.dumps(doc), client_order_id=None),
-        order_event(2, entry, event="fill", qty_filled=2, avg_price=10.0, client_order_id=cid, ts="2026-12-01T14:40:00Z"),
+        order_event(
+            2, entry, event="fill", qty_filled=2, avg_price=10.0, client_order_id=cid, ts="2026-12-01T14:40:00Z"
+        ),
     ]
 
 
@@ -104,9 +106,16 @@ def test_a_sell_nobody_asked_for_is_the_order_services_own(world: World) -> None
     assert _ending(_trade(world, [*_bought(), *_sold("f0", None)])) == ("order_service", None, None)
 
 
-def test_an_adopted_sell_is_not_known_because_its_asker_was_lost(world: World) -> None:
-    found = order_event(20, ENTRY, event="resolved", reason_code="FOUND_ORDER_LIST", client_order_id=f"{ENTRY}-x0")
-    assert _ending(_trade(world, [*_bought(), *_sold("x0", None), found])) == (None, None, None)
+def test_an_exit_with_no_asker_is_not_known(world: World) -> None:
+    """The service writes an order it found again with no asker: for an exit that cannot be told from its own."""
+    assert _ending(_trade(world, [*_bought(), *_sold("x0", None)])) == (None, None, None)
+
+
+@pytest.mark.parametrize("leg", ["x0", "f0"])
+def test_an_order_id_written_down_twice_with_two_askers_is_not_known(world: World, leg: str) -> None:
+    again = _sold(leg, None, seq=30)[0]
+    evs = [*_bought(), _asked(ASK, "EXIT_INVENTED"), *_sold(leg), again]
+    assert _ending(_trade(world, evs)) == (None, None, None)
 
 
 @pytest.mark.parametrize("raw", [None, "not json", "[]", "{}", '{"requested_by": 7}'])
@@ -164,6 +173,11 @@ def _withdrawn(n: int, qty: float | None = 0, leg: str = "e0", **over: Any) -> d
 def test_an_entry_withdrawn_with_nothing_bought_is_counted_once(world: World) -> None:
     again = _withdrawn(0x31, leg="e1") | {"seq": 99}
     assert _read(world, [_withdrawn(0x30), _withdrawn(0x31, None), again])["unfilled"] == 2
+
+
+def test_an_entry_that_ran_out_with_nothing_bought_is_counted(world: World) -> None:
+    ran_out = _withdrawn(0x32) | {"event": "rejected", "reason_code": "BROKER_EXPIRED"}
+    assert _read(world, [ran_out])["unfilled"] == 1
 
 
 def test_what_is_not_an_unfilled_entry_is_not_counted(world: World) -> None:

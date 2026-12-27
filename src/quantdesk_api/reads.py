@@ -408,7 +408,7 @@ def _ending(legs: list[tuple[str, list[OrderEvent]]], asked: dict[str, dict[str,
         elif by is None:
             ways.add(("order_service", None))
         elif by in asked:
-            ways.add(("bot", ATTEMPT.sub("", str(asked[by].get("reason_code") or "")) or None))
+            ways.add(("bot", _code(ATTEMPT.sub("", str(asked[by].get("reason_code") or "")))))
         else:
             ways.add(NOT_KNOWN)
     if len(ways) == 1:

@@ -85,7 +85,7 @@ def test_a_resend_has_the_reason_of_the_first(world: World, code: str, kind: str
     assert _ending(_trade(world, [*_bought(), _asked(ASK, code, kind), *_sold(leg)])) == ("bot", told)
 
 
-def test_our_stop_and_the_brokers_own_stop_both_ended_it_by_the_stop(world: World) -> None:
+def test_our_own_stop_order_ended_it_by_the_stop(world: World) -> None:
     assert _ending(_trade(world, [*_bought(), *_sold("p0", None, price=9.0)])) == ("stop", None)
 
 
@@ -196,7 +196,7 @@ def test_what_is_not_an_unfilled_entry_is_not_counted(world: World) -> None:
 
 
 def test_unfilled_entries_keep_to_the_engine_asked_for(world: World) -> None:
-    _read(world, [_withdrawn(0x50)])
+    assert _read(world, [_withdrawn(0x50)])["unfilled"] == 1
     other = world.get("/trades?since=2026-12-01T00:00:00Z&engine=options_clone", "console").json()
     assert other["unfilled"] == 0
 

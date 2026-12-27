@@ -426,6 +426,5 @@ def _unfilled(s: Session, engine: str | None, since: dt.datetime, served: Column
     )
     if engine:
         q = q.where(OrderEvent.engine == engine)
-    return len(
-        {i for i, cid in s.execute(q) if CLIENT_ORDER_ID_RE.fullmatch(cid or "") and cid.split("-")[-1][0] == "e"}
-    )
+    kinds = ((i, CLIENT_ORDER_ID_RE.fullmatch(cid or "")) for i, cid in s.execute(q))
+    return len({i for i, m in kinds if m and m.group(0).split("-")[-1][0] == "e"})

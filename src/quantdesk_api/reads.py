@@ -208,7 +208,7 @@ def trades(state: AppState, s: Session, engine: str | None, since: dt.datetime, 
     Without that intent, side and risk are unknown, and when the closing fills exceed what the entry filled some fill is
     not this trade's: either way the trade is counted in `unpriced` and not listed (never guessed).
 
-    Each trade also says how it ended (`_ending`), when it was bought, and the quotes its entry and exit were decided on.
+    Each trade also says how it ended (`_ending`), when it was bought, and the quote its entry was decided on.
     `unfilled` counts the entries of the period that bought nothing. The entry's own reason code is not served: it names
     the setup, which the denylist holds back.
 
@@ -386,18 +386,15 @@ def _ending(legs: list[tuple[str, list[OrderEvent]]], asked: dict[str, dict[str,
     """How a trade ended, from the orders that closed it (each a leg kind and its events).
 
     `ended_by`: `stop`, `bot` (its exit or flatten intent asked for the sell; `exit_reason` is that intent's code),
-    `order_service` (it sold with no intent asking), `mixed`, or None when the records do not say. `exit_seen` is the
-    quote of the one intent behind the whole close: a stop has none, and two intents have two.
+    `order_service` (it sold with no intent asking), `mixed`, or None when the records do not say. No price seen is
+    given for a sale: a bot with no quote writes its own buying price there, and the record does not tell them apart.
     """
     ways: set[tuple[str | None, str | None]] = set()
-    behind: set[str | None] = set()
     for kind, evs in legs:
         if kind == "p":
             ways.add(("stop", None))
-            behind.add(None)
             continue
         says, by = _asked_by(kind, evs)
-        behind.add(by)
         if not says:
             ways.add(NOT_KNOWN)
         elif by is None:
@@ -410,8 +407,7 @@ def _ending(legs: list[tuple[str, list[OrderEvent]]], asked: dict[str, dict[str,
         ended_by, reason = ways.pop()
     else:
         ended_by, reason = (None if NOT_KNOWN in ways else "mixed"), None
-    one = behind.pop() if len(behind) == 1 else None
-    return {"ended_by": ended_by, "exit_reason": reason, "exit_seen": _price_seen(asked[one]) if one in asked else None}
+    return {"ended_by": ended_by, "exit_reason": reason}
 
 
 def _unfilled(s: Session, engine: str | None, since: dt.datetime, served: ColumnElement[bool]) -> int:

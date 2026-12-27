@@ -1,4 +1,4 @@
-"""`/trades`: how each trade ended, the prices its decisions saw, and the entries that bought nothing.
+"""`/trades`: how each trade ended, the price its entry saw, and the entries that bought nothing.
 
 All of it is read from order events. A sell's `sent` row names the intent that asked for it (`requested_by`), so an ending
 is linked exactly or is null: never matched by symbol or time, and never guessed.
@@ -60,13 +60,14 @@ def _trade(world: World, events: list[dict[str, Any]]) -> dict[str, Any]:
     return dict(t)
 
 
-def _ending(t: dict[str, Any]) -> tuple[Any, Any, Any]:
-    return t["ended_by"], t["exit_reason"], t["exit_seen"]
+def _ending(t: dict[str, Any]) -> tuple[Any, Any]:
+    assert "exit_seen" not in t  # a bot with no quote writes its own buying price: not served as a price seen
+    return t["ended_by"], t["exit_reason"]
 
 
-def test_a_bot_exit_carries_its_own_reason_and_both_prices_seen(world: World) -> None:
+def test_a_bot_exit_carries_its_own_reason_and_the_entrys_price_seen(world: World) -> None:
     t = _trade(world, [*_bought(), _asked(ASK, "EXIT_INVENTED"), *_sold()])
-    assert _ending(t) == ("bot", "EXIT_INVENTED", 11.0)
+    assert _ending(t) == ("bot", "EXIT_INVENTED")
     assert t["entry_seen"] == 9.9 and t["entry_avg"] == 10.0 and t["exit_avg"] == 10.8
     assert t["opened_at"].startswith("2026-12-01T14:40:00")
 
@@ -81,11 +82,11 @@ def test_a_bot_exit_carries_its_own_reason_and_both_prices_seen(world: World) ->
     ],
 )
 def test_a_resend_has_the_reason_of_the_first(world: World, code: str, kind: str, leg: str, told: str) -> None:
-    assert _ending(_trade(world, [*_bought(), _asked(ASK, code, kind), *_sold(leg)])) == ("bot", told, 11.0)
+    assert _ending(_trade(world, [*_bought(), _asked(ASK, code, kind), *_sold(leg)])) == ("bot", told)
 
 
 def test_our_stop_and_the_brokers_own_stop_both_ended_it_by_the_stop(world: World) -> None:
-    assert _ending(_trade(world, [*_bought(), *_sold("p0", None, price=9.0)])) == ("stop", None, None)
+    assert _ending(_trade(world, [*_bought(), *_sold("p0", None, price=9.0)])) == ("stop", None)
 
 
 def test_a_broker_made_stop_leg_ended_it_by_the_stop(world: World) -> None:
@@ -93,61 +94,60 @@ def test_a_broker_made_stop_leg_ended_it_by_the_stop(world: World) -> None:
     hit = order_event(
         6, ENTRY, event="fill", client_order_id=None, broker_order_id=STOP, qty_filled=2, avg_price=9.0
     )  # fmt: skip
-    assert _ending(_trade(world, [*_bought(), rests, hit])) == ("stop", None, None)
+    assert _ending(_trade(world, [*_bought(), rests, hit])) == ("stop", None)
 
 
-def test_a_stop_a_bot_asked_for_is_still_the_stop_and_has_no_price_seen(world: World) -> None:
-    """A protect intent's decision price is the entry's fill, not a quote: it is never given as a price seen."""
+def test_a_stop_a_bot_asked_for_is_still_the_stop(world: World) -> None:
     asked = _asked(ASK, "PROTECT", "protect", seen=10.0)
-    assert _ending(_trade(world, [*_bought(), asked, *_sold("p1", ASK, price=9.0)])) == ("stop", None, None)
+    assert _ending(_trade(world, [*_bought(), asked, *_sold("p1", ASK, price=9.0)])) == ("stop", None)
 
 
 def test_a_sell_nobody_asked_for_is_the_order_services_own(world: World) -> None:
-    assert _ending(_trade(world, [*_bought(), *_sold("f0", None)])) == ("order_service", None, None)
+    assert _ending(_trade(world, [*_bought(), *_sold("f0", None)])) == ("order_service", None)
 
 
 def test_an_exit_with_no_asker_is_not_known(world: World) -> None:
     """The service writes an order it found again with no asker: for an exit that cannot be told from its own."""
-    assert _ending(_trade(world, [*_bought(), *_sold("x0", None)])) == (None, None, None)
+    assert _ending(_trade(world, [*_bought(), *_sold("x0", None)])) == (None, None)
 
 
 @pytest.mark.parametrize("leg", ["x0", "f0"])
 def test_an_order_id_written_down_twice_with_two_askers_is_not_known(world: World, leg: str) -> None:
     again = _sold(leg, None, seq=30)[0]
     evs = [*_bought(), _asked(ASK, "EXIT_INVENTED"), *_sold(leg), again]
-    assert _ending(_trade(world, evs)) == (None, None, None)
+    assert _ending(_trade(world, evs)) == (None, None)
 
 
 @pytest.mark.parametrize("raw", [None, "not json", "[]", "{}", '{"requested_by": 7}'])
 def test_a_sell_whose_sent_row_does_not_say_is_not_known(world: World, raw: str | None) -> None:
     sent, fill = _sold()
-    assert _ending(_trade(world, [*_bought(), {**sent, "raw": raw}, fill])) == (None, None, None)
+    assert _ending(_trade(world, [*_bought(), {**sent, "raw": raw}, fill])) == (None, None)
 
 
 def test_a_sell_with_no_sent_row_is_not_known(world: World) -> None:
-    assert _ending(_trade(world, [*_bought(), _sold()[1]])) == (None, None, None)
+    assert _ending(_trade(world, [*_bought(), _sold()[1]])) == (None, None)
 
 
 def test_a_sell_whose_asking_intent_is_not_on_file_is_not_known(world: World) -> None:
-    assert _ending(_trade(world, [*_bought(), *_sold()])) == (None, None, None)
+    assert _ending(_trade(world, [*_bought(), *_sold()])) == (None, None)
 
 
-def test_two_sells_for_two_reasons_are_mixed_and_have_no_one_price_seen(world: World) -> None:
+def test_two_sells_for_two_reasons_are_mixed(world: World) -> None:
     evs = [*_bought(), _asked(ASK, "EXIT_INVENTED"), _asked(ASK2, "EXIT_OTHER", seq=4)]
     evs += [*_sold("x0", ASK, 1), *_sold("x1", ASK2, 1, seq=12)]
-    assert _ending(_trade(world, evs)) == ("mixed", None, None)
+    assert _ending(_trade(world, evs)) == ("mixed", None)
 
 
-def test_two_sells_for_one_reason_keep_it_and_have_no_one_price_seen(world: World) -> None:
+def test_two_sells_for_one_reason_keep_it(world: World) -> None:
     evs = [*_bought(), _asked(ASK, "EXIT_INVENTED"), _asked(ASK2, "EXIT_INVENTED_R1", seen=10.5, seq=4)]
     evs += [*_sold("x0", ASK, 1), *_sold("x1", ASK2, 1, seq=12)]
-    assert _ending(_trade(world, evs)) == ("bot", "EXIT_INVENTED", None)
+    assert _ending(_trade(world, evs)) == ("bot", "EXIT_INVENTED")
 
 
 def test_a_sell_that_filled_nothing_does_not_count_as_an_ending(world: World) -> None:
     dead = _sold("x0", ASK)[0]
     evs = [*_bought(), _asked(ASK, "EXIT_INVENTED"), dead, *_sold("p1", None, price=9.0, seq=12)]
-    assert _ending(_trade(world, evs)) == ("stop", None, None)
+    assert _ending(_trade(world, evs)) == ("stop", None)
 
 
 @pytest.mark.parametrize("seen", [None, 0.0, -1.0])

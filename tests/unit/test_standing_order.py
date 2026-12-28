@@ -1487,7 +1487,7 @@ def test_a_clear_whose_last_look_at_the_rows_fails_is_refused(
 def test_a_file_that_is_no_longer_there_to_lower_says_that_the_code_is_spent(
     night: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def gone(*_a: Any) -> Any:
+    def gone(*_a: Any, **_k: Any) -> Any:
         raise kill.KillError("KILL_NOT_LOWER")
 
     under_a_kill(night)

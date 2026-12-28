@@ -30,7 +30,7 @@ from quantdesk_core import publish
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import Engine
 
-from quantdesk_api import audit, contracts, totp
+from quantdesk_api import audit, contracts, control, totp
 from quantdesk_api.app import create_app
 from quantdesk_api.config import Runtime, load_config
 from quantdesk_api.db import make_sessionmaker
@@ -220,9 +220,19 @@ class World:
         headers["x-qd-step-up"] = self.code() if code is None else code
         return self.client.post("/control/arm", json=self.arm_body(**over), headers=headers)
 
+    def seen(self, scope: str = "root", engine: str | None = None) -> dict[str, Any]:
+        """What a page read now shows for that one kill file, as `kill_clear` wants it back."""
+        files = control.kill_looks(self.state)
+        there = files["root"] if scope == "root" else files["engines"].get(engine)
+        named = there is not None and there["id"] is not None
+        return {"state": there["state"], "id": there["id"]} if named else {"state": None, "id": "none"}
+
     def control(self, action: str, body: dict[str, Any], code: str | None = "") -> Any:
-        """An owner call. `kill_clear` carries the current step-up code unless `code` says otherwise (None: no header)."""
+        """An owner call. `kill_clear` carries the current step-up code unless `code` says otherwise (None: no header), and
+        names the kill that is there now, as a page just read does, unless `body` names one."""
         headers = self.owner()
+        if action == "kill_clear" and "seen" not in body:
+            body = {**body, "seen": self.seen(**{k: body[k] for k in ("scope", "engine") if k in body})}
         if code or (code == "" and action == "kill_clear"):
             headers["x-qd-step-up"] = code or self.code()
         return self.client.post(f"/control/{action}", json=body, headers=headers)

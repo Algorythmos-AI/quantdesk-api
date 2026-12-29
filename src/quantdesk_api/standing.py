@@ -14,7 +14,7 @@ auto_arm  one machine key scope, no owner. The request carries no limit: account
           night's one attempt is not used. Inside, the api reads for itself, in this order:
             1. tonight's decision, `<New York date>.json` in the decisions folder (the date is the api's own): it
                must be there and readable, of the known schema, for this day, at most 15 minutes old and not from
-               the future, `green`, with exactly the twenty items and each exactly true, and name the session and,
+               the future, `green`, with exactly the twenty-one items and each exactly true, and name the session and,
                in `account_ref`, the request's own account;
             2. its own calendar: a session today, and the same close and kind as the decision names;
                The arming ends at that close (13:00 New York on a half day). A close later than 16:00 New York
@@ -113,8 +113,9 @@ DECISION_MAX_AGE: Final = dt.timedelta(minutes=15)
 DECISION_MAX_BYTES: Final = 256_000
 ATTEMPTS_BACK: Final = 30  # how many of the newest attempts are looked through for one of the night asked for
 DECISIONS_BACK: Final = 10  # how many of the newest decisions the state looks through for one that can be read
-ITEMS: Final = ("session_today", "previous_reconcile_ok", "no_reconcile_block", "no_latch", "no_kill", "no_off_file",
-                "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
+# Exactly these, never one more or one less: a host from before an item was added measures nothing of it, and arms nothing.
+ITEMS: Final = ("session_today", "previous_reconcile_ok", "last_score_ok", "no_reconcile_block", "no_latch", "no_kill",
+                "no_off_file", "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
                 "arm_window_check_passed", "pipeline_check_passed", "account_flat", "no_working_order",
                 "figures_match", "images_approved", "deploy_lock_free", "disk_ok", "clock_ok")  # fmt: skip
 STILL_THERE: Final = {

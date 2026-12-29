@@ -89,7 +89,7 @@ cleared; a new kill makes a folder that is gone.
 
 **A clear names the kill he saw.** `seen` holds the state and the `id` of the one file he clears, root's or an engine's own, never
 the merge of both. The `id` stands for that very file (inode, time of last write and content), so the same level set again, even in the
-same second, is another kill. Anything else there is `422 KILL_CLEAR_REFUSED` with `KILL_NOT_AS_SEEN` and what is in force
+same second, is another kill. Anything else there is `422 KILL_CLEAR_REFUSED` with `KILL_CHANGED` and what is in force
 (`KILL_3_IN_FORCE`, say), and the kill stays. It is asked twice: before the code is used, so a stale page costs no code; and by core
 once it holds the folder's lock, so no kill that lands in the last moment is lost. Only then `codes` holds `STEP_UP_SPENT` too, and
 the next clear needs the next code. Look again, and clear what is there now if that is still wanted.

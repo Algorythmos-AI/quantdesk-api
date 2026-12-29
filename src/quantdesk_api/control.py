@@ -17,7 +17,7 @@ Effects:
              removes (or lowers) the kill file; then the `kill_clear` audit row. A request that would be refused
              anyway (unknown engine, a `lower_to` that is not lower, an unreadable file with `lower_to`) is refused
              before the code is consumed. The request names the kill he saw (`seen`: the state and the file's identity, as
-             `GET /control/state` gave them under `kill_files`); anything else there is `KILL_NOT_AS_SEEN` and stays:
+             `GET /control/state` gave them under `kill_files`); anything else there is `KILL_CHANGED` and stays:
              looked at before the code is consumed, and compared by core once it holds the folder's lock. A request
              that names none is refused (`KILL_NOT_NAMED`). Without the database or a writable chain nothing is cleared. A stop since the
              request was first looked at refuses it, and the kill stays: looked for in the transaction that consumes the
@@ -67,7 +67,7 @@ FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
 STOPPED_SINCE: Final = "STOP_SINCE_REQUEST"  # an arm, a standing yes or a kill clear that a stop overtook
 CODE_SPENT: Final = "STEP_UP_SPENT"  # second to why a clear failed or was refused once its code was used
-NOT_AS_SEEN: Final = "KILL_NOT_AS_SEEN"  # core's word too: another kill than the one he named is there, and it stays
+NOT_AS_SEEN: Final = "KILL_CHANGED"  # core's word too: another kill than the one he named is there, and it stays
 KILL_NOT_WRITTEN: Final = (
     "KILL_WRITE_FAILED"  # core says so also when the file is in place and only the last sync failed
 )

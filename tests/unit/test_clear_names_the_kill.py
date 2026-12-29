@@ -17,7 +17,7 @@ from tests.conftest import World
 ROOT: dict[str, Any] = {"scope": "root"}
 ENGINE: dict[str, Any] = {"scope": "engine", "engine": "options_clone"}
 HOWS: dict[str, dict[str, Any]] = {"clear": {}, "lower": {"lower_to": 1}}
-NOT_AS_SEEN, SPENT = "KILL_NOT_AS_SEEN", "STEP_UP_SPENT"
+NOT_AS_SEEN, SPENT = "KILL_CHANGED", "STEP_UP_SPENT"
 both_hows = pytest.mark.parametrize("how", HOWS)
 both_scopes = pytest.mark.parametrize("where", [ROOT, ENGINE], ids=["root", "engine"])
 

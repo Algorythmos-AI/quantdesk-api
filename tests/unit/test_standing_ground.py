@@ -73,7 +73,7 @@ def host_killed(w: World) -> None:
 
 def host_killed_and_cleared(w: World) -> None:
     host_killed(w)
-    t.kf(w).clear("root", "host", "HOST", w.clock.t)
+    t.kf(w).clear("root", "host", "HOST", w.clock.t, seen=t.kf(w).look("root").seen)
     t.touch(w, w.clock.t)
 
 

@@ -121,7 +121,7 @@ def _host_kill(w: World) -> None:
 
 def _host_kill_cleared(w: World) -> None:
     _host_kill(w)
-    t.kf(w).clear("root", "host", "HOST", w.clock.t)
+    t.kf(w).clear("root", "host", "HOST", w.clock.t, seen=t.kf(w).look("root").seen)
     t.touch(w, w.clock.t)
 
 
@@ -510,17 +510,26 @@ def test_an_item_that_is_not_exactly_true_is_red(night: World, value: Any) -> No
 
 def test_an_item_the_api_does_not_know_is_red(night: World) -> None:
     doc = decision(night)
-    doc["items"]["stop_test_passed"] = True  # twenty-one items, all true: not the set the api expects
+    doc["items"]["stop_test_passed"] = True  # one more than the set the api expects, all of them true
     decide(night, doc)
     refused(night, "DECISION_RED")
 
 
-def test_the_api_expects_exactly_the_twenty_items() -> None:
-    assert len(standing.ITEMS) == 20 == len(set(standing.ITEMS)) and set(standing.ITEMS) == set(t.ITEMS)
+def test_the_api_expects_exactly_the_twenty_one_items() -> None:
+    assert len(standing.ITEMS) == 21 == len(set(standing.ITEMS)) and set(standing.ITEMS) == set(t.ITEMS)
+
+
+def test_a_decision_made_without_the_score_lock_arms_nothing(night: World) -> None:
+    """A host whose programs are from before the lock writes twenty items, all green, whatever the last score was."""
+    doc = decision(night)
+    del doc["items"]["last_score_ok"]
+    assert len(doc["items"]) == 20 and all(doc["items"].values()) and doc["green"] is True
+    decide(night, doc)
+    refused(night, "DECISION_RED")
 
 
 @pytest.mark.parametrize("name", t.ITEMS)
-def test_each_of_the_twenty_items_is_needed(night: World, name: str) -> None:
+def test_each_of_the_twenty_one_items_is_needed(night: World, name: str) -> None:
     doc = decision(night)
     del doc["items"][name]
     decide(night, doc)

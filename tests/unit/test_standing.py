@@ -119,8 +119,8 @@ def kf(w: World) -> KillFiles:
 
 
 # ---- a night on which everything the api reads for itself is green ---------------------------------------------------
-ITEMS = ("session_today", "previous_reconcile_ok", "no_reconcile_block", "no_latch", "no_kill", "no_off_file",
-         "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
+ITEMS = ("session_today", "previous_reconcile_ok", "last_score_ok", "no_reconcile_block", "no_latch", "no_kill",
+         "no_off_file", "not_suspended", "pager_passed_today", "gateway_ready", "reconcile_clean", "bot_running",
          "arm_window_check_passed", "pipeline_check_passed", "account_flat", "no_working_order", "figures_match",
          "images_approved", "deploy_lock_free", "disk_ok", "clock_ok")  # fmt: skip
 DECISION_SCHEMA = "quantdesk-infra/arm-decision@1"

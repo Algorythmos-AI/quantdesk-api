@@ -21,9 +21,9 @@ Pinned to quantdesk-core at the commit in `CORE_SHA`; `contracts/` is core's bun
 | `POST /control/standing_revoke` | owner: Access JWT (no code, like `disarm`) | The revoke of the standing yes: accepted and audited whether or not one stands. No machine key reaches it. |
 | `POST /control/auto_arm` | machine key whose `control` scope lists `auto_arm`; the owner's token is not accepted | The one request a night for the automatic paper arming, when the owner has switched it on. The body carries no limit. |
 | `POST /control/disarm`, `/control/kill` | owner: Access JWT | Kill writes core's kill file (`<control dir>/ROOT` or `<engine>`) then the audit row. Neither needs a step-up code. A kill whose file cannot be written is `500 KILL_WRITE_FAILED`; whatever is armed is then disarmed in the same request (see "Automatic paper arming"). |
-| `POST /control/kill_clear` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Removes a kill file (or lowers it with `lower_to`), then the audit row. Needs a reason code. |
+| `POST /control/kill_clear` | owner: Access JWT **and** `x-qd-step-up` (TOTP) | Removes a kill file (or lowers it with `lower_to`), then the audit row. Needs a reason code and `seen`, the kill he saw: `{state, id}` of that one file, as `kill_files` in `GET /control/state` gave them. |
 | `POST /control/close_delivery` | owner: Access JWT | Body `{engine, symbol_ref, qty}`: `engine` is `execution` or a configured engine, `symbol_ref` the gateway's delivery id (`[A-Za-z0-9._:-]{1,64}`, never a raw symbol; it is not logged), `qty` > 0. The audit row is the whole effect (refused with 503 when it cannot be written). |
-| `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, the audit head: how execution learns of an arming. Also `auto` (see "Automatic paper arming"). A read records a withdrawal that is due as one audit row, and never waits for the audit lock to do so. |
+| `GET /control/state` | machine key (`control`) or owner | The current arming record per account, the kill states, each kill file by itself with the `id` a clear must name (`kill_files`), the audit head: how execution learns of an arming. Also `auto` (see "Automatic paper arming"). A read records a withdrawal that is due as one audit row, and never waits for the audit lock to do so. |
 | `GET /sse` | machine key (`sse`) or owner | Snapshots and order events; cursor in `id`, resume with `Last-Event-ID`. One database poll a second serves every connected client (none while nobody is connected); a `: keep-alive` comment after 15 s without an event. The caller's authorization is asked again every 30 s while the stream is open: the stream ends when a machine key is removed, its secret replaced or its scope no longer lists `sse`, or when the owner's token has expired; the client reconnects and is answered like any new request. A keep-alive is sent only while the poll is completing: the stream ends when a poll fails or none has completed for 10 s (each read has a 5 s statement timeout on Postgres), and at shutdown. A client resuming from far back is sent at most 100 rows of each kind per second. |
 | `GET /health` | machine key (`health`) or owner | Every expected service's heartbeat with staleness; a silent service is `down`, never `ok`. `now` is the api's own clock when it answered (microseconds); each reporting service has `clock_skew_s`, receipt time minus the time the service stamped on its heartbeat (transit plus clock difference; negative when the sender's clock is ahead), and `clock_skew_warn`, true when the sender is ahead by over `clock_skew_warn_s` (0.5) or behind by over `clock_skew_warn_behind_s` (10), never on a `down` service; both keys are absent for a service that never reported; see "Clock skew". |
 | `GET /metrics` | machine key (`metrics`) only | In-process counters as JSON, see "Request ids and metrics". The owner's token is not accepted here. |
@@ -87,9 +87,18 @@ answer also names what is in force for what he tried to clear, the engine he nam
 been changed before the failure. Look at what is in force now, and clear again only if that is still wanted. While the kill folder is gone or cannot be read nothing can be
 cleared; a new kill makes a folder that is gone.
 
-**Limit: a stop in the last moment.** A kill that lands between that last look and core taking the folder's lock is not seen and is
-cleared, or lowered, with the older one. A `kill` that fails or is refused in that moment, or whose row is not written yet, is not seen
-either. Nor is, at any moment, a lower kill that core refuses on the host itself: only the api leaves
+**A clear names the kill he saw.** `seen` holds the state and the `id` of the one file he clears, root's or an engine's own, never
+the merge of both. The `id` stands for that very file (inode, time of last write and content), so the same level set again, even in the
+same second, is another kill. Anything else there is `422 KILL_CLEAR_REFUSED` with `KILL_CHANGED` and what is in force
+(`KILL_3_IN_FORCE`, say), and the kill stays. It is asked twice: before the code is used, so a stale page costs no code; and by core
+once it holds the folder's lock, so no kill that lands in the last moment is lost. Only then `codes` holds `STEP_UP_SPENT` too, and
+the next clear needs the next code. Look again, and clear what is there now if that is still wanted.
+A request with no `seen` (a console from before this rule) is `422 KILL_NOT_NAMED`: nothing is cleared, no code is looked at or used.
+An `id` of null means the file cannot be told apart (the folder is gone or cannot be read): only the host can help then.
+
+**Limit: a stop that sets nothing, in the last moment.** A `kill` that fails, or is refused because more is in force
+(`KILL_WOULD_LOWER`), between that last look and core taking the folder's lock is not seen: the older kill he named is then cleared.
+Nor is, at any moment, a lower kill that core refuses on the host itself: only the api leaves
 the mark. When a stop and a clear were on their way at the same time, look at the state afterwards.
 
 ## Reading `close_delivery` requests (for execution)
@@ -184,7 +193,7 @@ started again as another, also when the account has the same label.
    api reads for itself:
    - tonight's decision, `<New York date>.json` in the read-only folder `QD_API_ARM_DECISIONS` (default `/auto-arm/decisions`):
      `NO_DECISION` (absent, a link, too large, not JSON, a repeated key, another schema), `DECISION_NOT_TODAY`, `DECISION_STALE`
-     (older than 15 minutes, or from the future), `DECISION_RED` (`green` not true, `red` not empty, `items` not exactly the twenty
+     (older than 15 minutes, or from the future), `DECISION_RED` (`green` not true, `red` not empty, `items` not exactly the twenty-one
      names each exactly `true`, or no `session_kind` and `session_close` it can read: a close on another day, already past, or later than
      16:00 New York is refused, never shortened), `DECISION_FIGURES_DIFFER`, `DECISION_ACCOUNT_DIFFERS` (its `account_ref` is
      missing, not a string, or not the request's account; no other key about an account is judged);

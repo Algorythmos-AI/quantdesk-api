@@ -321,7 +321,7 @@ def _killed_on_the_host_and_cleared(w: World) -> None:
     from quantdesk_core.kill import KillState
 
     t.kf(w).set(KillState.NO_ENTRIES, "root", "host", "HOST", w.clock.t)
-    t.kf(w).clear("root", "host", "HOST", w.clock.t)
+    t.kf(w).clear("root", "host", "HOST", w.clock.t, seen=t.kf(w).look("root").seen)
     t.touch(w, w.clock.t)
 
 

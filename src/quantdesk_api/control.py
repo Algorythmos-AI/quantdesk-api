@@ -16,7 +16,10 @@ Effects:
   * kill_clear  the step-up code is consumed together with a `step_up_used` audit row, committed first; then core
              removes (or lowers) the kill file; then the `kill_clear` audit row. A request that would be refused
              anyway (unknown engine, a `lower_to` that is not lower, an unreadable file with `lower_to`) is refused
-             before the code is consumed. Without the database or a writable chain nothing is cleared. A stop since the
+             before the code is consumed. The request names the kill he saw (`seen`: the state and the file's identity, as
+             `GET /control/state` gave them under `kill_files`); anything else there is `KILL_CHANGED` and stays:
+             looked at before the code is consumed, and compared by core once it holds the folder's lock. A request
+             that names none is refused (`KILL_NOT_NAMED`). Without the database or a writable chain nothing is cleared. A stop since the
              request was first looked at refuses it, and the kill stays: looked for in the transaction that consumes the
              code, and in the rows and the kill folder once more right before core touches it.
 
@@ -40,7 +43,7 @@ from typing import Any, Final, Literal, NamedTuple
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from quantdesk_core.clock import ET, to_utc_iso
 from quantdesk_core.config import ConfigError, Environment, read_secret
-from quantdesk_core.kill import KillError, KillFiles, KillState
+from quantdesk_core.kill import KillError, KillFiles, KillLook, KillSeen, KillState
 from quantdesk_core.safety import ARM_LATEST_ET, ArmingError, ArmingRecord
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -64,6 +67,7 @@ FALLBACK_FILE: Final = "control-fallback.jsonl"
 REASON: Final = r"^[A-Z0-9_]{2,32}$"
 STOPPED_SINCE: Final = "STOP_SINCE_REQUEST"  # an arm, a standing yes or a kill clear that a stop overtook
 CODE_SPENT: Final = "STEP_UP_SPENT"  # second to why a clear failed or was refused once its code was used
+NOT_AS_SEEN: Final = "KILL_CHANGED"  # core's word too: another kill than the one he named is there, and it stays
 KILL_NOT_WRITTEN: Final = (
     "KILL_WRITE_FAILED"  # core says so also when the file is in place and only the last sync failed
 )
@@ -128,9 +132,17 @@ class CloseDeliveryRequest(_Req):
     qty: float = Field(gt=0, le=100_000, allow_inf_nan=False)
 
 
+class SeenIn(_Req):
+    """The kill his page showed for this one file, word for word from `kill_files` in `GET /control/state`."""
+
+    state: Literal[1, 2, 3] | None
+    id: str = Field(pattern=r"^(none|[0-9a-f]{32})$")
+
+
 class KillClearRequest(_KillScope):
     reason_code: str = Field(pattern=REASON)  # required: clearing a kill needs a reason
     lower_to: Literal[1, 2] | None = None  # replace the kill with a lower one in a single rename instead of removing it
+    seen: SeenIn | None = None  # left out only by a page older than this rule: refused by a code of its own
 
 
 # ---- state ---------------------------------------------------------------------------------------------------------
@@ -361,6 +373,25 @@ def kill_state(state: AppState) -> dict[str, Any]:
     }
 
 
+def _looked(at: KillLook) -> dict[str, Any]:
+    rec = at.record or {}
+    return {
+        "state": int(at.state) if at.state else None,
+        "id": at.id,
+        "unreadable": at.unreadable,
+        **{k: rec.get(k) for k in ("actor", "reason_code", "ts")},
+    }
+
+
+def kill_looks(state: AppState) -> dict[str, Any]:
+    """Each kill file by itself, never the merge of root and engine, with the identity a clear or a lower must name.
+    `id` null: what is there cannot be named, and only the host can take it away."""
+    return {
+        "root": _looked(kill_files(state, ROOT_PROBE).look("root")),
+        "engines": {e: _looked(kill_files(state, e).look("engine")) for e in state.config.engines},
+    }
+
+
 def any_kill(state: AppState) -> bool:
     k = kill_state(state)
     return bool(
@@ -384,6 +415,7 @@ def control_state(state: AppState, s: Session) -> dict[str, Any]:
         "as_of": iso_utc(now),
         "arms": [arm_state(state, s, ref, now) for ref in state.config.account_refs],
         "kill": kill_state(state),
+        "kill_files": kill_looks(state),
         "audit_head": {"seq": seq, "hash": head},
         "close_deliveries": close_deliveries(s, now),
     }
@@ -711,8 +743,18 @@ def kill(state: AppState, s: Session, owner: Owner, req: KillRequest) -> dict[st
     return {"record": rec, "audit": entry}
 
 
-def _clear_overtaken(s: Session, owner: Owner, now: dt.datetime, *also: str) -> ApiError:
-    return _refuse(s, now, owner, "kill_clear_refused", [STOPPED_SINCE, *also], 422, None)
+def _clear_overtaken(s: Session, owner: Owner, now: dt.datetime, *also: str, why: str = STOPPED_SINCE) -> ApiError:
+    return _refuse(s, now, owner, "kill_clear_refused", [why, *also], 422, None)
+
+
+def _clear_overtaken_late(s: Session, owner: Owner, now: dt.datetime, *also: str, why: str = STOPPED_SINCE) -> ApiError:
+    """The same once the code is spent: said also when it takes no row."""
+    try:
+        return _clear_overtaken(s, owner, now, CODE_SPENT, *also, why=why)
+    except (audit.AuditError, SQLAlchemyError):
+        s.rollback()
+        log_event("control", outcome="kill_clear_not_recorded", level=logging.ERROR)
+        return ApiError(422, "KILL_CLEAR_REFUSED", why, CODE_SPENT, *also)
 
 
 def _stop_row_or_unknown(s: Session, first: Look) -> bool:
@@ -726,6 +768,9 @@ def _stop_row_or_unknown(s: Session, first: Look) -> bool:
 
 
 def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest, code: str | None) -> dict[str, Any]:
+    if req.seen is None:  # a page from before this rule cannot say what it showed: no code is looked at, none is spent
+        raise ApiError(422, "KILL_NOT_NAMED")
+    seen = KillSeen(None if req.seen.state is None else KillState(req.seen.state), req.seen.id)
     try:
         first = first_look(state, s)  # before anything else: what stops from here on is not his to clear unseen
         now = state.now()  # after it, as for an arm: a clear that had to wait is held to its code's own time
@@ -733,7 +778,8 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
         if req.engine is not None and req.engine not in state.config.engines:
             raise ApiError(422, "UNKNOWN_ENGINE")
         kf = kill_files(state, req.engine or ROOT_PROBE)
-        if req.lower_to is not None:  # what core would refuse is refused here, before the code is spent
+        as_seen = kf.look(req.scope).seen == seen  # before the code is spent; core asks again under the folder's lock
+        if as_seen and req.lower_to is not None:  # what core would refuse is refused here, before the code is spent
             cur, unreadable = _file_state(kf, req.scope)  # core's own reading: refuses exactly what `lower` would
             if cur is None or unreadable or cur <= req.lower_to:
                 raise ApiError(409, "KILL_NOT_LOWER")
@@ -747,12 +793,15 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
         if standing_yes.stop_row_since(s, first, None) or folder_moved(state, first):
             s.rollback()  # the code is not spent
             raise _clear_overtaken(s, owner, now)
+        if not as_seen:
+            s.rollback()  # the code is not spent
+            raise _clear_overtaken(s, owner, now, kill_there(state, req.engine), why=NOT_AS_SEEN)
         audit.append(
             s,
             now=now,
             actor=owner.actor,
             action="step_up_used",
-            payload={"for": "kill_clear", "lower_to": req.lower_to},
+            payload={"for": "kill_clear", "lower_to": req.lower_to, "seen": req.seen.model_dump()},
             scope=req.scope,
             engine=req.engine,
         )
@@ -767,18 +816,17 @@ def kill_clear(state: AppState, s: Session, owner: Owner, req: KillClearRequest,
         raise ApiError(503, "STEP_UP_UNAVAILABLE") from e
     # A stop that landed after the commit, also one that failed or was refused: the kill stays, the code is spent.
     if _stop_row_or_unknown(s, first) or folder_moved(state, first):
-        try:
-            raise _clear_overtaken(s, owner, now, CODE_SPENT)
-        except (audit.AuditError, SQLAlchemyError) as e:  # said also when it takes no row
-            s.rollback()
-            log_event("control", outcome="kill_clear_not_recorded", level=logging.ERROR)
-            raise ApiError(422, "KILL_CLEAR_REFUSED", STOPPED_SINCE, CODE_SPENT) from e
+        raise _clear_overtaken_late(s, owner, now)
     try:
         if req.lower_to is not None:  # core's `lower`: clear and the lower kill in one rename, both recorded
-            cleared, lowered = kf.lower(KillState(req.lower_to), req.scope, owner.actor, req.reason_code, now)
+            cleared, lowered = kf.lower(
+                KillState(req.lower_to), req.scope, owner.actor, req.reason_code, now, seen=seen
+            )
         else:
-            cleared, lowered = kf.clear(req.scope, owner.actor, req.reason_code, now), None
+            cleared, lowered = kf.clear(req.scope, owner.actor, req.reason_code, now, seen=seen), None
     except (KillError, OSError) as e:  # core wraps every OSError but that of the folder's lock itself
+        if isinstance(e, KillError) and NOT_AS_SEEN in e.codes:  # set after the last look above: it stays
+            raise _clear_overtaken_late(s, owner, now, kill_there(state, req.engine), why=NOT_AS_SEEN) from e
         code_ = e.codes[0] if isinstance(e, KillError) else "KILL_CLEAR_FAILED"
         log_event("control", outcome="kill_clear_failed", code=code_, level=logging.ERROR)  # the code was spent
         status = 409 if code_ == "KILL_NOT_LOWER" else (422 if "REASON" in code_ else 500)

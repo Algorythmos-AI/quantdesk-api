@@ -184,7 +184,7 @@ started again as another, also when the account has the same label.
    api reads for itself:
    - tonight's decision, `<New York date>.json` in the read-only folder `QD_API_ARM_DECISIONS` (default `/auto-arm/decisions`):
      `NO_DECISION` (absent, a link, too large, not JSON, a repeated key, another schema), `DECISION_NOT_TODAY`, `DECISION_STALE`
-     (older than 15 minutes, or from the future), `DECISION_RED` (`green` not true, `red` not empty, `items` not exactly the twenty
+     (older than 15 minutes, or from the future), `DECISION_RED` (`green` not true, `red` not empty, `items` not exactly the twenty-one
      names each exactly `true`, or no `session_kind` and `session_close` it can read: a close on another day, already past, or later than
      16:00 New York is refused, never shortened), `DECISION_FIGURES_DIFFER`, `DECISION_ACCOUNT_DIFFERS` (its `account_ref` is
      missing, not a string, or not the request's account; no other key about an account is judged);

@@ -344,7 +344,7 @@ def test_trades_options_use_the_contract_multiplier_and_open_or_unpriced_ones_ar
     assert got["unpriced"] == 1 and got["open"] == 1 and len(got["trades"]) == 2
 
 
-def test_trades_read_is_one_statement_on_order_events_however_many_intents(world: World) -> None:
+def test_trades_read_is_two_statements_on_order_events_however_many_intents(world: World) -> None:
     from sqlalchemy import event
 
     seen: list[str] = []
@@ -360,7 +360,7 @@ def test_trades_read_is_one_statement_on_order_events_however_many_intents(world
     finally:
         event.remove(world.engine, "before_cursor_execute", record)
     assert sorted(t["intent_id"] for t in got["trades"]) == sorted(intents)
-    assert len(seen) == 1, seen  # not one per intent
+    assert len(seen) == 2, seen  # the trades and the unfilled entries: not one per intent
 
 
 def test_trades_take_every_event_of_an_intent_even_those_before_since_and_keep_engines_apart(world: World) -> None:
